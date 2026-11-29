@@ -139,11 +139,14 @@ internal static partial class Core {
                 return JsonSerializer.SerializeToUtf8Bytes(new { session = session.Id, output = String.Empty, running = false, closed = true });
             }
 
+            //what the input printed, after what was not read yet: unread output alone is not its answer
+            long since = 0;
             if (interrupt || !String.IsNullOrEmpty(input)) {
+                since = Environment.TickCount64;
                 RemoteSession.SendAsync(session, input ?? String.Empty, interrupt).GetAwaiter().GetResult();
             }
 
-            (string output, bool running, bool closed) = RemoteSession.ReadAsync(session, TimeSpan.FromSeconds(wait)).GetAwaiter().GetResult();
+            (string output, bool running, bool closed) = RemoteSession.ReadAsync(session, TimeSpan.FromSeconds(wait), since).GetAwaiter().GetResult();
             //takenOver: the user has the session open in a window too, its card can not take it over again
             return JsonSerializer.SerializeToUtf8Bytes(new {
                 session   = session.Id,
@@ -159,8 +162,9 @@ internal static partial class Core {
     private static byte[] RunInSession(RemoteSession.Session session, string command, int wait) {
         try {
             RemoteSession.ReadAsync(session, TimeSpan.FromSeconds(3)).GetAwaiter().GetResult(); //the banner and the prompt
+            long since = Environment.TickCount64;
             RemoteSession.SendAsync(session, command, false).GetAwaiter().GetResult();
-            (string output, bool running, _) = RemoteSession.ReadAsync(session, TimeSpan.FromSeconds(wait)).GetAwaiter().GetResult();
+            (string output, bool running, _) = RemoteSession.ReadAsync(session, TimeSpan.FromSeconds(wait), since).GetAwaiter().GetResult();
             return CommandResultJson(new RemoteSession.CommandResult(null, running, output));
         }
         finally {
@@ -362,7 +366,7 @@ internal static partial class Core {
         flowControl = new { type = "string", @enum = new[] { "none", "hardware" }, description = "Defaults to none." }
     };
 
-    private const string SESSION_GUIDANCE = "To keep working in a session, pass its session id from an earlier result. A call with no session id and no target uses the only open session of this kind; set open to true to open another one. Each call types the input, presses Enter, and returns the new output once it stops for a moment. If running is true, or the output does not end at a prompt, the command may still be running: call again with the session id and no input to read more. Sessions stay open after you reply, until you or the user close them. On a later request, reuse an open session to the same target instead of opening a new one, and first read its output, with no input, as the user may have typed in it. The user can take a session over in its window: you can still use it, and the output includes what they type. If the output asks for a password, never type one: ask the user to take over and type it, then read the output. Close a session, with close set to true, when you no longer need it.";
+    private const string SESSION_GUIDANCE = "To keep working in a session, pass its session id from an earlier result. A call with no session id and no target uses the only open session of this kind; set open to true to open another one. Each call types the input, presses Enter, and returns the new output once it stops for a moment. If running is true, the output did not end at a prompt yet: the command may still be running or wait for input, so call again with the session id and no input to read more. Sessions stay open after you reply, until you or the user close them. On a later request, reuse an open session to the same target instead of opening a new one, and first read its output, with no input, as the user may have typed in it. The user can take a session over in its window: you can still use it, and the output includes what they type. If the output asks for a password, never type one: ask the user to take over and type it, then read the output. Close a session, with close set to true, when you no longer need it.";
 
     //One-off tools point to a session that is already open.
     private static string Reuse(string sessionTool) =>

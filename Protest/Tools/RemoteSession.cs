@@ -21,7 +21,8 @@ namespace Protest.Tools;
 internal static partial class RemoteSession {
     internal const int MAX_SESSIONS_PER_USER = 5;
     private const int MAX_REPLAY_BYTES = 256 * 1024; //what a take-over shows of the session so far
-    private const int QUIET_MILLISECONDS = 800;      //a read ends once the output stops this long
+    private const int QUIET_MILLISECONDS = 800;      //a read ends once the output stops this long at a prompt
+    private const int PAUSE_MILLISECONDS = 3000;     //or this long anywhere else, as a command can pause before it prints
 
     internal enum State : byte { Open, TakenOver, Closed } //TakenOver: open, and in a window too
 
@@ -210,9 +211,11 @@ internal static partial class RemoteSession {
         await session.Channel.Write(bytes);
     }
 
-    //Waits for output and then until it stops for a moment, or for wait at most, and returns what A.R.E.S. has not read yet.
-    //Running is true when the wait ran out first: the command may still be printing, or not have printed yet.
-    internal static async Task<(string output, bool running, bool closed)> ReadAsync(Session session, TimeSpan wait) {
+    //Waits for output that came since then, such as since input was typed, and until it stops for a moment, or for wait at most,
+    //and returns what A.R.E.S. has not read yet, older output included. Output that does not end at a prompt has to stop for longer:
+    //a command can pause before it prints, after its echo. Running is true when the wait ran out first, or the output stopped
+    //without a prompt: the command may still be printing, not have printed yet, or wait for input.
+    internal static async Task<(string output, bool running, bool closed)> ReadAsync(Session session, TimeSpan wait, long since = 0) {
         long deadline = Environment.TickCount64 + (long)wait.TotalMilliseconds;
         bool running;
 
@@ -220,19 +223,24 @@ internal static partial class RemoteSession {
             Task changed;
             bool fresh, closed;
             long last;
+            string tail;
             lock (session.Gate) {
                 changed = session.Changed.Task;
-                fresh = session.Dropped + session.Output.Count > session.Read;
+                fresh = session.Dropped + session.Output.Count > session.Read && session.LastOutput >= since;
                 closed = session.State == State.Closed;
                 last = session.LastOutput;
+                tail = fresh ? Tail(session) : null;
             }
 
             long now = Environment.TickCount64;
             if (closed) { running = false; break; }
-            if (fresh && now - last >= QUIET_MILLISECONDS) { running = false; break; }
+
+            bool prompt = fresh && EndsAtPrompt(tail);
+            long quiet = prompt ? QUIET_MILLISECONDS : PAUSE_MILLISECONDS;
+            if (fresh && now - last >= quiet) { running = !prompt; break; }
             if (now >= deadline) { running = true; break; }
 
-            long until = fresh ? Math.Min(deadline, last + QUIET_MILLISECONDS) : deadline;
+            long until = fresh ? Math.Min(deadline, last + quiet) : deadline;
             await Task.WhenAny(changed, Task.Delay(TimeSpan.FromMilliseconds(Math.Max(1, until - now))));
         }
 
@@ -256,8 +264,7 @@ internal static partial class RemoteSession {
             lock (session.Gate) {
                 if (session.State == State.Closed) return false;
                 changed = session.Changed.Task;
-                int start = Math.Max(0, session.Output.Count - 256);
-                tail = Encoding.UTF8.GetString(session.Output.GetRange(start, session.Output.Count - start).ToArray());
+                tail = Tail(session);
             }
 
             if (pattern.IsMatch(PlainText(tail).TrimEnd('\n').Split('\n')[^1])) return true;
@@ -266,6 +273,18 @@ internal static partial class RemoteSession {
             if (now >= deadline) return false;
             await Task.WhenAny(changed, Task.Delay(TimeSpan.FromMilliseconds(deadline - now)));
         }
+    }
+
+    //The end of the output, for its last line. Callers hold the gate.
+    private static string Tail(Session session) {
+        int start = Math.Max(0, session.Output.Count - 256);
+        return Encoding.UTF8.GetString(session.Output.GetRange(start, session.Output.Count - start).ToArray());
+    }
+
+    //A prompt ends in a sign, such as $, #, %, >, : or a dot, where the cursor waits. A word or an empty line, as after an echo, does not end one.
+    internal static bool EndsAtPrompt(string tail) {
+        string line = PlainText(tail).Split('\n')[^1].TrimEnd();
+        return line.Length > 0 && !Char.IsLetterOrDigit(line[^1]);
     }
 
     private static int CompleteUtf8Length(byte[] bytes) {
@@ -446,7 +465,7 @@ internal static partial class RemoteSession {
 
     //The text as a terminal would show it: without escape sequences, with backspaces applied, the part of a line a carriage return
     //wrote over left out, and without the other control characters.
-    [GeneratedRegex(@"\x1B\][^\x07\x1B]*(?:\x07|\x1B\\)|\x1B\[[0-?]*[ -/]*[@-~]|\x1B[@-Z\\-_]")]
+    [GeneratedRegex(@"\x1B\][^\x07\x1B]*(?:\x07|\x1B\\)|\x1B\[[0-?]*[ -/]*[@-~]|\x1B[ -/]*[0-~]")]
     private static partial Regex EscapeSequences();
 
     [GeneratedRegex(@"[\x00-\x07\x0B\x0C\x0E-\x1F\x7F]")]

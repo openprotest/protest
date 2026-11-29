@@ -642,6 +642,53 @@ public class AresToolTests {
         }
     }
 
+    //A read ends soon only at a prompt: after an echo, or mid-line, a command may still print. Two-character escapes, such as save and restore cursor, are not text.
+    [TestCase("veni@host ~ % ", true)]
+    [TestCase("user@host:~$ ", true)]
+    [TestCase("Router#", true)]
+    [TestCase("Password:", true)]
+    [TestCase("Type HELP for a list.\r\n.\u001b7\u001b8", true)]
+    [TestCase("veni@host ~ % ls ~/Desktop\r\n", false)]
+    [TestCase("zork\r\n", false)]
+    [TestCase("Loading", false)]
+    [TestCase("", false)]
+    public void PromptsEndReads(string tail, bool prompt) => Assert.That(RemoteSession.EndsAtPrompt(tail), Is.EqualTo(prompt));
+
+    //A read after input waits for what the input printed: past a pause after the echo, and past older output that was not read yet,
+    //which comes first. The commands print what their echo does not show.
+    [Test]
+    [Platform(Exclude = "Win")]
+    public async Task SessionReadsWaitForTheInputsOutput() {
+        RemoteSession.Session session = await Terminal.OpenSessionAsync(sessionId);
+        try {
+            await RemoteSession.ReadAsync(session, TimeSpan.FromSeconds(5)); //the prompt
+
+            async Task<(string output, bool running)> Type(string input, TimeSpan wait) {
+                long since = Environment.TickCount64;
+                await RemoteSession.SendAsync(session, input, false);
+                (string output, bool running, _) = await RemoteSession.ReadAsync(session, wait, since);
+                return (output, running);
+            }
+
+            (string slow, bool slowRunning) = await Type("sleep 1.5; echo slow-$((40+2))", TimeSpan.FromSeconds(10));
+            (_, bool partRunning) = await Type("sleep 1; echo left-$((1+1))", TimeSpan.FromMilliseconds(500));
+            await Task.Delay(2500); //it prints, and no one reads it
+            (string answer, bool answerRunning) = await Type("echo answer-$((2+2))", TimeSpan.FromSeconds(10));
+
+            Assert.Multiple(() => {
+                Assert.That(slow, Does.Contain("slow-42"));
+                Assert.That(slowRunning, Is.False, "it ended at the prompt");
+                Assert.That(partRunning, Is.True, "the wait ran out");
+                Assert.That(answer, Does.Contain("left-2").And.Contain("answer-4"));
+                Assert.That(answer.IndexOf("left-2"), Is.LessThan(answer.IndexOf("answer-4")));
+                Assert.That(answerRunning, Is.False);
+            });
+        }
+        finally {
+            RemoteSession.End(session);
+        }
+    }
+
     //Earlier requests reach the model as text only: the session tool and its one-off command name the user's open sessions, so a later request can reuse one.
     [Test]
     [Platform(Exclude = "Win")]
