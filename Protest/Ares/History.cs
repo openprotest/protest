@@ -12,9 +12,10 @@ using Protest.Http;
 namespace Protest.Ares;
 
 internal static partial class Core {
-    internal sealed record HistoryMessage(string Id, string Role, string Content, long Time, string Status, string RequestId, string Agent = null, string AgentName = null, string Provider = null, string Model = null, string Reasoning = null, string Error = null, string ReasoningText = null, ToolResult[] Tools = null);
-    internal sealed record Conversation(int SchemaVersion, string Id, string Owner, string Title, long CreatedAt, long UpdatedAt, int Revision, HistoryMessage[] Messages);
-    internal sealed record HistoryTurn(Conversation Conversation, string RequestId, string Text, long Time, string Agent = null, string AgentName = null, string Model = null, string Reasoning = null) {
+    internal sealed record HistoryMessage(string Id, string Role, string Content, long Time, string Status, string RequestId, string Agent = null, string AgentName = null, string Provider = null, string Model = null, string Reasoning = null, string Error = null, string ReasoningText = null, ToolResult[] Tools = null, int? Screenshots = null);
+    //Autonomous: the conversation runs tools without asking, otherwise it asks before each one.
+    internal sealed record Conversation(int SchemaVersion, string Id, string Owner, string Title, long CreatedAt, long UpdatedAt, int Revision, HistoryMessage[] Messages, bool? Autonomous = null);
+    internal sealed record HistoryTurn(Conversation Conversation, string RequestId, string Text, long Time, string Agent = null, string AgentName = null, string Model = null, string Reasoning = null, int Screenshots = 0) {
         internal StringBuilder Response { get; } = new StringBuilder();
         internal StringBuilder ReasoningText { get; } = new StringBuilder();
         internal List<ToolResult> Tools { get; } = new List<ToolResult>();
@@ -22,9 +23,14 @@ internal static partial class Core {
         internal Dictionary<string, TaskCompletionSource<bool>> Answers { get; } = new Dictionary<string, TaskCompletionSource<bool>>();
         internal CancellationTokenSource Generation { get; } = new CancellationTokenSource();
         internal bool Saved { get; set; }
+        internal bool Autonomous { get; set; } //the conversation's mode, which can change while it answers
     }
-    internal sealed record PendingResponse(string RequestId, string Text, long Time, string Agent, string AgentName, string Model, string Reasoning, string Response, string ReasoningText, ToolResult[] Tools, ToolApproval[] Approvals);
+    internal sealed record PendingResponse(string RequestId, string Text, long Time, string Agent, string AgentName, string Model, string Reasoning, string Response, string ReasoningText, ToolResult[] Tools, ToolApproval[] Approvals, int? Screenshots = null);
     internal sealed record HistoryState(Conversation Conversation, PendingResponse Pending);
+
+    //A message without images leaves the count out.
+    private static int? ScreenshotCount(HistoryTurn turn) => turn.Screenshots > 0 ? turn.Screenshots : null;
+
     internal static readonly HistoryStore history = new HistoryStore(Data.DIR_ARES_HISTORY);
 
     internal sealed class HistoryStore(string directory) {
@@ -71,7 +77,7 @@ internal static partial class Core {
             if (String.IsNullOrEmpty(owner) || !Guid.TryParse(id, out Guid guid)) return null;
             lock (gate) {
                 if (active.TryGetValue(Key(owner, guid.ToString()), out HistoryTurn turn)) {
-                    return new HistoryState(turn.Conversation, new PendingResponse(turn.RequestId, turn.Text, turn.Time, turn.Agent, turn.AgentName, turn.Model, turn.Reasoning, turn.Response.ToString(), turn.ReasoningText.ToString(), turn.Tools.ToArray(), turn.Approvals.ToArray()));
+                    return new HistoryState(turn.Conversation with { Autonomous = turn.Autonomous ? true : null }, new PendingResponse(turn.RequestId, turn.Text, turn.Time, turn.Agent, turn.AgentName, turn.Model, turn.Reasoning, turn.Response.ToString(), turn.ReasoningText.ToString(), turn.Tools.ToArray(), turn.Approvals.ToArray(), ScreenshotCount(turn)));
                 }
                 Conversation value = Read(owner, guid.ToString());
                 return value is null ? null : new HistoryState(value, null);
@@ -147,6 +153,32 @@ internal static partial class Core {
             }
         }
 
+        //A conversation's mode is saved with it, and applies to the response it is giving at once: autonomous answers the calls that wait.
+        //A conversation that is not saved yet takes it with its first message.
+        internal bool SetMode(string owner, string id, bool autonomous) {
+            if (String.IsNullOrEmpty(owner) || !Guid.TryParse(id, out Guid guid)) return false;
+            string conversationId = guid.ToString();
+            bool found = false;
+
+            lock (gate) {
+                if (active.TryGetValue(Key(owner, conversationId), out HistoryTurn turn) && !turn.Saved) {
+                    turn.Autonomous = autonomous;
+                    if (autonomous) {
+                        foreach (ToolApproval approval in turn.Approvals.Where(approval => approval.Allowed is null).ToArray()) Answer(turn, approval.Id, true);
+                    }
+                    found = true;
+                }
+
+                Conversation saved = Read(owner, conversationId);
+                if (saved is not null) {
+                    if (saved.Autonomous != (autonomous ? true : null)) Write(saved with { Autonomous = autonomous ? true : null });
+                    found = true;
+                }
+            }
+
+            return found;
+        }
+
         internal bool Answer(HistoryTurn turn, string approvalId, bool allow) {
             lock (gate) {
                 int index = turn.Approvals.FindIndex(approval => approval.Id == approvalId && approval.Allowed is null);
@@ -187,7 +219,8 @@ internal static partial class Core {
             }
         }
 
-        internal HistoryTurn Begin(string owner, string id, int revision, string requestId, string text, string agent = null, string agentName = null, string model = null, string reasoning = null) {
+        //screenshots is how many images came with the text: they are not saved, the conversation only says they were there.
+        internal HistoryTurn Begin(string owner, string id, int revision, string requestId, string text, string agent = null, string agentName = null, string model = null, string reasoning = null, int screenshots = 0, bool autonomous = false) {
             if (String.IsNullOrEmpty(owner) || !Guid.TryParse(requestId, out Guid request)) {
                 throw new ArgumentException("Invalid history request");
             }
@@ -198,6 +231,7 @@ internal static partial class Core {
                     if (revision != 0 || (id is not null && !Guid.TryParse(id, out _))) throw new InvalidOperationException("Conversation not found");
                     long now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
                     string title = Regex.Replace(text, @"\s+", " ").Trim();
+                    if (title.Length == 0 && screenshots > 0) title = ImageCount(screenshots);
                     conversation = new Conversation(1, id is null ? Guid.NewGuid().ToString() : Guid.Parse(id).ToString(), owner, title[..Math.Min(title.Length, 80)], now, now, 0, []);
                 }
                 else if (conversation.Revision != revision) {
@@ -211,7 +245,7 @@ internal static partial class Core {
                 string key = Key(owner, conversation.Id);
                 if (active.ContainsKey(key)) throw new InvalidOperationException("A response is already being generated for this conversation.");
 
-                HistoryTurn turn = new HistoryTurn(conversation, request.ToString(), text, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), agent, agentName, model, reasoning);
+                HistoryTurn turn = new HistoryTurn(conversation, request.ToString(), text, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), agent, agentName, model, reasoning, screenshots) { Autonomous = autonomous };
                 active.Add(key, turn);
 
                 return turn;
@@ -233,7 +267,7 @@ internal static partial class Core {
                 }
 
                 long now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
-                HistoryMessage user = new HistoryMessage(Guid.NewGuid().ToString(), "user", turn.Text, turn.Time, status, turn.RequestId);
+                HistoryMessage user = new HistoryMessage(Guid.NewGuid().ToString(), "user", turn.Text, turn.Time, status, turn.RequestId, Screenshots: ScreenshotCount(turn));
                 HistoryMessage[] messages;
 
                 if (status == "completed") {
@@ -245,7 +279,7 @@ internal static partial class Core {
                     messages = [..previous.Messages, user];
                 }
 
-                Conversation saved = previous with { UpdatedAt = now, Revision = previous.Revision + 1, Messages = messages };
+                Conversation saved = previous with { UpdatedAt = now, Revision = previous.Revision + 1, Messages = messages, Autonomous = turn.Autonomous ? true : null };
                 Write(saved);
                 turn.Saved = true;
                 return saved;
@@ -267,7 +301,7 @@ internal static partial class Core {
                 long now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
                 string title = $"Branch: {source.Title}";
                 Conversation branch = new Conversation(1, Guid.NewGuid().ToString(), owner, title[..Math.Min(title.Length, 80)],
-                    now, now, 1, source.Messages[..(index + 1)]);
+                    now, now, 1, source.Messages[..(index + 1)], source.Autonomous);
                 Write(branch);
                 return branch;
             }
@@ -368,7 +402,7 @@ internal static partial class Core {
             if (state is null) return Data.CODE_NOT_FOUND.Array;
 
             Conversation value = state.Conversation;
-            return JsonSerializer.SerializeToUtf8Bytes(new { value.SchemaVersion, value.Id, value.Owner, value.Title, value.CreatedAt, value.UpdatedAt, value.Revision, value.Messages, state.Pending }, jsonOptions);
+            return JsonSerializer.SerializeToUtf8Bytes(new { value.SchemaVersion, value.Id, value.Owner, value.Title, value.CreatedAt, value.UpdatedAt, value.Revision, value.Messages, state.Pending, autonomous = value.Autonomous == true }, jsonOptions);
         }
         catch (Exception ex) {
             Logger.Error(ex);
@@ -391,6 +425,22 @@ internal static partial class Core {
         if (allow is not ("true" or "false")) return Data.CODE_INVALID_ARGUMENT.Array;
 
         return JsonSerializer.SerializeToUtf8Bytes(new { answered = history.Approve(owner, ctx.Request.QueryString["id"], ctx.Request.QueryString["requestId"], ctx.Request.QueryString["call"], allow == "true") });
+    }
+
+    public static byte[] SetHistoryMode(HttpListenerContext ctx) {
+        string owner = Auth.GetPrincipal(ctx);
+        if (owner is null) return Data.CODE_NOT_FOUND.Array;
+
+        string autonomous = ctx.Request.QueryString["autonomous"];
+        if (autonomous is not ("true" or "false")) return Data.CODE_INVALID_ARGUMENT.Array;
+
+        try {
+            return JsonSerializer.SerializeToUtf8Bytes(new { saved = history.SetMode(owner, ctx.Request.QueryString["id"], autonomous == "true") });
+        }
+        catch (Exception ex) {
+            Logger.Error(ex);
+            return Error("Unable to save the conversation's mode");
+        }
     }
 
     public static byte[] BranchHistory(HttpListenerContext ctx) {

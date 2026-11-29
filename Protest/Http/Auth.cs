@@ -754,6 +754,7 @@ internal static class Auth {
                 path.Add("/ares/history/branch");
                 path.Add("/ares/history/stop");
                 path.Add("/ares/history/approve");
+                path.Add("/ares/history/mode");
                 path.Add("/ares/session/state");
                 path.Add("/ares/history/delete");
                 break;

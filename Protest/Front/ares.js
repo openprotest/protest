@@ -3,6 +3,18 @@ class Ares extends Window {
 	static markdown = null;
 	static speechOwner = null;
 
+	//Images in a message: screenshots of a shared screen, taken only when the user asks, or images they paste.
+	static MAX_IMAGES       = 3;
+	static IMAGE_EDGE       = 1600;             //pixels on the longer side, enough to read a screen
+	static IMAGE_QUALITY    = .85;
+	static MAX_IMAGE_FILE   = 32 * 1024 * 1024; //a pasted file, before it is scaled down
+	static SCREENSHOT_DELAY = 3;                //seconds to switch away from Pro-test, when the whole screen is shared
+
+	//The text of a message of images alone.
+	static AttachedImagesText(count) {
+		return count === 1 ? "(see attached image)" : "(see attached images)";
+	}
+
 	constructor(args) {
 		super();
 
@@ -38,6 +50,8 @@ class Ares extends Window {
 		this.speech = null;
 		this.speechSettings = {rate:1, volume:1};
 		this.speechVoice = "";
+		this.screenStream = null;
+		this.screenCountdown = false;
 
 		Window.AddCssDependencies("ares.css");
 		Window.AddCssDependencies("list.css");
@@ -55,6 +69,7 @@ class Ares extends Window {
 
 	Close() { //overrides
 		this.StopSpeech();
+		this.StopSharing();
 		for (const request of this.requests.values()) {
 			request.controller.abort();
 		}
@@ -90,11 +105,13 @@ class Ares extends Window {
 			}
 
 			this.StopSpeech();
+			this.StopSharing();
 		}
 
 		if (!this.input) return;
 
 		this.UpdateSettingsControls();
+		this.UpdateShareControls();
 		this.UpdateHistoryControls();
 
 		if (!this.canUse) {
@@ -151,15 +168,18 @@ class Ares extends Window {
 
 		this.input.onkeydown = event=> this.Input_onkeydown(event);
 
+		//Pasted or dropped html can carry an <img> to any url, loaded with the session the moment it lands in the message:
+		//only plain text and image files get in, the images as base64, like the team chat.
 		this.input.onpaste = event=> {
 			event.preventDefault();
-			const text = event.clipboardData?.getData("text/plain");
-			if (text) {
-				this.input.ownerDocument.execCommand("insertText", false, text);
-			}
+			this.InsertTransfer(event.clipboardData);
 		};
 
-		this.input.ondrop = event=> event.preventDefault();
+		this.input.ondrop = event=> {
+			event.preventDefault();
+			this.input.focus({preventScroll:true});
+			this.InsertTransfer(event.dataTransfer);
+		};
 	}
 
 	InitializeSettings() {
@@ -243,7 +263,27 @@ class Ares extends Window {
 		this.modeButton.onclick = ()=> this.SetAutonomous(this.args.autonomous !== true);
 		this.UpdateModeButton();
 
-		this.settingsMenu.append(this.modeButton, this.settingsSummary, this.settingsPanel);
+		//The shared screen stays in the browser, its video only a source for screenshots.
+		this.shareButton = doc.createElement("button");
+		this.shareButton.type = "button";
+		this.shareButton.className = "ares-composer-icon ares-share";
+		this.shareButton.onclick = ()=> this.screenStream ? this.StopSharing() : this.StartSharing();
+
+		this.screenshotButton = doc.createElement("button");
+		this.screenshotButton.type = "button";
+		this.screenshotButton.className = "ares-composer-icon ares-screenshot";
+		this.screenshotButton.title = "Add a screenshot";
+		this.screenshotButton.setAttribute("aria-label", "Add a screenshot to the message");
+		this.screenshotButton.onclick = ()=> this.AddScreenshot();
+
+		this.screenVideo = doc.createElement("video");
+		this.screenVideo.className = "ares-share-video";
+		this.screenVideo.muted = true;
+		this.screenVideo.playsInline = true;
+		this.screenVideo.setAttribute("aria-hidden", "true");
+
+		this.settingsMenu.append(this.shareButton, this.screenshotButton, this.screenVideo, this.modeButton, this.settingsSummary, this.settingsPanel);
+		this.UpdateShareControls();
 		this.chatPane.appendChild(this.settingsMenu);
 
 		this.agentSelect.onchange = ()=> this.LoadModels(this.agentSelect.value);
@@ -298,14 +338,266 @@ class Ares extends Window {
 		this.modeButton.textContent = autonomous ? "Autonomous" : "Supervised";
 		this.modeButton.classList.toggle("ares-mode-autonomous", autonomous);
 		this.modeButton.title = autonomous
-			? "Autonomous: A.R.E.S. runs tools without asking. Select to ask before each one."
-			: "Supervised: A.R.E.S. asks before running each tool. Select to run tools without asking.";
+			? "Autonomous: in this conversation, A.R.E.S. runs tools without asking. Select to ask before each one."
+			: "Supervised: in this conversation, A.R.E.S. asks before running each tool. Select to run tools without asking.";
 	}
 
+	//Each conversation has its own mode. A new one starts supervised.
 	SetAutonomous(autonomous) {
 		this.args.autonomous = autonomous;
 		this.UpdateModeButton();
 		if (autonomous) this.ApprovePending();
+		this.SaveMode();
+	}
+
+	//The mode is saved with the conversation, and applies to the response it is giving.
+	//A conversation that is not saved yet sends it with its first message.
+	async SaveMode() {
+		const id = this.args.conversationId;
+		if (!id || !this.canUse) return;
+
+		try {
+			const response = await fetch(`ares/history/mode?id=${encodeURIComponent(id)}&autonomous=${this.args.autonomous === true}`, {method:"POST"});
+			if (response.status !== 200) LOADER.HttpErrorHandler(response.status);
+			const result = await response.json();
+			if (result.error) throw new Error(result.error);
+		}
+		catch (ex) {
+			if (!this.isClosed) this.ConfirmBox(`Unable to save this conversation's mode: ${ex.message ?? ex}`, true, "mono/error.svg");
+		}
+	}
+
+	//The share button, and the screenshot one beside it while sharing.
+	UpdateShareControls() {
+		const sharing = !!this.screenStream;
+		this.shareButton.hidden = !navigator.mediaDevices?.getDisplayMedia;
+		this.shareButton.disabled = !this.canUse;
+		this.shareButton.classList.toggle("ares-sharing", sharing);
+		this.shareButton.setAttribute("aria-pressed", String(sharing));
+		this.shareButton.title = sharing ? "Stop sharing" : "Share screen";
+		this.shareButton.setAttribute("aria-label", sharing ? "Stop sharing the screen" : "Share a screen or a window");
+
+		this.screenshotButton.hidden = !sharing;
+		this.screenshotButton.disabled = !this.canUse || this.screenCountdown;
+	}
+
+	async StartSharing() {
+		if (!this.canUse || this.screenStream) return;
+
+		let stream;
+		try {
+			//a few frames a second are enough: screenshots are taken when asked for
+			stream = await navigator.mediaDevices.getDisplayMedia({
+				video: {frameRate:{ideal:5, max:15}},
+				audio: false,
+				selfBrowserSurface: "exclude",
+				surfaceSwitching: "include"
+			});
+		}
+		catch (ex) {
+			if (ex.name !== "NotAllowedError" && ex.name !== "AbortError") {
+				this.ConfirmBox(`Unable to share the screen: ${ex.message ?? ex}`, true, "mono/screenshare.svg");
+			}
+			return;
+		}
+
+		if (this.isClosed || !this.canUse || this.screenStream) {
+			for (const track of stream.getTracks()) track.stop();
+			return;
+		}
+
+		this.screenStream = stream;
+		stream.getVideoTracks()[0]?.addEventListener("ended", ()=> {
+			if (this.screenStream === stream) this.StopSharing();
+		});
+
+		this.screenVideo.srcObject = stream;
+		this.screenVideo.play().catch(()=> {});
+		this.UpdateShareControls();
+	}
+
+	StopSharing() {
+		if (!this.screenStream) return;
+
+		for (const track of this.screenStream.getTracks()) track.stop();
+		this.screenStream = null;
+		this.screenVideo.pause();
+		this.screenVideo.srcObject = null;
+		this.UpdateShareControls();
+	}
+
+	//One frame of the shared screen as a JPEG data URL, at most IMAGE_EDGE pixels on its longer side.
+	//With the whole screen shared, it counts down first, for the user to bring up what they need help with.
+	async CaptureScreen() {
+		const stream = this.screenStream;
+		const track = stream.getVideoTracks()[0];
+
+		this.screenCountdown = true;
+		this.UpdateShareControls();
+
+		try {
+			if (track?.getSettings().displaySurface === "monitor") {
+				this.screenshotButton.classList.add("ares-counting");
+				for (let seconds = Ares.SCREENSHOT_DELAY; seconds > 0; seconds--) {
+					this.screenshotButton.textContent = String(seconds);
+					await new Promise(resolve=> setTimeout(resolve, 1000));
+					if (this.screenStream !== stream) throw new Error("Screen sharing stopped.");
+				}
+			}
+
+			//from the track itself where the browser can, as a hidden page may not draw its video
+			let source = null;
+			if (typeof ImageCapture === "function" && track) {
+				source = await new ImageCapture(track).grabFrame().catch(()=> null);
+			}
+
+			if (!source) {
+				const video = this.screenVideo;
+				if (!video.videoWidth) {
+					await new Promise((resolve, reject)=> {
+						const timer = setTimeout(()=> reject(new Error("The shared screen sent no picture.")), 5000);
+						video.addEventListener("loadeddata", ()=> { clearTimeout(timer); resolve(); }, {once:true});
+					});
+				}
+				source = video;
+			}
+
+			try {
+				return Ares.EncodeImage(this.content.ownerDocument, source, source.videoWidth ?? source.width, source.videoHeight ?? source.height);
+			}
+			finally {
+				source.close?.();
+			}
+		}
+		finally {
+			this.screenshotButton.classList.remove("ares-counting");
+			this.screenshotButton.textContent = "";
+			this.screenCountdown = false;
+			this.UpdateShareControls();
+		}
+	}
+
+	//An image as the agents read it: a JPEG data URL, at most IMAGE_EDGE pixels on its longer side, white where it was transparent.
+	static EncodeImage(doc, source, width, height) {
+		const scale = Math.min(1, Ares.IMAGE_EDGE / Math.max(width, height));
+		const canvas = doc.createElement("canvas");
+		canvas.width = Math.max(1, Math.round(width * scale));
+		canvas.height = Math.max(1, Math.round(height * scale));
+
+		const context = canvas.getContext("2d");
+		context.fillStyle = "#fff";
+		context.fillRect(0, 0, canvas.width, canvas.height);
+		context.drawImage(source, 0, 0, canvas.width, canvas.height);
+		return canvas.toDataURL("image/jpeg", Ares.IMAGE_QUALITY);
+	}
+
+	//Whether the message has room for one more image, and says so when it has not.
+	HasRoomForImage() {
+		if (this.input.querySelectorAll("img.ares-image").length < Ares.MAX_IMAGES) return true;
+		this.ConfirmBox(`A message can have up to ${Ares.MAX_IMAGES} images.`, true, "mono/ares.svg");
+		return false;
+	}
+
+	//Text as plain text, and image files as base64 images in the message.
+	async InsertTransfer(data) {
+		if (!data) return;
+
+		const files = [...data.files].filter(file=> file.type.startsWith("image/"));
+		if (!files.length) {
+			const text = data.getData("text/plain");
+			if (text) this.input.ownerDocument.execCommand("insertText", false, text);
+			return;
+		}
+
+		if (!this.canUse) return;
+
+		for (const file of files) {
+			if (!this.HasRoomForImage()) return;
+
+			if (file.size > Ares.MAX_IMAGE_FILE) {
+				this.ConfirmBox("The image is too large.", true, "mono/ares.svg");
+				continue;
+			}
+
+			let image;
+			try {
+				const bitmap = await createImageBitmap(file);
+				try {
+					image = Ares.EncodeImage(this.input.ownerDocument, bitmap, bitmap.width, bitmap.height);
+				}
+				finally {
+					bitmap.close();
+				}
+			}
+			catch {
+				if (!this.isClosed) this.ConfirmBox("Unable to read the image. Paste a PNG, JPEG, GIF or WebP image.", true, "mono/ares.svg");
+				continue;
+			}
+
+			if (this.isClosed) return;
+			this.InsertImage(image);
+		}
+	}
+
+	//An image into the message, at the caret when it is there, ready to be sent with it.
+	InsertImage(source) {
+		const doc = this.input.ownerDocument;
+		const image = doc.createElement("img");
+		image.className = "ares-image";
+		image.src = source;
+		image.alt = "Image";
+
+		//an image is read asynchronously, by then the caret may have left the message
+		const selection = doc.getSelection();
+		const range = selection?.rangeCount && this.input.contains(selection.getRangeAt(0).commonAncestorContainer) ? selection.getRangeAt(0) : doc.createRange();
+		if (!this.input.contains(range.commonAncestorContainer)) {
+			range.selectNodeContents(this.input);
+			range.collapse(false);
+		}
+
+		range.deleteContents();
+		range.insertNode(image);
+		range.setStartAfter(image);
+		range.collapse(true);
+		selection?.removeAllRanges();
+		selection?.addRange(range);
+		this.input.focus({preventScroll:true});
+	}
+
+	//A screenshot into the message.
+	async AddScreenshot() {
+		if (!this.canUse || !this.screenStream || this.screenCountdown || !this.HasRoomForImage()) return;
+
+		let screenshot;
+		try {
+			screenshot = await this.CaptureScreen();
+		}
+		catch (ex) {
+			if (!this.isClosed) this.ConfirmBox(`Unable to take a screenshot: ${ex.message ?? ex}`, true, "mono/screenshare.svg");
+			return;
+		}
+
+		if (!this.isClosed) this.InsertImage(screenshot);
+	}
+
+	//What a message showed: its images while this window has them, a click zooms one like in the team chat.
+	CreateImageThumbnail(source) {
+		const image = this.content.ownerDocument.createElement("img");
+		image.className = "ares-image-thumbnail";
+		image.src = source;
+		image.alt = "An image sent with this message";
+		image.tabIndex = 0;
+		this.AttachImagePreview(image);
+		return image;
+	}
+
+	//Images are not saved, a saved message only says how many it had.
+	static CreateImageNote(doc, count) {
+		const note = doc.createElement("div");
+		note.className = "ares-image-note";
+		note.textContent = count === 1 ? "1 image" : `${count} images`;
+		note.title = "Images are not saved in the history";
+		return note;
 	}
 
 	//Autonomous also answers the calls that wait, of a response that began supervised.
@@ -816,6 +1108,8 @@ class Ares extends Window {
 
 		delete this.args.conversationId;
 		delete this.args.conversationRevision;
+		this.args.autonomous = false;
+		this.UpdateModeButton();
 
 		this.SetTitle("A.R.E.S.");
 		this.RestoreConversationView(null);
@@ -1193,9 +1487,16 @@ class Ares extends Window {
 			for (const message of saved.messages) {
 				const time = Ares.FormatTimestamp(message.time);
 				const incoming = message.role === "assistant";
-				const bubble = this.CreateTextBubble(message.content, incoming ? "in" : "out", incoming ? `ares:${message.agent}` : KEEP.username,
-					incoming ? `${message.agentName} - ${message.model}` : "", incoming ? "var(--clr-accent)" : KEEP.color, time,
-					incoming && message.status === "completed" ? message.requestId : null);
+				//a message of images alone has no text, only its note
+				const bubble = !incoming && !message.content && message.screenshots > 0
+					? this.CreateBubble("out", KEEP.username, "", KEEP.color, time)
+					: this.CreateTextBubble(message.content, incoming ? "in" : "out", incoming ? `ares:${message.agent}` : KEEP.username,
+						incoming ? `${message.agentName} - ${message.model}` : "", incoming ? "var(--clr-accent)" : KEEP.color, time,
+						incoming && message.status === "completed" ? message.requestId : null);
+				if (!incoming && bubble && message.screenshots > 0) {
+					bubble.appendChild(Ares.CreateImageNote(bubble.ownerDocument, message.screenshots));
+				}
+
 				if (incoming && bubble && message.reasoningText) {
 					const expanded = expandedRequestId !== null && message.requestId === expandedRequestId;
 					this.RenderReasoning(bubble, message.reasoningText, expanded);
@@ -1225,13 +1526,19 @@ class Ares extends Window {
 			if (this.pendingResponse) {
 				const pending = this.pendingResponse;
 				const time = Ares.FormatTimestamp(pending.time);
-				this.CreateTextBubble(pending.text, "out", KEEP.username, "", KEEP.color, time);
+				const request = this.requests.get(saved.id);
+				const sent = pending.text ? this.CreateTextBubble(pending.text, "out", KEEP.username, "", KEEP.color, time) : this.CreateBubble("out", KEEP.username, "", KEEP.color, time);
+				if (sent && request?.requestId === pending.requestId && request.images.length) {
+					for (const image of request.images) sent.appendChild(this.CreateImageThumbnail(image));
+				}
+				else if (sent && pending.screenshots > 0) {
+					sent.appendChild(Ares.CreateImageNote(sent.ownerDocument, pending.screenshots));
+				}
 
 				const reply = this.CreateThinkingBubble(pending.agent, pending.agentName, pending.model, time);
 				this.pendingResponse = {...pending, bubble:reply};
 				this.chatBox.setAttribute("aria-busy", "true");
 
-				const request = this.requests.get(saved.id);
 				const text = request?.requestId === pending.requestId && request.responseText.length > (pending.response?.length ?? 0) ? request.responseText : pending.response;
 				const reasoningText = request?.requestId === pending.requestId && request.reasoningText.length > (pending.reasoningText?.length ?? 0) ? request.reasoningText : pending.reasoningText;
 				const tools = request?.requestId === pending.requestId && request.tools.length > (pending.tools?.length ?? 0) ? request.tools : pending.tools;
@@ -1277,6 +1584,10 @@ class Ares extends Window {
 
 			this.SaveConversationView();
 			this.StopHistoryPolling();
+
+			//before its waiting calls render, which autonomous answers
+			this.args.autonomous = saved.autonomous === true;
+			this.UpdateModeButton();
 			this.RestoreConversation(saved);
 			this.RestoreConversationView(saved.id);
 
@@ -1421,19 +1732,24 @@ class Ares extends Window {
 		}
 
 		//Preserve Markdown indentation and the editor's visual line breaks.
-		const text = this.input.innerText.replaceAll(" ", " ").replace(/\r\n?/g, "\n").replace(/^\n+|\n+$/g, "");
+		let text = this.input.innerText.replaceAll(" ", " ").replace(/\r\n?/g, "\n").replace(/^\n+|\n+$/g, "");
+		const images = Array.from(this.input.querySelectorAll("img.ares-image"), image=> image.src);
 
 		if (text.length > Chat.MAX_TEXT_LENGTH) {
 			this.ConfirmBox(`The message is too long, the limit is ${Chat.MAX_TEXT_LENGTH} characters.`, true, "mono/ares.svg");
 			return;
 		}
 
-		if (this.input.querySelector("img")) {
-			this.ConfirmBox("Only text messages are supported for now.", true, "mono/ares.svg");
+		if (images.length > Ares.MAX_IMAGES) {
+			this.ConfirmBox(`A message can have up to ${Ares.MAX_IMAGES} images.`, true, "mono/ares.svg");
 			return;
 		}
 
-		if (text.trim().length === 0) return;
+		//a message of images alone says so
+		if (text.trim().length === 0) {
+			if (!images.length) return;
+			text = Ares.AttachedImagesText(images.length);
+		}
 
 		const connection = this.connection;
 		if (!this.args.conversationId) this.conversationViews.delete(null);
@@ -1445,7 +1761,7 @@ class Ares extends Window {
 		const reasoning = this.GetReasoningLevel();
 		const requestId = UI.GenerateUuid();
 		const controller = new AbortController();
-		const request = {controller, requestId, responseText:"", reasoningText:"", tools:[], approvals:[], accepted:false};
+		const request = {controller, requestId, responseText:"", reasoningText:"", tools:[], approvals:[], accepted:false, images};
 		this.requests.set(conversationId, request);
 		this.UpdateHistoryControls();
 		this.chatBox.setAttribute("aria-busy", "true");
@@ -1455,12 +1771,13 @@ class Ares extends Window {
 		const nowString = Ares.FormatTimestamp(now);
 
 		const bubble = this.CreateTextBubble(text, "out", KEEP.username, "", KEEP.color, nowString);
+		for (const image of images) bubble.appendChild(this.CreateImageThumbnail(image));
 		bubble.style.color = "var(--clr-pane)";
 		bubble.style.backgroundColor = "transparent";
 		bubble.style.boxShadow = "var(--clr-pane) 0 0 0 2px inset";
 
 		const reply = this.CreateThinkingBubble(connection.agent, connection.agentName, connection.modelName, nowString);
-		this.pendingResponse = {requestId, text, time:now, agent:connection.agent, agentName:connection.agentName, model:connection.model, reasoning, response:"", reasoningText:"", tools:[], approvals:[], bubble:reply};
+		this.pendingResponse = {requestId, text, time:now, agent:connection.agent, agentName:connection.agentName, model:connection.model, reasoning, response:"", reasoningText:"", tools:[], approvals:[], screenshots:images.length, bubble:reply};
 		this.ClearInput();
 
 		let terminal = false;
@@ -1481,7 +1798,7 @@ class Ares extends Window {
 			const response = await fetch(`ares/chat?id=${encodeURIComponent(connection.agent)}`, {
 				method: "POST",
 				headers: {"Content-Type":"application/json"},
-				body: JSON.stringify({model:connection.model, revision:connection.revision, text, conversationId, conversationRevision, requestId, reasoning:reasoning || undefined, autonomous:this.args.autonomous === true}),
+				body: JSON.stringify({model:connection.model, revision:connection.revision, text, conversationId, conversationRevision, requestId, reasoning:reasoning || undefined, autonomous:this.args.autonomous === true, frames:images.length ? images : undefined}),
 				signal: controller.signal
 			});
 

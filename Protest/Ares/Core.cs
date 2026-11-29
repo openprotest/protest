@@ -19,6 +19,7 @@ internal static partial class Core {
 
     private const int MAX_PAYLOAD = 64 * 1024;
     private const int MAX_CHAT_PAYLOAD = 1024 * 1024;
+    private const int MAX_CHAT_REQUEST = 8 * 1024 * 1024; //with images
     private const int MAX_TEXT_LENGTH = 8192;
 
     private static readonly Lock mutex = new Lock();
@@ -230,16 +231,23 @@ internal static partial class Core {
     }
 
     public static async Task<byte[]> ChatAsync(HttpListenerContext ctx) {
-        using JsonDocument doc = ReadJsonBody(ctx, MAX_CHAT_PAYLOAD);
+        using JsonDocument doc = ReadJsonBody(ctx, MAX_CHAT_REQUEST);
         if (doc is null || doc.RootElement.ValueKind != JsonValueKind.Object) return Data.CODE_INVALID_ARGUMENT.Array;
 
         JsonElement root = doc.RootElement;
         string model = GetString(root, "model");
         string text = GetString(root, "text");
 
+        if (ReadFrames(root, out Frame[] frames) is string frameError) {
+            return frameError.Length == 0 ? Data.CODE_INVALID_ARGUMENT.Array : Error(frameError);
+        }
+
         //Older clients may start a new conversation with one user message, never supply saved history.
         if (text is null && ReadMessages(root) is Message[] legacy && legacy.Length == 1) text = legacy[0].Content;
-        if (String.IsNullOrWhiteSpace(model) || model.Length > 256 || model.Any(Char.IsControl) || String.IsNullOrWhiteSpace(text) || text.Length > MAX_TEXT_LENGTH) {
+
+        //a message can be its images alone, without text
+        if (frames.Length > 0 && String.IsNullOrWhiteSpace(text)) text = String.Empty;
+        if (String.IsNullOrWhiteSpace(model) || model.Length > 256 || model.Any(Char.IsControl) || (String.IsNullOrWhiteSpace(text) && frames.Length == 0) || text.Length > MAX_TEXT_LENGTH) {
             return Error("Enter a text message of up to 8192 characters.");
         }
 
@@ -280,7 +288,7 @@ internal static partial class Core {
         HistoryTurn turn;
         Message[] messages;
         try {
-            turn = history.Begin(owner, conversationId, conversationRevision, requestId, text, agent.Id, agent.Name, model, reasoning);
+            turn = history.Begin(owner, conversationId, conversationRevision, requestId, text, agent.Id, agent.Name, model, reasoning, frames.Length, autonomous);
         }
         catch (Exception ex) when (ex is InvalidOperationException or ArgumentException) {
             return Error(ex.Message);
@@ -293,7 +301,7 @@ internal static partial class Core {
         List<Message> context = new List<Message>();
         for (int i = 0; i + 1 < turn.Conversation.Messages.Length; i++) {
             if (turn.Conversation.Messages[i].Role != "user" || turn.Conversation.Messages[i].Status != "completed" || turn.Conversation.Messages[i + 1].Role != "assistant" || turn.Conversation.Messages[i + 1].Status != "completed") continue;
-            context.Add(new Message("user", turn.Conversation.Messages[i].Content));
+            context.Add(new Message("user", ContextText(turn.Conversation.Messages[i])));
             context.Add(new Message("assistant", turn.Conversation.Messages[++i].Content));
         }
 
@@ -334,7 +342,10 @@ internal static partial class Core {
             }
         }
 
+        //The conversation's mode can change while it answers: autonomous runs the calls without asking.
         async Task<bool?[]> AskUserAsync(ToolApproval[] approvals) {
+            if (turn.Autonomous) return approvals.Select(_ => (bool?)true).ToArray();
+
             Task<bool>[] answers = new Task<bool>[approvals.Length];
             for (int i = 0; i < approvals.Length; i++) {
                 answers[i] = history.RequestApproval(turn, approvals[i]);
@@ -367,10 +378,11 @@ internal static partial class Core {
                 catch (Exception ex) when (ex is HttpRequestException or JsonException or OperationCanceledException) {
                     error = "Unable to verify this model's reasoning settings. Select Default or try again.";
                 }
+            }
 
-                if (error is not null) {
-                    throw new InvalidOperationException(error);
-                }
+            if (error is null && frames.Length > 0) error = await CheckVisionAsync(agent, model, generation);
+            if (error is not null) {
+                throw new InvalidOperationException(error);
             }
 
             bool current;
@@ -391,7 +403,8 @@ internal static partial class Core {
             }, ctx, onTool: async tool => {
                 history.AppendTool(turn, tool);
                 await SendEvent(new { type = "tool", id = tool.Id, name = tool.Name, arguments = tool.Arguments, result = tool.Result }, generation);
-            }, usedTools: turn.Conversation.Messages.Where(message => message.Tools is not null).SelectMany(message => message.Tools).Select(tool => tool.Name).ToArray(), approve: autonomous ? null : AskUserAsync);
+            }, usedTools: turn.Conversation.Messages.Where(message => message.Tools is not null).SelectMany(message => message.Tools).Select(tool => tool.Name).ToArray(), approve: AskUserAsync,
+            persona: frames.Length > 0 ? GUIDANCE_PERSONA : null, frames: frames);
 
             lock (mutex) {
                 current = ReadAgent(agent.Id) == agent;
@@ -452,6 +465,13 @@ internal static partial class Core {
         return null;
     }
 
+    //An earlier message as the model reads it again. Its images are not kept: one that was only images says it had them,
+    //as providers refuse an empty message.
+    private static string ContextText(HistoryMessage message) =>
+        message.Content.Length > 0 || message.Screenshots is not > 0 ? message.Content : $"[{ImageCount(message.Screenshots.Value)}]";
+
+    private static string ImageCount(int count) => count == 1 ? "1 image" : $"{count} images";
+
     private static async Task WriteChatEventAsync(HttpListenerContext ctx, object value, CancellationToken token = default) {
         byte[] bytes = Encoding.UTF8.GetBytes(JsonSerializer.Serialize(value, jsonOptions) + "\n");
         await ctx.Response.OutputStream.WriteAsync(bytes, token);
@@ -479,7 +499,7 @@ internal static partial class Core {
 
     private static bool IsOpenAiCompatible(string type) => type is "openai" or "xai" or "google";
 
-    internal static async Task<string> FetchReplyAsync(string type, string key, string model, Message[] messages, HttpClient client, CancellationToken token = default, string endpoint = null, Func<string, Task> onText = null, string reasoning = null, Func<string, Task> onReasoning = null, HttpListenerContext ctx = null, Func<ToolResult, Task> onTool = null, string[] usedTools = null, Func<ToolApproval[], Task<bool?[]>> approve = null) {
+    internal static async Task<string> FetchReplyAsync(string type, string key, string model, Message[] messages, HttpClient client, CancellationToken token = default, string endpoint = null, Func<string, Task> onText = null, string reasoning = null, Func<string, Task> onReasoning = null, HttpListenerContext ctx = null, Func<ToolResult, Task> onTool = null, string[] usedTools = null, Func<ToolApproval[], Task<bool?[]>> approve = null, string persona = null, Frame[] frames = null) {
         string address = type switch {
             "openai"    => "https://api.openai.com/v1/chat/completions",
             "xai"       => "https://api.x.ai/v1/chat/completions",
@@ -492,9 +512,14 @@ internal static partial class Core {
         //Tool rounds append to requestMessages, the payload holds a reference to the same list.
         List<object> requestMessages = new List<object>();
         if (type != "anthropic") {
-            requestMessages.Add(new Message(PersonaRole(type, model), PERSONA));
+            requestMessages.Add(new Message(PersonaRole(type, model), persona ?? PERSONA));
         }
         requestMessages.AddRange(messages);
+
+        //Images go with the last message, the one they came with.
+        if (frames is { Length: > 0 }) {
+            requestMessages[^1] = WithFrames(type, messages[^1], frames);
+        }
 
         Dictionary<string, object> payload = new Dictionary<string, object> {
             ["model"] = model, ["messages"] = requestMessages, ["stream"] = onText is not null
@@ -538,7 +563,7 @@ internal static partial class Core {
             }
         }
         else if (type == "anthropic") {
-            payload["system"] = PERSONA;
+            payload["system"] = persona ?? PERSONA;
             payload["max_tokens"] = 4096;
             if (!String.IsNullOrEmpty(reasoning)) {
                 payload["output_config"] = new Dictionary<string, string> { ["effort"] = reasoning };

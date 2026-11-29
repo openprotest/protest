@@ -1,11 +1,17 @@
 #if DEBUG
 using System.Text;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 
 namespace Protest.Ares;
 
 internal static partial class Core {
+    //Images, as base64, would fill the console.
+    [GeneratedRegex(@"[A-Za-z0-9+/]{512,}={0,2}")]
+    private static partial Regex LongBase64();
+
     private static void LogProviderChatJson(string json, bool incoming) {
+        json = LongBase64().Replace(json, match => $"[{match.Length} base64 characters]");
         string contentColor = incoming ? "\u001b[38;2;122;212;43m" : "\u001b[38;2;255;128;0m";
         string mutedColor = incoming ? "\u001b[38;2;85;140;55m" : "\u001b[38;2;166;100;33m";
         string direction = incoming ? "->" : "<-";

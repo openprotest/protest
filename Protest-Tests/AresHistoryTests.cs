@@ -60,6 +60,48 @@ public class AresHistoryTests {
         });
     }
 
+    //Each conversation has its own mode: supervised by default, saved with it, kept by its branches, and applied at once
+    //to the response it is giving, where autonomous answers the calls that wait. A mode change is not a new revision.
+    [Test]
+    public async Task EachConversationKeepsItsOwnMode() {
+        Ares.HistoryTurn first = store.Begin("alice", null!, 0, Guid.NewGuid().ToString(), "**Question**", autonomous: true);
+        Ares.Conversation autonomous = Save(first);
+        store.Release(first);
+
+        Ares.HistoryTurn other = Begin();
+        Ares.Conversation supervised = Save(other);
+        store.Release(other);
+
+        Ares.HistoryTurn running = Begin("alice", supervised.Id, supervised.Revision);
+        Task<bool> waiting = store.RequestApproval(running, new Ares.ToolApproval("call", "ping", "{}"));
+        bool switched = store.SetMode("alice", supervised.Id, true);
+        bool answered = await waiting.WaitAsync(TimeSpan.FromSeconds(5));
+        bool runningMode = running.Autonomous;
+        bool? pendingView = store.GetState("alice", supervised.Id).Conversation.Autonomous;
+        Ares.Conversation completed = Save(running);
+        store.Release(running);
+
+        bool reverted = store.SetMode("alice", autonomous.Id, false);
+        Ares.Conversation saved = store.Get("alice", autonomous.Id);
+        Ares.Conversation branch = store.Branch("alice", completed.Id, running.RequestId);
+
+        Assert.Multiple(() => {
+            Assert.That(autonomous.Autonomous, Is.True);
+            Assert.That(supervised.Autonomous, Is.Null, "supervised by default");
+            Assert.That(switched && answered && runningMode, Is.True, "applies to the running response");
+            Assert.That(pendingView, Is.True);
+            Assert.That(completed.Autonomous, Is.True);
+            Assert.That(reverted, Is.True);
+            Assert.That(saved.Autonomous, Is.Null);
+            Assert.That(saved.Revision, Is.EqualTo(autonomous.Revision), "not a new revision");
+            Assert.That(branch.Autonomous, Is.True, "a branch keeps its mode");
+            Assert.That(store.SetMode("bob", autonomous.Id, true), Is.False, "only its owner");
+            Assert.That(store.SetMode("alice", Guid.NewGuid().ToString(), true), Is.False);
+            Assert.That(Auth.PopulateAccessPath(["ares:write"]), Does.Contain("/ares/history/mode"));
+            Assert.That(Router.routes["/ares/history/mode"].RequiredMethod, Is.EqualTo("POST"));
+        });
+    }
+
     [Test]
     public void ConversationsAreIsolatedByOwnerAndPathsAreNotUserControlled() {
         Ares.HistoryTurn turn = Begin();

@@ -556,7 +556,6 @@
 	opacity: 1;
 }
 
-/*Statuses are short, let the host column wrap instead.*/
 .ares-box .ares-tool:is([data-tool="ping"], [data-tool="arp_ping"]) > .ares-tool-body {
 	grid-template-columns: auto minmax(0, auto) max-content auto;
 }
@@ -1191,7 +1190,7 @@
 	box-sizing: border-box;
 	min-width: 0;
 	height: 28px;
-	margin: 0;
+	margin: 0 0 0 auto;
 	padding: 4px 12px 4px 10px;
 	border-radius: 12px;
 	font-size: inherit;
@@ -1234,6 +1233,123 @@
 	outline-offset: 2px;
 }
 
+/*Screen sharing, on the left: subtle until sharing, then the screenshot button shows beside it.*/
+.ares-composer-icon {
+	flex: none;
+	display: grid;
+	place-items: center;
+	box-sizing: border-box;
+	width: 28px;
+	min-width: 28px;
+	height: 28px;
+	margin: 0;
+	padding: 0;
+	border-radius: 50%;
+	font-size: inherit;
+	font-weight: 600;
+	color: var(--clr-pane);
+	background-color: transparent;
+	box-shadow: none;
+	opacity: .6;
+	transition: opacity .2s, background-color .2s, color .2s;
+}
+
+.ares-composer-icon::before {
+	content: "";
+	width: 16px;
+	height: 16px;
+	background-color: currentColor;
+	mask: url(mono/screenshare.svg) center / contain no-repeat;
+}
+
+.ares-composer-icon[hidden] {
+	display: none;
+}
+
+.ares-composer-icon:disabled {
+	background-color: transparent;
+	filter: none;
+	opacity: .3;
+}
+
+.ares-composer-icon:not(:disabled):hover {
+	opacity: 1;
+	background-color: rgb(128,128,128,.25);
+}
+
+.ares-composer-icon:focus {
+	animation: none;
+	box-shadow: none;
+	outline: none;
+}
+
+.ares-composer-icon:focus-visible {
+	opacity: 1;
+	outline: 2px solid var(--clr-accent);
+	outline-offset: 2px;
+}
+
+.ares-share.ares-sharing {
+	opacity: 1;
+	color: var(--clr-accent);
+}
+
+.ares-screenshot {
+	opacity: .9;
+}
+
+.ares-screenshot::before {
+	mask-image: url(mono/screenrecord.svg);
+}
+
+.ares-screenshot.ares-counting::before {
+	display: none;
+}
+
+.ares-share-video {
+	position: absolute;
+	width: 1px;
+	height: 1px;
+	opacity: 0;
+	pointer-events: none;
+}
+
+.ares-input img.ares-image {
+	height: 56px;
+	max-width: 100%;
+	margin: 2px 4px 2px 0;
+	border-radius: 4px;
+	vertical-align: bottom;
+	box-shadow: rgb(0,0,0,.3) 0 0 0 1px;
+}
+
+.ares-box .ares-image-thumbnail {
+	display: block;
+	max-width: min(240px, 100%);
+	max-height: 160px;
+	margin: 6px 0 2px auto;
+	border-radius: 4px;
+	cursor: zoom-in;
+}
+
+.ares-box .ares-image-note {
+	display: flex;
+	justify-content: flex-end;
+	align-items: center;
+	gap: 4px;
+	margin-top: 4px;
+	font-size: small;
+	opacity: .75;
+}
+
+.ares-box .ares-image-note::before {
+	content: "";
+	width: 14px;
+	height: 14px;
+	background-color: currentColor;
+	mask: url(mono/screenrecord.svg) center / contain no-repeat;
+}
+
 .ares-settings-summary {
 	box-sizing: border-box;
 	width: fit-content;
@@ -1241,7 +1357,6 @@
 	max-width: 100%;
 	height: 28px;
 	padding: 4px 12px;
-	margin-left: auto;
 	overflow: hidden;
 	text-overflow: ellipsis;
 	white-space: nowrap;
