@@ -6,20 +6,24 @@ using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using System.Threading;
+using System.Threading.Tasks;
 using Protest.Http;
 
 namespace Protest.Ares;
 
 internal static partial class Core {
-    internal sealed record HistoryMessage(string Id, string Role, string Content, long Time, string Status, string RequestId, string Agent = null, string AgentName = null, string Provider = null, string Model = null, string Reasoning = null, string Error = null, string ReasoningText = null);
+    internal sealed record HistoryMessage(string Id, string Role, string Content, long Time, string Status, string RequestId, string Agent = null, string AgentName = null, string Provider = null, string Model = null, string Reasoning = null, string Error = null, string ReasoningText = null, ToolResult[] Tools = null);
     internal sealed record Conversation(int SchemaVersion, string Id, string Owner, string Title, long CreatedAt, long UpdatedAt, int Revision, HistoryMessage[] Messages);
     internal sealed record HistoryTurn(Conversation Conversation, string RequestId, string Text, long Time, string Agent = null, string AgentName = null, string Model = null, string Reasoning = null) {
         internal StringBuilder Response { get; } = new StringBuilder();
         internal StringBuilder ReasoningText { get; } = new StringBuilder();
+        internal List<ToolResult> Tools { get; } = new List<ToolResult>();
+        internal List<ToolApproval> Approvals { get; } = new List<ToolApproval>();
+        internal Dictionary<string, TaskCompletionSource<bool>> Answers { get; } = new Dictionary<string, TaskCompletionSource<bool>>();
         internal CancellationTokenSource Generation { get; } = new CancellationTokenSource();
         internal bool Saved { get; set; }
     }
-    internal sealed record PendingResponse(string RequestId, string Text, long Time, string Agent, string AgentName, string Model, string Reasoning, string Response, string ReasoningText);
+    internal sealed record PendingResponse(string RequestId, string Text, long Time, string Agent, string AgentName, string Model, string Reasoning, string Response, string ReasoningText, ToolResult[] Tools, ToolApproval[] Approvals);
     internal sealed record HistoryState(Conversation Conversation, PendingResponse Pending);
     internal static readonly HistoryStore history = new HistoryStore(Data.DIR_ARES_HISTORY);
 
@@ -48,6 +52,10 @@ internal static partial class Core {
                 if (conversation.Messages[i] is null || conversation.Messages[i].Role is not ("user" or "assistant") || conversation.Messages[i].Content is null || conversation.Messages[i].Status is not ("completed" or "interrupted")){
                     throw new JsonException("Invalid conversation messages");
                 }
+
+                if (conversation.Messages[i].Tools?.Any(tool => tool?.Name is null || tool.Arguments is null || tool.Result is null) == true) {
+                    throw new JsonException("Invalid conversation tool results");
+                }
             }
 
             return conversation;
@@ -63,7 +71,7 @@ internal static partial class Core {
             if (String.IsNullOrEmpty(owner) || !Guid.TryParse(id, out Guid guid)) return null;
             lock (gate) {
                 if (active.TryGetValue(Key(owner, guid.ToString()), out HistoryTurn turn)) {
-                    return new HistoryState(turn.Conversation, new PendingResponse(turn.RequestId, turn.Text, turn.Time, turn.Agent, turn.AgentName, turn.Model, turn.Reasoning, turn.Response.ToString(), turn.ReasoningText.ToString()));
+                    return new HistoryState(turn.Conversation, new PendingResponse(turn.RequestId, turn.Text, turn.Time, turn.Agent, turn.AgentName, turn.Model, turn.Reasoning, turn.Response.ToString(), turn.ReasoningText.ToString(), turn.Tools.ToArray(), turn.Approvals.ToArray()));
                 }
                 Conversation value = Read(owner, guid.ToString());
                 return value is null ? null : new HistoryState(value, null);
@@ -87,17 +95,66 @@ internal static partial class Core {
             }
         }
 
+        //Callers hold the gate. A turn is current from Begin until Release.
+        private bool IsCurrent(HistoryTurn turn) =>
+            active.TryGetValue(Key(turn.Conversation.Owner, turn.Conversation.Id), out HistoryTurn activeTurn) && ReferenceEquals(activeTurn, turn);
+
+        private void RequireCurrent(HistoryTurn turn) {
+            if (!IsCurrent(turn)) throw new InvalidOperationException("This conversation is not active");
+        }
+
         internal void Append(HistoryTurn turn, string text) {
             lock (gate) {
-                if (!active.TryGetValue(Key(turn.Conversation.Owner, turn.Conversation.Id), out HistoryTurn activeTurn) || !ReferenceEquals(activeTurn, turn)) throw new InvalidOperationException("This conversation is not active");
+                RequireCurrent(turn);
                 turn.Response.Append(text);
             }
         }
 
         internal void AppendReasoning(HistoryTurn turn, string text) {
             lock (gate) {
-                if (!active.TryGetValue(Key(turn.Conversation.Owner, turn.Conversation.Id), out HistoryTurn activeTurn) || !ReferenceEquals(activeTurn, turn)) throw new InvalidOperationException("This conversation is not active");
+                RequireCurrent(turn);
                 turn.ReasoningText.Append(text);
+            }
+        }
+
+        //A tool's result takes the place of its approval, at once, so a reload never shows both or neither.
+        internal void AppendTool(HistoryTurn turn, ToolResult tool) {
+            lock (gate) {
+                RequireCurrent(turn);
+                turn.Tools.Add(tool);
+                if (tool.Id is not null) turn.Approvals.RemoveAll(approval => approval.Id == tool.Id);
+            }
+        }
+
+        //The approval stays with the turn while the call waits for the user, so a reload shows it again.
+        internal Task<bool> RequestApproval(HistoryTurn turn, ToolApproval approval) {
+            lock (gate) {
+                RequireCurrent(turn);
+                TaskCompletionSource<bool> answer = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                turn.Approvals.Add(approval);
+                turn.Answers[approval.Id] = answer;
+                return answer.Task;
+            }
+        }
+
+        //Only the owner of the conversation can answer, and each approval only once.
+        internal bool Approve(string owner, string id, string requestId, string approvalId, bool allow) {
+            if (String.IsNullOrEmpty(owner) || !Guid.TryParse(id, out Guid conversation) || !Guid.TryParse(requestId, out Guid request) || String.IsNullOrEmpty(approvalId)) return false;
+
+            lock (gate) {
+                if (!active.TryGetValue(Key(owner, conversation.ToString()), out HistoryTurn turn) || turn.RequestId != request.ToString() || turn.Saved) return false;
+                return Answer(turn, approvalId, allow);
+            }
+        }
+
+        internal bool Answer(HistoryTurn turn, string approvalId, bool allow) {
+            lock (gate) {
+                int index = turn.Approvals.FindIndex(approval => approval.Id == approvalId && approval.Allowed is null);
+                if (index < 0 || !turn.Answers.Remove(approvalId, out TaskCompletionSource<bool> answer)) return false;
+
+                turn.Approvals[index] = turn.Approvals[index] with { Allowed = allow };
+                answer.TrySetResult(allow);
+                return true;
             }
         }
 
@@ -167,7 +224,7 @@ internal static partial class Core {
                 Conversation current = Read(previous.Owner, previous.Id);
 
                 if ((current?.Revision ?? 0) != previous.Revision) throw new InvalidOperationException("Conversation changed while the response was generated");
-                if (!active.TryGetValue(Key(previous.Owner, previous.Id), out HistoryTurn activeTurn) || !ReferenceEquals(activeTurn, turn)) throw new InvalidOperationException("This conversation is not active");
+                RequireCurrent(turn);
                 if (status is not ("completed" or "interrupted")) throw new ArgumentException("Invalid conversation status");
 
                 if (turn.Generation.IsCancellationRequested) {
@@ -180,7 +237,7 @@ internal static partial class Core {
                 HistoryMessage[] messages;
 
                 if (status == "completed") {
-                    HistoryMessage reply = new HistoryMessage(Guid.NewGuid().ToString(), "assistant", text, now, status, turn.RequestId, agent, agentName, provider, model, reasoning, ReasoningText: turn.ReasoningText.Length == 0 ? null : turn.ReasoningText.ToString());
+                    HistoryMessage reply = new HistoryMessage(Guid.NewGuid().ToString(), "assistant", text, now, status, turn.RequestId, agent, agentName, provider, model, reasoning, ReasoningText: turn.ReasoningText.Length == 0 ? null : turn.ReasoningText.ToString(), Tools: turn.Tools.Count == 0 ? null : turn.Tools.ToArray());
                     messages = [..previous.Messages, user, reply];
                 }
                 else {
@@ -238,9 +295,8 @@ internal static partial class Core {
 
         internal void Release(HistoryTurn turn) {
             lock (gate) {
-                string key = Key(turn.Conversation.Owner, turn.Conversation.Id);
-                if (!active.TryGetValue(key, out HistoryTurn activeTurn) || !ReferenceEquals(activeTurn, turn)) return;
-                active.Remove(key);
+                if (!IsCurrent(turn)) return;
+                active.Remove(Key(turn.Conversation.Owner, turn.Conversation.Id));
                 turn.Generation.Dispose();
             }
         }
@@ -325,6 +381,16 @@ internal static partial class Core {
         if (owner is null) return Data.CODE_NOT_FOUND.Array;
 
         return JsonSerializer.SerializeToUtf8Bytes(new { stopping = history.Stop(owner, ctx.Request.QueryString["id"], ctx.Request.QueryString["requestId"]) });
+    }
+
+    public static byte[] ApproveTool(HttpListenerContext ctx) {
+        string owner = Auth.GetPrincipal(ctx);
+        if (owner is null) return Data.CODE_NOT_FOUND.Array;
+
+        string allow = ctx.Request.QueryString["allow"];
+        if (allow is not ("true" or "false")) return Data.CODE_INVALID_ARGUMENT.Array;
+
+        return JsonSerializer.SerializeToUtf8Bytes(new { answered = history.Approve(owner, ctx.Request.QueryString["id"], ctx.Request.QueryString["requestId"], ctx.Request.QueryString["call"], allow == "true") });
     }
 
     public static byte[] BranchHistory(HttpListenerContext ctx) {

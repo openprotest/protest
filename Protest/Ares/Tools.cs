@@ -1,0 +1,707 @@
+using System.Collections.Generic;
+using System.Net;
+using System.Text;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using System.Threading.Tasks;
+using Protest.Http;
+
+namespace Protest.Ares;
+
+internal static partial class Core {
+    private const int MAX_TOOL_CALLS_PER_ROUND = 4;
+    private const int MAX_TOOL_ROUNDS = 8; //loading a group of tools takes a round
+    private const int MAX_TOOL_ROWS = 200; //WMI rows and SNMP variables the model reads from one call
+    private static readonly TimeSpan APPROVAL_TIMEOUT = TimeSpan.FromMinutes(15);
+
+    private sealed record ToolCall(string Id, string Name, string Arguments);
+    internal sealed record ToolResult(string Name, string Arguments, string Result, string Id = null);
+    internal sealed record ToolApproval(string Id, string Name, string Arguments, bool? Allowed = null); //Allowed is null until the user answers
+    private sealed record ProviderReply(string Text, List<ToolCall> Calls, object AssistantContent = null, string Thinking = null);
+
+    private sealed class ToolCallBuilder {
+        public string Id = Guid.NewGuid().ToString();
+        public string Name = String.Empty;
+        public readonly StringBuilder Arguments = new StringBuilder();
+    }
+
+    //Rebuilds a streamed Anthropic content block, so a tool round can send it back unchanged.
+    private sealed class AnthropicBlock {
+        public readonly string Type;
+        public readonly string Id;
+        public readonly string Name;
+        public readonly Dictionary<string, object> Properties = new Dictionary<string, object>(StringComparer.Ordinal);
+        public readonly StringBuilder Content = new StringBuilder(); //text, thinking, or partial tool input JSON
+
+        public AnthropicBlock(JsonElement block) {
+            Type = GetString(block, "type");
+            Id   = GetString(block, "id");
+            Name = GetString(block, "name");
+
+            foreach (JsonProperty property in block.EnumerateObject()) {
+                Properties[property.Name] = property.Value.Clone();
+            }
+
+            if (Type is "text" or "thinking") Content.Append(GetString(block, Type));
+        }
+
+        public string Arguments => Content.Length > 0 ? Content.ToString()
+            : Properties.GetValueOrDefault("input") is JsonElement input ? input.GetRawText()
+            : "{}";
+
+        public Dictionary<string, object> Build() {
+            Dictionary<string, object> block = new Dictionary<string, object>(Properties, StringComparer.Ordinal);
+
+            if (Type is "text" or "thinking") {
+                block[Type] = Content.ToString();
+            }
+            else if (Type == "tool_use" && Content.Length > 0) {
+                block["input"] = JsonElement.Parse(Content.ToString());
+            }
+            return block;
+        }
+    }
+
+    private static string GetToolCallId(JsonElement toolCall) {
+        string id = GetString(toolCall, "id");
+        return String.IsNullOrWhiteSpace(id) ? Guid.NewGuid().ToString() : id;
+    }
+
+    //Reads complete tool calls from an OpenAI-compatible or Ollama message.
+    private static ToolCall[] ReadToolCalls(JsonElement message) {
+        if (!message.TryGetProperty("tool_calls", out JsonElement toolCalls) || toolCalls.ValueKind != JsonValueKind.Array) return [];
+
+        return toolCalls.EnumerateArray().Select(toolCall => {
+            JsonElement function = toolCall.GetProperty("function");
+            //OpenAI-compatible providers send the arguments as a JSON string, Ollama as an object.
+            string arguments = !function.TryGetProperty("arguments", out JsonElement value) ? "{}"
+                : value.ValueKind == JsonValueKind.String ? value.GetString()
+                : value.GetRawText();
+            return new ToolCall(GetToolCallId(toolCall), GetString(function, "name"), arguments);
+        }).ToArray();
+    }
+
+    //Some OpenAI-compatible providers omit the index of streamed tool calls.
+    //A new id or function name starts a new call, other fragments continue the last one.
+    private static int FindToolCallIndex(Dictionary<int, ToolCallBuilder> calls, string id, string name) {
+        if (calls.Count == 0) return 0;
+
+        if (!String.IsNullOrWhiteSpace(id)) {
+            foreach (KeyValuePair<int, ToolCallBuilder> entry in calls) {
+                if (entry.Value.Id == id) return entry.Key;
+            }
+            return calls.Keys.Max() + 1;
+        }
+
+        return String.IsNullOrEmpty(name) ? calls.Keys.Max() : calls.Keys.Max() + 1;
+    }
+
+    //Tools are offered by group, each loaded only when a request needs it, so plain chat and other requests stay light.
+    //Until then a group is one small loader, named in Gateway, that lists its tools.
+    private sealed record ToolGroup(string Name, string Gateway, string Description);
+
+    private static readonly ToolGroup[] toolGroups = [
+        new ToolGroup("network",  "load_network",       "network checks"),
+        new ToolGroup("database", "load_database",      "devices and users databases"),
+        new ToolGroup("tools",    "load_tools",         "SNMP, WMI and stored logs (syslog, SNMP traps, Windows events)"),
+        new ToolGroup("remote",   "load_remote_access", "remote access")
+    ];
+
+    //Each tool runs the code behind a Pro-test route and is authorized against that route's path.
+    //Defaults are the values the tool's front-end window starts with, the model's arguments override them.
+    //Prepare completes the arguments that depend on the user's access, such as what reaches behind another route,
+    //and returns why the call can not run, or null. Asks tells whether a supervised call waits for the user, by default every call does.
+    //Session is the kind of session the tool keeps open: its calls are checked against the user's sessions, only the ones that send are asked,
+    //and its description lists the user's open sessions, so a later request can reuse one.
+    private sealed record Tool(string Name, string Group, string Path, string Description, object Parameters, Dictionary<string, string> Defaults, Func<HttpListenerContext, Dictionary<string, string>, byte[]> Handler,
+        Func<HttpListenerContext, Dictionary<string, string>, string> Prepare = null, Func<Dictionary<string, string>, bool> Asks = null, string Session = null);
+
+    private static readonly Tool[] tools = [
+        new Tool(
+            Name        : "dns_lookup",
+            Group       : "network",
+            Path        : "/tools/dnslookup",
+            Description : "Resolve DNS records with Pro-test's resolver. Set only the domain; leave the other parameters out unless the user asks to change them.",
+            Parameters  : new {
+                type = "object",
+                properties = new {
+                    domain    = new { type = "string", description = "Domain names or IP addresses, separated by commas." },
+                    server    = new { type = "string", description = "DNS server IP address or DNS-over-HTTPS host. Empty uses the system resolver." },
+                    timeout   = new { type = "integer", description = "Milliseconds. Defaults to 2000, also the minimum." },
+                    transport = new { type = "string", @enum = new[] { "auto", "udp", "tcp", "tls", "https" }, description = "Defaults to auto. TLS uses port 853, UDP and TCP port 53, HTTPS /dns-query." },
+                    type      = new { type = "string", @enum = new[] { "A", "NS", "CNAME", "SOA", "PTR", "MX", "TXT", "AAAA", "SRV", "ANY" }, description = "Record type. Defaults to A." },
+                    standard  = new { type = "boolean", description = "Standard query formatting. Defaults to false." },
+                    inverse   = new { type = "boolean", description = "Mark the query as inverse. Defaults to false." },
+                    status    = new { type = "boolean", description = "Include the server's status details. Defaults to false." },
+                    truncated = new { type = "boolean", description = "Set the truncation desired bit. Defaults to false." },
+                    recursive = new { type = "boolean", description = "Request recursion. Defaults to true." }
+                },
+                required = new[] { "domain" }
+            },
+            Defaults    : new Dictionary<string, string> {
+                ["server"]    = String.Empty,
+                ["type"]      = "A",
+                ["timeout"]   = "2000",
+                ["transport"] = "auto",
+                ["standard"]  = "false",
+                ["inverse"]   = "false",
+                ["status"]    = "false",
+                ["truncated"] = "false",
+                ["recursive"] = "true"
+            },
+            Handler     : (_, parameters) => WithoutRawPackets(Protocols.Dns.Resolve(parameters))
+        ),
+
+        new Tool(
+            Name        : "ping",
+            Group       : "network",
+            Path        : "/tools/bulkping",
+            Description : "Ping hosts with ICMP from the Pro-test server. Returns one value per host, in order: the round trip in milliseconds, -1 for no reply, or -2 for an invalid host or a failed ping. Leave the timeout out unless the user asks to change it.",
+            Parameters  : new {
+                type = "object",
+                properties = new {
+                    query   = new { type = "string", description = "Hostnames or IP addresses, separated by semicolons." },
+                    timeout = new { type = "integer", description = "Milliseconds, at least 50. Defaults to 1000." }
+                },
+                required = new[] { "query" }
+            },
+            Defaults    : new Dictionary<string, string> {
+                ["timeout"] = "1000"
+            },
+            Handler     : (_, parameters) => Protocols.Icmp.BulkPing(parameters)
+        ),
+
+        new Tool(
+            Name        : "arp_ping",
+            Group       : "network",
+            Path        : "/ws/ping",
+            Description : "Check whether IPv4 hosts on the Pro-test server's broadcast domain answer ARP. Returns one value per host, in order: \"0\" when it answered, otherwise \"Unreachable\", \"Unknown net.\" (not on a local network), \"Unknown host\" or \"Unknown error\".",
+            Parameters  : new {
+                type = "object",
+                properties = new {
+                    query = new { type = "string", description = "Hostnames or IPv4 addresses, separated by semicolons." }
+                },
+                required = new[] { "query" }
+            },
+            Defaults    : new Dictionary<string, string>(),
+            Handler     : (_, parameters) => Protocols.Icmp.ArpPing(parameters)
+        ),
+
+        new Tool(
+            Name        : "mdns_lookup",
+            Group       : "network",
+            Path        : "/tools/mdnslookup",
+            Description : "Query mDNS and DNS-SD on the Pro-test server's network segment, for .local names and DNS-SD service types only: use dns_lookup for anything else. Only devices on that segment answer, so no answer does not prove a device is down. Each answer includes the responding device's address (remote). Set only the query; leave the other parameters out unless the user asks to change them.",
+            Parameters  : new {
+                type = "object",
+                properties = new {
+                    query         = new { type = "string", description = "One .local hostname, such as printer.local, or DNS-SD service type, such as _ipp._tcp.local. Query _services._dns-sd._udp.local with type PTR to list the advertised types." },
+                    type          = new { type = "string", @enum = new[] { "A", "AAAA", "PTR", "SRV", "TXT", "ANY" }, description = "Record type. Defaults to ANY." },
+                    timeout       = new { type = "integer", description = "Milliseconds to collect responses, at least 500. Defaults to 1000." },
+                    additionalrrs = new { type = "boolean", description = "Include each response's additional records, which can be many: only when needed. Defaults to false." }
+                },
+                required = new[] { "query" }
+            },
+            Defaults    : new Dictionary<string, string> {
+                ["type"]          = "ANY",
+                ["timeout"]       = "1000",
+                ["additionalrrs"] = "false"
+            },
+            Handler     : (_, parameters) => WithoutRawPackets(Protocols.Mdns.Resolve(parameters))
+        ),
+
+        new Tool(
+            Name        : "traceroute",
+            Group       : "network",
+            Path        : "/ws/traceroute",
+            Description : "Trace the path from the Pro-test server to hosts with ICMP echoes of rising TTL: up to 30 hops, 2000 ms per hop, so up to a minute when hops do not reply. Returns one entry per host, in order: the host, whether it was reached, and its hops, each with its number and either the address, round trip in milliseconds and reverse DNS name, or timedOut.",
+            Parameters  : new {
+                type = "object",
+                properties = new {
+                    query = new { type = "string", description = "Hostnames or IP addresses, separated by semicolons." }
+                },
+                required = new[] { "query" }
+            },
+            Defaults    : new Dictionary<string, string>(),
+            Handler     : (_, parameters) => Protest.Tools.TraceRoute.Trace(parameters)
+        ),
+
+        new Tool(
+            Name        : "port_scan",
+            Group       : "network",
+            Path        : "/ws/portscan",
+            Description : "Scan the TCP ports of hosts from the Pro-test server. Returns one entry per host, in order, with its open ports. The default range takes seconds per host; all 65535 ports can take minutes. Set only the hosts; leave the other parameters out unless the user asks to change them.",
+            Parameters  : new {
+                type = "object",
+                properties = new {
+                    query   = new { type = "string", description = "Hostnames or IP addresses, separated by semicolons." },
+                    from    = new { type = "integer", description = "First port. Defaults to 1." },
+                    to      = new { type = "integer", description = "Last port, at most 65535. Defaults to 1023." },
+                    timeout = new { type = "integer", description = "Milliseconds per port, 50 to 30000. Defaults to 2000." }
+                },
+                required = new[] { "query" }
+            },
+            Defaults    : new Dictionary<string, string> {
+                ["from"]    = "1",
+                ["to"]      = "1023",
+                ["timeout"] = "2000"
+            },
+            Handler     : (_, parameters) => Protest.Tools.PortScan.Scan(parameters)
+        ),
+
+        new Tool(
+            Name        : "mac_lookup",
+            Group       : "network",
+            Path        : "/tools/maclookup",
+            Description : "Look up the vendors of MAC addresses in Pro-test's OUI database. Returns one value per address, in order: the vendor, or \"not found\".",
+            Parameters  : new {
+                type = "object",
+                properties = new {
+                    query = new { type = "string", description = "MAC addresses, separated by semicolons, in any common format, such as 00:1A:2B:3C:4D:5E, 00-1A-2B-3C-4D-5E or 001A.2B3C.4D5E." }
+                },
+                required = new[] { "query" }
+            },
+            Defaults    : new Dictionary<string, string>(),
+            Handler     : (_, parameters) => Protest.Tools.MacLookup.Lookup(parameters)
+        ),
+
+        new Tool(
+            Name        : "ntp",
+            Group       : "network",
+            Path        : "/tools/ntp",
+            Description : "Ask a time server for the time over NTP, from the Pro-test server. Returns its time of day in UTC (transmit) and in the Pro-test server's time zone (local), the round trip in milliseconds, and its offset in milliseconds from the Pro-test clock, positive when that clock is behind. Leave the server and the timeout out unless the user asks to change them.",
+            Parameters  : new {
+                type = "object",
+                properties = new {
+                    server  = new { type = "string", description = "Hostname or IP address. Defaults to time.nist.gov." },
+                    timeout = new { type = "integer", description = "Milliseconds. Defaults to 3000." }
+                }
+            },
+            Defaults    : new Dictionary<string, string> {
+                ["server"]  = "time.nist.gov",
+                ["timeout"] = "3000"
+            },
+            Handler     : (_, parameters) => WithoutRawPackets(Protocols.Ntp.Request(parameters))
+        ),
+
+        new Tool(
+            Name        : "snmp_get",
+            Group       : "tools",
+            Path        : "/snmp/get",
+            Description : "Read values from a device with SNMP get. Returns one variable per OID: its OID, type and value, with printable octet strings as text and others in hex. Uses SNMP v2c with the community public: set only the target and the OIDs; leave the other parameters out unless the user asks to change them.",
+            Parameters  : SnmpParameters("OIDs in dotted notation, separated by commas, such as 1.3.6.1.2.1.1.5.0 for sysName."),
+            Defaults    : new Dictionary<string, string> {
+                ["version"] = "2",
+                ["timeout"] = "5000"
+            },
+            Handler     : (_, parameters) => PollSnmp(parameters, Protocols.Snmp.Polling.SnmpOperation.Get),
+            Prepare     : PrepareSnmp
+        ),
+
+        new Tool(
+            Name        : "snmp_walk",
+            Group       : "tools",
+            Path        : "/snmp/walk",
+            Description : $"Walk an SNMP subtree of a device and return every value under one OID (OID, type and value, with printable octet strings as text and others in hex) and the total count. At most {MAX_TOOL_ROWS} are returned, so walk the narrowest subtree that answers the question. Uses SNMP v2c with the community public: set only the target and the OID; leave the other parameters out unless the user asks to change them.",
+            Parameters  : SnmpParameters("The subtree's OID in dotted notation, such as 1.3.6.1.2.1.1 for the system group or 1.3.6.1.2.1.2.2 for the interfaces table."),
+            Defaults    : new Dictionary<string, string> {
+                ["version"] = "2",
+                ["timeout"] = "5000"
+            },
+            Handler     : (_, parameters) => PollSnmp(parameters, Protocols.Snmp.Polling.SnmpOperation.Walk),
+            Prepare     : PrepareSnmp
+        ),
+
+        new Tool(
+            Name        : "snmp_traps",
+            Group       : "tools",
+            Path        : "/snmptraps/list",
+            Description : $"Read the SNMP traps Pro-test received and stored, newest first: the last {DEFAULT_LOG_ENTRIES} unless the user asks for another number. Each entry has the UTC time, device, severity, version, source address, trap OID, the device's uptime and the variables; more tells whether older entries exist. Set only what the user asks for.",
+            Parameters  : LogParameters(Enum.GetNames<Protocols.Snmp.Traps.Severity>(), "all of them"),
+            Defaults    : new Dictionary<string, string> {
+                ["limit"] = DEFAULT_LOG_ENTRIES.ToString()
+            },
+            Handler     : (ctx, parameters) => ReadLog(ctx, parameters, Data.DIR_SNMP_TRAPS, Protocols.Snmp.Traps.ListEntries, Enum.GetNames<Protocols.Snmp.Traps.Severity>(), 8, ReadTrapFields)
+        ),
+
+        new Tool(
+            Name        : "syslog",
+            Group       : "tools",
+            Path        : "/syslog/list",
+            Description : $"Read the syslog messages Pro-test received and stored, newest first: the last {DEFAULT_LOG_ENTRIES} unless the user asks for another number, and like the Syslog window, emergency to warning by default. Each entry has the UTC time, device, severity, facility, source address, and the hostname, app and message when set; more tells whether older entries exist. Set only what the user asks for.",
+            Parameters  : LogParameters(Enum.GetNames<Protocols.Syslog.Severity>(), "emergency, alert, critical, error and warning"),
+            Defaults    : new Dictionary<string, string> {
+                ["limit"]    = DEFAULT_LOG_ENTRIES.ToString(),
+                ["severity"] = "emergency,alert,critical,error,warning"
+            },
+            Handler     : (ctx, parameters) => ReadLog(ctx, parameters, Data.DIR_SYSLOG, Protocols.Syslog.ListEntries, Enum.GetNames<Protocols.Syslog.Severity>(), 8, ReadSyslogFields)
+        ),
+
+        new Tool(
+            Name        : "windows_events",
+            Group       : "tools",
+            Path        : "/winevents/list",
+            Description : $"Read the Windows events Pro-test collected and stored, newest first: the last {DEFAULT_LOG_ENTRIES} unless the user asks for another number. Pro-test collects the critical, error and warning events of the System and Application logs. Each entry has the UTC time, device, severity, log, event ID, source, task and message; more tells whether older entries exist. Set only what the user asks for.",
+            Parameters  : LogParameters(Enum.GetNames<Protocols.WinEvents.Severity>(), "all of them"),
+            Defaults    : new Dictionary<string, string> {
+                ["limit"] = DEFAULT_LOG_ENTRIES.ToString()
+            },
+            Handler     : (ctx, parameters) => ReadLog(ctx, parameters, Data.DIR_WIN_EVENTS, Protocols.WinEvents.ListEntries, Enum.GetNames<Protocols.WinEvents.Severity>(), 6, ReadEventFields)
+        ),
+
+        new Tool(
+            Name        : "search_devices",
+            Group       : "database",
+            Path        : "/db/device/list",
+            Description : $"Search Pro-test's devices database like the find box of the Devices window: an entry matches when each word of the keyword is in one of its attributes. Returns up to {DEFAULT_DATABASE_ENTRIES} matches unless the user asks for more, each with its file id and attributes, and the total count. Passwords are never included. Leave attributes out to read all of them.",
+            Parameters  : DatabaseParameters("device", "name, type, ip, hostname, mac address, serial number"),
+            Defaults    : new Dictionary<string, string> {
+                ["limit"] = DEFAULT_DATABASE_ENTRIES.ToString()
+            },
+            Handler     : (_, parameters) => SearchDatabase(DatabaseInstances.devices, parameters)
+        ),
+
+        new Tool(
+            Name        : "search_users",
+            Group       : "database",
+            Path        : "/db/user/list",
+            Description : $"Search Pro-test's users database like the find box of the Users window: an entry matches when each word of the keyword is in one of its attributes. Returns up to {DEFAULT_DATABASE_ENTRIES} matches unless the user asks for more, each with its file id and attributes, and the total count. Passwords are never included. Leave attributes out to read all of them.",
+            Parameters  : DatabaseParameters("user", "first name, last name, username, e-mail"),
+            Defaults    : new Dictionary<string, string> {
+                ["limit"] = DEFAULT_DATABASE_ENTRIES.ToString()
+            },
+            Handler     : (_, parameters) => SearchDatabase(DatabaseInstances.users, parameters)
+        ),
+
+        new Tool(
+            Name        : "terminal_command",
+            Group       : "remote",
+            Path        : "/ws/terminal",
+            Description : $"Run one command in a new shell ({SHELL}) on the Pro-test server, as the account Pro-test runs as, and return its output and exit code. Only for a single action, such as restarting a service or the host: to troubleshoot or investigate, or for more than one command, use terminal_session. The command can not answer prompts. Leave the timeout out unless the user asks. {REUSE_GUIDANCE}",
+            Parameters  : RemoteParameters(null, CommandProperty(TIME_LIMIT), ["command"]),
+            Defaults    : new Dictionary<string, string>(),
+            Handler     : RunTerminalCommand
+        ),
+
+        new Tool(
+            Name        : "terminal_session",
+            Group       : "remote",
+            Path        : "/ws/terminal",
+            Description : $"An interactive shell ({SHELL}) on the Pro-test server, as the account Pro-test runs as, that stays open between calls: to troubleshoot or investigate, or for more than one command or anything interactive. {SESSION_GUIDANCE}",
+            Parameters  : RemoteParameters(null, SessionProperties),
+            Defaults    : new Dictionary<string, string>(),
+            Handler     : UseTerminalSession,
+            Session     : "terminal"
+        ),
+
+        new Tool(
+            Name        : "ssh_command",
+            Group       : "remote",
+            Path        : "/ws/ssh",
+            Description : $"Run one command on a host over SSH with its saved login, and return its output and exit code. Only for a single action, such as restarting a service or the host: to troubleshoot or investigate, or for more than one command, use ssh_session. Give a device, or a host with a vault credential: never ask for or type a password. Leave the timeout out unless the user asks. {REUSE_GUIDANCE}",
+            Parameters  : RemoteParameters(LoginTarget("SSH"), CommandProperty(TIME_LIMIT), ["command"]),
+            Defaults    : new Dictionary<string, string>(),
+            Handler     : RunSshCommand
+        ),
+
+        new Tool(
+            Name        : "ssh_session",
+            Group       : "remote",
+            Path        : "/ws/ssh",
+            Description : $"An interactive SSH shell on a host, with its saved login, that stays open between calls: to troubleshoot or investigate, or for more than one command or anything interactive, such as a network device's CLI. To open it, give a device, or a host with a vault credential: never ask for or type a password. Pagers wait for keys, so turn them off, such as with terminal length 0 on network devices. {SESSION_GUIDANCE}",
+            Parameters  : RemoteParameters(LoginTarget("SSH"), SessionProperties),
+            Defaults    : new Dictionary<string, string>(),
+            Handler     : UseSshSession,
+            Session     : "ssh"
+        ),
+
+        new Tool(
+            Name        : "telnet_command",
+            Group       : "remote",
+            Path        : "/ws/telnet",
+            Description : $"Send one command to a host over telnet and return what it printed until the output stopped, with no exit code. Pro-test answers the login prompts itself with the device's or a vault credential's login: never ask for or type a password. Only for a single command: to troubleshoot, or for more than one command, use telnet_session. Leave the timeout out unless the user asks. {REUSE_GUIDANCE}",
+            Parameters  : RemoteParameters(LoginTarget("telnet"), CommandProperty(REPLY_WAIT), ["command"]),
+            Defaults    : new Dictionary<string, string>(),
+            Handler     : RunTelnetCommand
+        ),
+
+        new Tool(
+            Name        : "telnet_session",
+            Group       : "remote",
+            Path        : "/ws/telnet",
+            Description : $"A telnet session on a host that stays open between calls: to troubleshoot, or for more than one command, such as a network device's CLI. When it opens, Pro-test answers the login prompts itself with the device's or a vault credential's login: never ask for or type a password. {SESSION_GUIDANCE}",
+            Parameters  : RemoteParameters(LoginTarget("telnet"), SessionProperties),
+            Defaults    : new Dictionary<string, string>(),
+            Handler     : UseTelnetSession,
+            Session     : "telnet"
+        ),
+
+        new Tool(
+            Name        : "serial_command",
+            Group       : "remote",
+            Path        : "/ws/serial",
+            Description : $"Send one command to the device on a serial port of the Pro-test server, through the RS-232 console, and return what it printed until the output stopped, with no exit code. Only for a single command: to troubleshoot, or for more than one command, use serial_session. A port can be open in one place at a time. Leave the port settings out unless the user gives them. {REUSE_GUIDANCE}",
+            Parameters  : RemoteParameters(SerialProperties, CommandProperty(REPLY_WAIT), ["port", "command"]),
+            Defaults    : new Dictionary<string, string>(),
+            Handler     : RunSerialCommand
+        ),
+
+        new Tool(
+            Name        : "serial_session",
+            Group       : "remote",
+            Path        : "/ws/serial",
+            Description : $"A session with the device on a serial port of the Pro-test server, through the RS-232 console, that stays open between calls: to troubleshoot, or for more than one command. A port can be open in one place at a time. Give the port to open it, and leave its settings out unless the user gives them. {SESSION_GUIDANCE}",
+            Parameters  : RemoteParameters(SerialProperties, SessionProperties),
+            Defaults    : new Dictionary<string, string>(),
+            Handler     : UseSerialSession,
+            Session     : "serial"
+        ),
+
+        //WMI and the remote shell are Windows APIs, other servers do not offer their tools.
+        .. (OperatingSystem.IsWindows() ? new[] {
+            new Tool(
+                Name        : "winrm_command",
+                Group       : "remote",
+                Path        : "/ws/winrm",
+                Description : $"Run one PowerShell command on a Windows host through the remote shell (WinRM), as the account Pro-test runs as, and return its output and an exit code: 0, or 1 when it failed. Only for a single action, such as restarting a service or the host: to troubleshoot or investigate, or for more than one command, use winrm_session. Leave the timeout out unless the user asks. {REUSE_GUIDANCE}",
+                Parameters  : RemoteParameters(WinRmTarget, CommandProperty(TIME_LIMIT), ["command"]),
+                Defaults    : new Dictionary<string, string>(),
+                Handler     : RunWinRmCommand
+            ),
+
+            new Tool(
+                Name        : "winrm_session",
+                Group       : "remote",
+                Path        : "/ws/winrm",
+                Description : $"An interactive PowerShell session on a Windows host through the remote shell (WinRM), as the account Pro-test runs as, that stays open between calls: to troubleshoot or investigate, or for more than one command. Give the host or device to open it. {SESSION_GUIDANCE}",
+                Parameters  : RemoteParameters(WinRmTarget, SessionProperties),
+                Defaults    : new Dictionary<string, string>(),
+                Handler     : UseWinRmSession,
+                Session     : "winrm"
+            ),
+
+            new Tool(
+                Name        : "wmi_query",
+                Group       : "tools",
+                Path        : "/wmi/query",
+                Description : $"Run a read-only WQL query on a Windows host with Pro-test's WMI client and the Pro-test server's credentials, such as SELECT Caption, Version FROM Win32_OperatingSystem. Returns the property names (columns), one row per object, and the total count. At most {MAX_TOOL_ROWS} rows are returned: select only the properties you need instead of *. Leave the namespace out unless the user asks to change it.",
+                Parameters  : new {
+                    type = "object",
+                    properties = new {
+                        target     = new { type = "string", description = "The Windows host's hostname or IP address." },
+                        query      = new { type = "string", description = "The WQL query." },
+                        @namespace = new { type = "string", description = "Namespace under root, such as CIMV2, StandardCimv2 or SecurityCenter2. Defaults to CIMV2." }
+                    },
+                    required = new[] { "target", "query" }
+                },
+                Defaults    : new Dictionary<string, string> {
+                    ["namespace"] = "CIMV2",
+                    ["query"]     = "SELECT * FROM Win32_BIOS WHERE Status = \"OK\""
+                },
+                Handler     : (_, parameters) => OperatingSystem.IsWindows() ? Protocols.Wmi.Query(parameters, MAX_TOOL_ROWS) : null
+            )
+        } : Array.Empty<Tool>())
+    ];
+
+    private static object SnmpParameters(string oid) => new {
+        type = "object",
+        properties = new {
+            target    = new { type = "string", description = "The device's hostname or IP address." },
+            oid       = new { type = "string", description = oid },
+            version   = new { type = "string", @enum = new[] { "1", "2" }, description = "1, or 2 for v2c. Defaults to 2. SNMPv3 needs a saved profile." },
+            community = new { type = "string", description = "For v1 and v2c. Defaults to public." },
+            profile   = new { type = "string", description = "A saved Pro-test SNMP profile, only when the user names one. It supplies the version and credentials, including SNMPv3, in place of version and community." },
+            timeout   = new { type = "integer", description = "Milliseconds. Defaults to 5000." }
+        },
+        required = new[] { "target", "oid" }
+    };
+
+    //The SNMP polling window can only offer the saved profiles to users who can list them.
+    private static string PrepareSnmp(HttpListenerContext ctx, Dictionary<string, string> parameters) =>
+        String.IsNullOrWhiteSpace(parameters.GetValueOrDefault("profile")) || Auth.IsAuthorized(ctx, "/config/snmpprofiles/list")
+            ? null
+            : "You are not authorized to use the saved SNMP profiles.";
+
+    //The window sends the version as ver and an SNMPv3 profile by its guid as cred. The model names a profile instead,
+    //and only the parameters of a get or a walk reach the request.
+    private static byte[] PollSnmp(Dictionary<string, string> parameters, Protocols.Snmp.Polling.SnmpOperation operation) {
+        Dictionary<string, string> request = new Dictionary<string, string> {
+            ["target"]    = parameters.GetValueOrDefault("target"),
+            ["oid"]       = parameters.GetValueOrDefault("oid"),
+            ["timeout"]   = parameters.GetValueOrDefault("timeout"),
+            ["ver"]       = parameters.GetValueOrDefault("version"),
+            ["community"] = parameters.GetValueOrDefault("community")
+        };
+
+        string name = parameters.GetValueOrDefault("profile")?.Trim();
+        if (!String.IsNullOrEmpty(name)) {
+            Protest.Tools.SnmpProfiles.Profile profile = Protest.Tools.SnmpProfiles.Load()
+                .FirstOrDefault(entry => String.Equals(entry.name?.Trim(), name, StringComparison.OrdinalIgnoreCase));
+
+            if (profile is null) {
+                return JsonSerializer.SerializeToUtf8Bytes(new { error = $"No SNMP profile is named {name}" });
+            }
+
+            request["ver"]       = profile.version.ToString();
+            request["community"] = profile.community;
+            request["cred"]      = profile.guid.ToString();
+        }
+
+        return SnmpVariables(Protocols.Snmp.Polling.Poll(request, operation));
+    }
+
+    private static readonly UTF8Encoding strictUtf8 = new UTF8Encoding(false, true);
+
+    //The window reads [oid, type, value] arrays with octet strings in hex. The model reads them as objects,
+    //with octet strings as text when they are printable, and at most MAX_TOOL_ROWS of them.
+    private static byte[] SnmpVariables(byte[] result) {
+        try {
+            if (result is null || JsonNode.Parse(result) is not JsonArray array) return result;
+
+            JsonArray variables = new JsonArray();
+            foreach (JsonNode node in array.Take(MAX_TOOL_ROWS)) {
+                if (node is not JsonArray entry || entry.Count < 3) continue;
+
+                string type  = (string)entry[1];
+                string value = (string)entry[2];
+                variables.Add(new JsonObject {
+                    ["oid"]   = (string)entry[0],
+                    ["type"]  = type,
+                    ["value"] = type == "octet-string" ? OctetStringText(value) : value
+                });
+            }
+
+            return Encoding.UTF8.GetBytes(new JsonObject { ["variables"] = variables, ["total"] = array.Count }.ToJsonString());
+        }
+        catch (Exception ex) when (ex is JsonException or InvalidOperationException) {
+            return result;
+        }
+    }
+
+    private static string OctetStringText(string hex) {
+        if (String.IsNullOrEmpty(hex) || hex.Length % 2 != 0) return hex;
+
+        try {
+            string text = strictUtf8.GetString(Convert.FromHexString(hex)).TrimEnd('\0');
+            return text.Length > 0 && !text.Any(c => Char.IsControl(c) && c is not ('\r' or '\n' or '\t')) ? text : hex;
+        }
+        catch (Exception ex) when (ex is FormatException or DecoderFallbackException) {
+            return hex;
+        }
+    }
+
+    //The raw request and response packets add nothing for the model or the result cards, and mDNS collects many.
+    private static byte[] WithoutRawPackets(byte[] result) {
+        try {
+            if (result is null || JsonNode.Parse(result) is not JsonObject json) return result;
+            json.Remove("req");
+            json.Remove("res");
+            return Encoding.UTF8.GetBytes(json.ToJsonString());
+        }
+        catch (JsonException) {
+            return result;
+        }
+    }
+
+    //The same checks the listener applies to a direct request to the tool's route:
+    //an authenticated session, access to the route's path, and a principal to attribute it to.
+    //The chat request has already passed the listener's same-origin check.
+    private static bool IsToolAuthorized(HttpListenerContext ctx, Tool tool) =>
+        ctx is not null && Auth.IsAuthenticated(ctx) && Auth.IsAuthorized(ctx, tool.Path) && Auth.GetPrincipal(ctx) is not null;
+
+    //Only the tools the user could also use through their routes.
+    private static Tool[] AuthorizedTools(HttpListenerContext ctx) => tools.Where(tool => IsToolAuthorized(ctx, tool)).ToArray();
+
+    //Calling a group's loader loads its tools, and the request is sent again with them.
+    private static Tool ToolGateway(ToolGroup group, IEnumerable<Tool> authorized) => new Tool(
+        Name        : group.Gateway,
+        Group       : group.Name,
+        Path        : null,
+        Description : $"Load Pro-test's {group.Description} tools ({String.Join(", ", authorized.Where(tool => tool.Group == group.Name).Select(tool => tool.Name))}). Call it first when the user asks for something they do: they can not be called until then.",
+        Parameters  : new { type = "object", properties = new { } },
+        Defaults    : new Dictionary<string, string>(),
+        Handler     : null
+    );
+
+    private static object[] ProviderTools(string type, IEnumerable<Tool> offered) {
+        return offered.Select(tool => type == "anthropic"
+            ? (object)new {
+                name         = tool.Name,
+                description  = tool.Description,
+                input_schema = tool.Parameters
+            }
+            : new {
+                type = "function",
+                function = new {
+                    name        = tool.Name,
+                    description = tool.Description,
+                    parameters  = tool.Parameters
+                }
+            }).ToArray();
+    }
+
+    //A call that passed its checks, with an id that follows it from its approval to its result.
+    private sealed record PreparedTool(string Id, ToolCall Call, Tool Tool, Dictionary<string, string> Parameters, string Refusal);
+
+    //When the user supervises, every call of a round is put to them before any runs, so they see them together.
+    //The allowed ones then run in order. approve is null when tools run without asking.
+    private static async Task<ToolResult[]> RunToolsAsync(HttpListenerContext ctx, IEnumerable<ToolCall> calls, Func<ToolApproval[], Task<bool?[]>> approve) {
+        PreparedTool[] prepared = calls.Select(call => PrepareTool(ctx, call)).ToArray();
+        bool?[] allowed = prepared.Select(_ => (bool?)true).ToArray();
+
+        //A refused call runs nothing, there is nothing to ask.
+        int[] asked = approve is null ? [] : Enumerable.Range(0, prepared.Length)
+            .Where(i => prepared[i].Refusal is null && ((prepared[i].Tool.Asks ?? (prepared[i].Tool.Session is null ? null : SessionSends))?.Invoke(prepared[i].Parameters) ?? true)).ToArray();
+        if (asked.Length > 0) {
+            bool?[] answers = await approve(asked.Select(i => new ToolApproval(prepared[i].Id, prepared[i].Tool.Name, prepared[i].Call.Arguments)).ToArray());
+            for (int i = 0; i < asked.Length; i++) {
+                allowed[asked[i]] = answers[i];
+            }
+        }
+
+        return prepared.Select((tool, i) => RunTool(ctx, tool, allowed[i])).ToArray();
+    }
+
+    private static PreparedTool PrepareTool(HttpListenerContext ctx, ToolCall call) {
+        Tool tool = tools.FirstOrDefault(entry => entry.Name == call.Name)
+            ?? throw new InvalidOperationException($"Unknown A.R.E.S. tool: {call.Name}");
+
+        if (!IsToolAuthorized(ctx, tool)) {
+            throw new InvalidOperationException($"You are not authorized to use the {tool.Name} tool.");
+        }
+
+        using JsonDocument arguments = JsonDocument.Parse(call.Arguments);
+        if (arguments.RootElement.ValueKind != JsonValueKind.Object) {
+            throw new JsonException($"The {tool.Name} tool arguments must be a JSON object.");
+        }
+
+        Dictionary<string, string> parameters = new Dictionary<string, string>(tool.Defaults, StringComparer.OrdinalIgnoreCase);
+        foreach (JsonProperty property in arguments.RootElement.EnumerateObject()) {
+            parameters[property.Name] = property.Value.ValueKind switch {
+                JsonValueKind.String => property.Value.GetString(),
+                JsonValueKind.True   => "true",
+                JsonValueKind.False  => "false",
+                JsonValueKind.Number => property.Value.GetRawText(),
+                _ => throw new JsonException($"The {tool.Name} parameter '{property.Name}' must be a string, number, or boolean.")
+            };
+        }
+
+        string refusal = tool.Prepare?.Invoke(ctx, parameters) ?? (tool.Session is null ? null : SessionCheck(ctx, tool.Session, parameters));
+        return new PreparedTool(Guid.NewGuid().ToString(), call, tool, parameters, refusal);
+    }
+
+    //Refusals and unanswered or denied calls are reported to the model, which can tell the user, like any other tool error.
+    private static ToolResult RunTool(HttpListenerContext ctx, PreparedTool prepared, bool? allowed) {
+        //access can change while the user is asked
+        if (prepared.Refusal is null && allowed == true && !IsToolAuthorized(ctx, prepared.Tool)) {
+            throw new InvalidOperationException($"You are not authorized to use the {prepared.Tool.Name} tool.");
+        }
+
+        string result = prepared.Refusal is not null ? JsonSerializer.Serialize(new { error = prepared.Refusal })
+            : allowed is null ? JsonSerializer.Serialize(new { error = "The user did not answer, so the tool did not run.", denied = true })
+            : allowed == false ? JsonSerializer.Serialize(new { error = "The user denied this tool call.", denied = true })
+            : Encoding.UTF8.GetString(prepared.Tool.Handler(ctx, prepared.Parameters) ?? Data.CODE_INVALID_ARGUMENT.Array);
+
+        return new ToolResult(prepared.Tool.Name, prepared.Call.Arguments, result, prepared.Id);
+    }
+}

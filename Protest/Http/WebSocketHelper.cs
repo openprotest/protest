@@ -18,6 +18,18 @@ internal static class WebSocketHelper {
         await ws.SendAsync(new ArraySegment<byte>(data), WebSocketMessageType.Text, true, CancellationToken.None);
     }
 
+    //Background tasks sharing one socket write one message at a time. Sockets that closed are skipped.
+    internal static async Task WsWriteText(WebSocket ws, string data, SemaphoreSlim writeLock, CancellationToken token) {
+        await writeLock.WaitAsync(token);
+        try {
+            if (ws.State != WebSocketState.Open) return;
+            await ws.SendAsync(Encoding.UTF8.GetBytes(data), WebSocketMessageType.Text, true, token);
+        }
+        finally {
+            writeLock.Release();
+        }
+    }
+
     internal static async Task<string> WsReadText(WebSocket ws, CancellationToken token, int bufferSize = 1024) {
         byte[] buffer = new byte[bufferSize];
         WebSocketReceiveResult result = await ws.ReceiveAsync(new ArraySegment<byte>(buffer), token);

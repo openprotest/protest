@@ -34,8 +34,12 @@ class Terminal extends PtyHost {
 		}
 		catch {}
 
+		//An A.R.E.S. session to take over, or a new shell. A take-over happens once, reconnecting opens a new shell.
+		const attach = this.args.attach;
+		delete this.args.attach;
+
 		this.ws.onopen = ()=> {
-			this.ws.send("");
+			this.ws.send(attach ? JSON.stringify({attach}) : "");
 		};
 
 		this.ws.onclose = ()=> {

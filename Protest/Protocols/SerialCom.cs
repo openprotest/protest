@@ -10,7 +10,7 @@ using Protest.Http;
 
 namespace Protest.Protocols;
 
-internal static class SerialCom {
+internal static partial class SerialCom {
 
     public static byte[] ListPorts() {
         string[] ports;
@@ -68,30 +68,19 @@ internal static class SerialCom {
             using JsonDocument document = JsonDocument.Parse(json);
             JsonElement root = document.RootElement;
 
+            //a window taking over a session A.R.E.S. opened for this user
+            if (root.TryGetProperty("attach", out JsonElement attach) && attach.ValueKind == JsonValueKind.String) {
+                await Tools.RemoteSession.TakeOverAsync(ctx, ws, attach.GetString(), origin, "serial", "/ws/serial");
+                return;
+            }
+
             portName = root.TryGetProperty("port", out JsonElement portEl) ? portEl.GetString() : null;
             baudRate = root.TryGetProperty("baudRate", out JsonElement baudEl) ? baudEl.GetInt32() : 9600;
             int dataBits = root.TryGetProperty("dataBits", out JsonElement dataBitsEl) ? dataBitsEl.GetInt32() : 8;
 
-            Parity parity = Parity.None;
-            if (root.TryGetProperty("parity", out JsonElement parityEl)) {
-                parity = parityEl.GetString()?.ToLowerInvariant() switch {
-                    "odd"   => Parity.Odd,
-                    "even"  => Parity.Even,
-                    "mark"  => Parity.Mark,
-                    "space" => Parity.Space,
-                    _       => Parity.None
-                };
-            }
-
-            StopBits stopBits = StopBits.One;
-            if (root.TryGetProperty("stopBits", out JsonElement stopBitsEl) && stopBitsEl.ValueKind == JsonValueKind.Number && stopBitsEl.GetInt32() == 2) {
-                stopBits = StopBits.Two;
-            }
-
-            Handshake flowControl = Handshake.None;
-            if (root.TryGetProperty("flowControl", out JsonElement flowEl) && flowEl.GetString() == "hardware") {
-                flowControl = Handshake.RequestToSend;
-            }
+            Parity parity = ParseParity(root.TryGetProperty("parity", out JsonElement parityEl) ? parityEl.GetString() : null);
+            StopBits stopBits = ParseStopBits(root.TryGetProperty("stopBits", out JsonElement stopBitsEl) && stopBitsEl.ValueKind == JsonValueKind.Number ? stopBitsEl.GetInt32() : 1);
+            Handshake flowControl = ParseFlowControl(root.TryGetProperty("flowControl", out JsonElement flowEl) ? flowEl.GetString() : null);
 
             if (String.IsNullOrWhiteSpace(portName)) {
                 await WebSocketHelper.WsWriteText(ws, "{\"error\":\"No serial port specified\"}"u8.ToArray());

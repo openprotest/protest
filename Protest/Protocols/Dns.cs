@@ -53,14 +53,31 @@ internal static class Dns {
         public byte error;
     }
 
-    public static byte[] Resolve(HttpListenerContext ctx) {
-        Dictionary<string, string> parameters = Listener.ParseQuery(ctx);
+    //The record types a lookup query accepts, anything else falls back to A.
+    internal static RecordType ParseRecordType(string value) => Uri.UnescapeDataString(value ?? String.Empty) switch {
+        "A"     => RecordType.A,
+        "NS"    => RecordType.NS,
+        "CNAME" => RecordType.CNAME,
+        "SOA"   => RecordType.SOA,
+        "PTR"   => RecordType.PTR,
+        "MX"    => RecordType.MX,
+        "TXT"   => RecordType.TXT,
+        "AAAA"  => RecordType.AAAA,
+        "SRV"   => RecordType.SRV,
+        "ANY"   => RecordType.ANY,
+        _       => RecordType.A,
+    };
 
+    public static byte[] Resolve(HttpListenerContext ctx) => Resolve(Listener.ParseQuery(ctx));
+
+    internal static byte[] Resolve(Dictionary<string, string> parameters) {
         if (parameters is null) {
             return Data.CODE_INVALID_ARGUMENT.Array;
         }
 
         parameters.TryGetValue("domain", out string domainNamesString);
+        if (String.IsNullOrWhiteSpace(domainNamesString)) return Data.CODE_INVALID_ARGUMENT.Array;
+
         parameters.TryGetValue("server", out string dnsServer);
         parameters.TryGetValue("timeout", out string timeoutString);
         parameters.TryGetValue("transport", out string transportString);
@@ -81,12 +98,12 @@ internal static class Dns {
         bool isRecursive = false;
 
         string[] domainNames = Uri.UnescapeDataString(domainNamesString).Split(',').Select(o => o.Trim()).ToArray();
-        if (domainNames is null) return Array.Empty<byte>();
 
-        if (dnsServer is not null) dnsServer = Uri.UnescapeDataString(dnsServer);
-        dnsServer ??= GetLocalDnsAddress(true).ToString();
+        dnsServer = String.IsNullOrWhiteSpace(dnsServer)
+            ? GetLocalDnsAddress(true).ToString()
+            : Uri.UnescapeDataString(dnsServer);
 
-        _ = int.TryParse(Uri.UnescapeDataString(timeoutString), out int timeout);
+        _ = int.TryParse(Uri.UnescapeDataString(timeoutString ?? String.Empty), out int timeout);
         timeout = Math.Max(timeout, 2000);
 
         transport = transportString switch {
@@ -99,19 +116,7 @@ internal static class Dns {
             _       => TransportMethod.auto
         };
 
-        type = Uri.UnescapeDataString(typeString) switch {
-            "A"     => RecordType.A,
-            "NS"    => RecordType.NS,
-            "CNAME" => RecordType.CNAME,
-            "SOA"   => RecordType.SOA,
-            "PTR"   => RecordType.PTR,
-            "MX"    => RecordType.MX,
-            "TXT"   => RecordType.TXT,
-            "AAAA"  => RecordType.AAAA,
-            "SRV"   => RecordType.SRV,
-            "ANY"   => RecordType.ANY,
-            _       => RecordType.A,
-        };
+        type = ParseRecordType(typeString);
 
         isStandard       = standardString is not null  && standardString.Equals("true", StringComparison.OrdinalIgnoreCase);
         isInverse        = inverseString is not null   && inverseString.Equals("true", StringComparison.OrdinalIgnoreCase);

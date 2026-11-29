@@ -33,9 +33,11 @@ internal static class Icmp {
         }
     }
 
-    public static byte[] BulkPing(HttpListenerContext ctx) {
-        Dictionary<string, string> parameters = Listener.ParseQuery(ctx);
+    internal static string[] SplitHosts(string query) => query.Split(';', StringSplitOptions.TrimEntries);
 
+    public static byte[] BulkPing(HttpListenerContext ctx) => BulkPing(Listener.ParseQuery(ctx));
+
+    internal static byte[] BulkPing(Dictionary<string, string> parameters) {
         if (parameters is null) { return null; }
 
         parameters.TryGetValue("query", out string query);
@@ -47,7 +49,7 @@ internal static class Icmp {
 
         if (timeout < 50) { timeout = 50; }
 
-        string[] queryArray = query.Split(';');
+        string[] queryArray = SplitHosts(query);
 
         List<Task<int>> tasks = new List<Task<int>>(queryArray.Length);
         foreach (string host in queryArray) {
@@ -249,6 +251,13 @@ internal static class Icmp {
         return String.Join((char)127, rows.Select(row => row.Key + (char)127 + status));
     }
 
+    internal static byte[] ArpPing(Dictionary<string, string> parameters) {
+        if (parameters is null || !parameters.TryGetValue("query", out string query) || String.IsNullOrEmpty(query)) { return null; }
+
+        string[] result = Task.WhenAll(SplitHosts(query).Select(ArpPingStatusAsync)).GetAwaiter().GetResult();
+        return JsonSerializer.SerializeToUtf8Bytes(result);
+    }
+
     private static async Task<string> ArpPingHostsAsync(KeyValuePair<string, string>[] hosts) {
         List<Task<string>> tasks = new List<Task<string>>(hosts.Length);
         foreach ((string id, string hostname) in hosts) {
@@ -258,24 +267,28 @@ internal static class Icmp {
         return String.Join((char)127, result);
     }
 
-    private static async Task<string> ArpPingAsync(string name, string id) {
+    private static async Task<string> ArpPingAsync(string name, string id) => id + (char)127 + await ArpPingStatusAsync(name);
+
+    private static async Task<string> ArpPingStatusAsync(string name) {
+        if (String.IsNullOrEmpty(name)) return "Unknown host";
+
         try {
             IPAddress[] ips = await System.Net.Dns.GetHostAddressesAsync(name);
-            if (ips.Length == 0) return id + (char)127 + "Unknown host";
+            if (ips.Length == 0) return "Unknown host";
 
             IPAddress ip = ips.First(o => o.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork);
-            if (!ips[0].OnSameBroadcastDomain()) return id + (char)127 + "Unknown net.";
+            if (!ip.OnSameBroadcastDomain()) return "Unknown net.";
 
             string response = Arp.ArpRequest(ip.ToString());
 
             if (response is not null && response.Length > 0) {
-                return id + (char)127 + "0";
+                return "0";
             }
 
-            return id + (char)127 + "Unreachable";
+            return "Unreachable";
         }
         catch (Exception) {
-            return id + (char)127 + "Unknown error";
+            return "Unknown error";
         }
     }
 }

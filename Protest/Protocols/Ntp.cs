@@ -7,9 +7,9 @@ using Protest.Http;
 namespace Protest.Protocols;
 
 internal static class Ntp {
-    public static byte[] Request(HttpListenerContext ctx) {
-        Dictionary<string, string> parameters = Listener.ParseQuery(ctx);
+    public static byte[] Request(HttpListenerContext ctx) => Request(Listener.ParseQuery(ctx));
 
+    internal static byte[] Request(Dictionary<string, string> parameters) {
         if (parameters is null) {
             return Data.CODE_INVALID_ARGUMENT.Array;
         }
@@ -18,14 +18,13 @@ internal static class Ntp {
             server = "time.nist.gov";
         }
 
-        if (!parameters.TryGetValue("timeout", out string timeoutString)) {
-            timeoutString = "3000";
+        if (!parameters.TryGetValue("timeout", out string timeoutString) || !int.TryParse(Uri.UnescapeDataString(timeoutString ?? String.Empty), out int timeout) || timeout < 1) {
+            timeout = 3000;
         }
-        int timeout = int.Parse(Uri.UnescapeDataString(timeoutString.ToString()));
 
         if (String.IsNullOrEmpty(server)) return "Invalid address"u8.ToArray();
 
-        return Request(server, timeout);
+        return Request(server.Trim(), timeout);
     }
 
     public static byte[] Request(string server, int timeout) {
@@ -34,23 +33,28 @@ internal static class Ntp {
         long start, end;
 
         try {
-            IPAddress address = System.Net.Dns.GetHostEntry(server).AddressList[0];
+            //many servers list an IPv6 address first, prefer IPv4 when there is one
+            IPAddress[] addresses = System.Net.Dns.GetHostEntry(server).AddressList;
+            IPAddress address = addresses.FirstOrDefault(o => o.AddressFamily == AddressFamily.InterNetwork) ?? addresses[0];
             IPEndPoint remoteEndPoint = new IPEndPoint(address, 123);
 
-            using Socket socket = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
+            using Socket socket = new Socket(address.AddressFamily, SocketType.Dgram, ProtocolType.Udp);
             socket.Connect(remoteEndPoint);
             socket.ReceiveTimeout = timeout;
 
             socket.Send(query);
-            start = DateTime.Now.Ticks;
+            start = DateTime.UtcNow.Ticks;
             socket.Receive(response);
-            end = DateTime.Now.Ticks;
+            end = DateTime.UtcNow.Ticks;
 
             long roundtrip = (end - start) / 10_000;
 
             long milliseconds = DeconstructResponse(response);
 
             DateTime ntpTime = new DateTime(1900, 1, 1, 0, 0, 0, DateTimeKind.Utc).AddMilliseconds(milliseconds);
+
+            //the server's time against this clock, at the middle of the round trip: positive when this clock is behind
+            long offset = (ntpTime.Ticks - (start + end) / 2) / 10_000;
             DateTime localTime = ntpTime.ToLocalTime();
 
             StringBuilder builder = new StringBuilder();
@@ -72,7 +76,8 @@ internal static class Ntp {
 
             builder.Append($"\"transmit\":\"{ntpTime.ToString(Data.TIME_FORMAT_MILLI)}\",");
             builder.Append($"\"local\":\"{localTime.ToString(Data.TIME_FORMAT_MILLI)}\",");
-            builder.Append($"\"roundtrip\":\"{roundtrip}\"");
+            builder.Append($"\"roundtrip\":\"{roundtrip}\",");
+            builder.Append($"\"offset\":{offset}");
 
             builder.Append('}');
 
@@ -80,9 +85,11 @@ internal static class Ntp {
 
         }
         catch (SocketException ex) {
-            return ex.ErrorCode == 10060
-                ? "{\"error\":\"connection timed out\"}"u8.ToArray()
-                : "{\"error\":\"unknown error\"}"u8.ToArray();
+            return ex.SocketErrorCode switch {
+                SocketError.TimedOut     => "{\"error\":\"connection timed out\"}"u8.ToArray(),
+                SocketError.HostNotFound => "{\"error\":\"no such host is known\"}"u8.ToArray(),
+                _                        => "{\"error\":\"unknown error\"}"u8.ToArray()
+            };
         }
         catch {
             return "{\"error\":\"unknown error\"}"u8.ToArray();

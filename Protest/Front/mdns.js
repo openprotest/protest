@@ -146,7 +146,7 @@ class Mdns extends Console {
 	}
 
 	OptionsDialog() {
-		const dialog = this.DialogBox("200px");
+		const dialog = this.DialogBox("208px");
 		if (dialog === null) return;
 
 		const {okButton, innerBox} = dialog;

@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.IO;
 using System.Net;
 using System.Net.WebSockets;
@@ -55,6 +56,12 @@ internal static class WinRM {
             return;
         }
 
+        //a window taking over a session A.R.E.S. opened for this user
+        if (host.StartsWith("attach=")) {
+            await RemoteSession.TakeOverAsync(ctx, ws, host[7..], origin, "winrm", "/ws/winrm");
+            return;
+        }
+
         if (!hostnamePattern.IsMatch(host)) {
             await WebSocketHelper.WsWriteText(ws, "{\"error\":\"Invalid hostname\"}");
             await Terminal.CloseWebSocket(ws);
@@ -78,18 +85,45 @@ internal static class WinRM {
 
     private const string EXIT_WHEN_SESSION_ENDS = "function prompt { if (-not $Host.IsRunspacePushed) { [Environment]::Exit(0) } }";
 
-    [SupportedOSPlatform("windows")]
-    private static Task RunWindowsAsync(HttpListenerContext ctx, WebSocket ws, string origin, string host) {
-        string app = Path.Join(Environment.SystemDirectory, "WindowsPowerShell", "v1.0", "powershell.exe");
+    internal static bool IsValidHost(string host) => host is not null && hostnamePattern.IsMatch(host);
 
-        PtyOptions options = new PtyOptions {
-            App = app,
-            CommandLine = new[] { "-NoLogo", "-NoProfile", "-NoExit", "-Command", $"{EXIT_WHEN_SESSION_ENDS}; Enter-PSSession -ComputerName {host}" },
-            Cwd = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
-            Cols = Terminal.DEFAULT_COLS,
-            Rows = Terminal.DEFAULT_ROWS
+    private static string PowerShell => Path.Join(Environment.SystemDirectory, "WindowsPowerShell", "v1.0", "powershell.exe");
+
+    [SupportedOSPlatform("windows")]
+    private static PtyOptions SessionOptions(string host) => new PtyOptions {
+        App = PowerShell,
+        CommandLine = new[] { "-NoLogo", "-NoProfile", "-NoExit", "-Command", $"{EXIT_WHEN_SESSION_ENDS}; Enter-PSSession -ComputerName {host}" },
+        Cwd = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
+        Cols = Terminal.DEFAULT_COLS,
+        Rows = Terminal.DEFAULT_ROWS
+    };
+
+    [SupportedOSPlatform("windows")]
+    private static Task RunWindowsAsync(HttpListenerContext ctx, WebSocket ws, string origin, string host) =>
+        Terminal.RunPtyAsync(ctx, ws, origin, SessionOptions(host), "/ws/winrm", $"Open remote shell to {host}", "winrm", host, 0, null);
+
+    //A.R.E.S.: the remote shell of the Remote shell window, as the account Pro-test runs as.
+    [SupportedOSPlatform("windows")]
+    internal static async Task<RemoteSession.Session> OpenAsync(string host, string owner) {
+        RemoteSession.EnsureRoom(owner);
+
+        IPtyConnection pty = await PtyProvider.SpawnAsync(SessionOptions(host), CancellationToken.None);
+        RemoteSession.Session session = RemoteSession.Open("winrm", $"remote shell to {host}", owner, RemoteSession.PtyChannel(pty),
+            Protocols.SessionRecording.Start("winrm", host, 0, null, RemoteSession.AresOrigin(owner)));
+
+        pty.ProcessExited += (_, _) => RemoteSession.End(session);
+        return session;
+    }
+
+    //One command through Invoke-Command. The command reaches the script as a string literal, so no quoting of it changes the script.
+    [SupportedOSPlatform("windows")]
+    internal static RemoteSession.CommandResult Run(string host, string command, int timeout, string owner) {
+        string script = $"$ErrorActionPreference = 'Stop'; try {{ Invoke-Command -ComputerName '{host}' -ScriptBlock ([scriptblock]::Create('{command.Replace("'", "''")}')); exit 0 }} catch {{ Write-Error $_; exit 1 }}";
+        ProcessStartInfo info = new ProcessStartInfo(PowerShell) {
+            Arguments        = $"-NoLogo -NoProfile -NonInteractive -EncodedCommand {Convert.ToBase64String(Encoding.Unicode.GetBytes(script))}",
+            WorkingDirectory = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile)
         };
 
-        return Terminal.RunPtyAsync(ctx, ws, origin, options, "/ws/winrm", $"Open remote shell to {host}", "winrm", host, 0, null);
+        return RemoteSession.RunProcess(info, timeout, RemoteSession.AresOrigin(owner), $"remote shell to {host}", command, "winrm", host);
     }
 }

@@ -1,3 +1,4 @@
+using System.Collections.Generic;
 using System.IO;
 using System.Net;
 using System.Net.WebSockets;
@@ -38,6 +39,8 @@ internal static partial class Terminal {
             return;
         }
 
+        //an empty handshake opens a new shell, {"attach":"id"} takes over a shell A.R.E.S. opened for this user
+        string attach;
         try {
             byte[] handshakeBuf = new byte[512];
             WebSocketReceiveResult handshake = await ws.ReceiveAsync(handshakeBuf, CancellationToken.None);
@@ -45,20 +48,59 @@ internal static partial class Terminal {
                 await CloseWebSocket(ws);
                 return;
             }
+            attach = ReadAttach(handshakeBuf, handshake.Count);
         }
         catch {
             return;
         }
 
-        if (OperatingSystem.IsWindows()) {
-            await RunWindowsAsync(ctx, ws, origin);
+        if (!OperatingSystem.IsWindows() && !OperatingSystem.IsLinux() && !OperatingSystem.IsMacOS()) return;
+
+        if (attach is not null) {
+            await RemoteSession.TakeOverAsync(ctx, ws, attach, origin, "terminal", "/ws/terminal");
+            return;
         }
-        else if (OperatingSystem.IsLinux()) {
-            await RunPosixAsync(ctx, ws, origin);
+
+        PtyOptions options = LocalShellOptions();
+        await RunPtyAsync(ctx, ws, origin, options, "/ws/terminal", $"Open local shell ({Path.GetFileName(options.App)})", "terminal", Environment.MachineName, 0, null);
+    }
+
+    private static string ReadAttach(byte[] buffer, int count) {
+        if (count == 0 || buffer[0] != '{') return null;
+
+        try {
+            using JsonDocument document = JsonDocument.Parse(buffer.AsMemory(0, count));
+            return document.RootElement.TryGetProperty("attach", out JsonElement attach) && attach.ValueKind == JsonValueKind.String ? attach.GetString() : null;
         }
-        else if (OperatingSystem.IsMacOS()) {
-            await RunPosixAsync(ctx, ws, origin);
+        catch (JsonException) {
+            return null;
         }
+    }
+
+    //The shell of the Terminal window. A.R.E.S. uses the same one.
+    internal static string LocalShell() => OperatingSystem.IsWindows() ? WindowsShell() : PosixShell();
+
+    internal static PtyOptions LocalShellOptions(Dictionary<string, string> environment = null) {
+        string app = LocalShell();
+        Dictionary<string, string> env = OperatingSystem.IsWindows() ? new Dictionary<string, string>() : new Dictionary<string, string> {
+            ["TERM"] = "xterm-256color",
+            ["LANG"] = Environment.GetEnvironmentVariable("LANG") ?? "en_US.UTF-8"
+        };
+
+        if (!OperatingSystem.IsWindows()) {
+            foreach (KeyValuePair<string, string> pair in environment ?? []) {
+                env[pair.Key] = pair.Value;
+            }
+        }
+
+        return new PtyOptions {
+            App         = app,
+            CommandLine = OperatingSystem.IsWindows() ? Array.Empty<string>() : ["-l"],
+            Cwd         = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
+            Cols        = DEFAULT_COLS,
+            Rows        = DEFAULT_ROWS,
+            Environment = env.Count == 0 ? null : env
+        };
     }
 
     internal static async Task PumpStreamToWebSocket(HttpListenerContext ctx, WebSocket ws, Stream stream, CancellationToken token, Protocols.SessionRecording recording = null) {
@@ -160,11 +202,15 @@ internal static partial class Terminal {
         }
     }
 
+    //After the other side's close, only the reply is left to send.
     internal static async Task CloseWebSocket(WebSocket ws) {
-        if (ws.State != WebSocketState.Open) return;
-
         try {
-            await ws.CloseAsync(WebSocketCloseStatus.NormalClosure, "", CancellationToken.None);
+            if (ws.State == WebSocketState.Open) {
+                await ws.CloseAsync(WebSocketCloseStatus.NormalClosure, "", CancellationToken.None);
+            }
+            else if (ws.State == WebSocketState.CloseReceived) {
+                await ws.CloseOutputAsync(WebSocketCloseStatus.NormalClosure, "", CancellationToken.None);
+            }
         }
         catch { }
     }

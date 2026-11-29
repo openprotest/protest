@@ -32,19 +32,30 @@ internal static partial class Polling {
 
         if (parameters is null) { return Data.CODE_INVALID_ARGUMENT.Array; }
 
-        parameters.TryGetValue("target",    out string target);
-        parameters.TryGetValue("ver",       out string versionString);
-        parameters.TryGetValue("timeout",   out string timeoutString);
-
-        string communityString, oidString;
+        //The community and the OIDs come in the body, the rest in the query.
         try {
             using JsonDocument body = JsonDocument.Parse(ctx.Request.InputStream);
-            communityString = body.RootElement.TryGetProperty("community", out JsonElement communityElement) ? communityElement.GetString() : null;
-            oidString       = body.RootElement.TryGetProperty("oid", out JsonElement oidElement) ? oidElement.GetString() : null;
+            parameters["community"] = body.RootElement.TryGetProperty("community", out JsonElement communityElement) ? communityElement.GetString() : null;
+            parameters["oid"]       = body.RootElement.TryGetProperty("oid", out JsonElement oidElement) ? oidElement.GetString() : null;
         }
         catch (Exception ex) when (ex is JsonException or InvalidOperationException) {
             return Data.CODE_INVALID_ARGUMENT.Array;
         }
+
+        return Poll(parameters, operation);
+    }
+
+    //Shared by the SNMP polling window and Ares. Parameters: target, ver, timeout, community, oid,
+    //cred (the SNMPv3 profile) and value (for set). Returns [oid, type, value] arrays.
+    internal static byte[] Poll(Dictionary<string, string> parameters, SnmpOperation operation) {
+        parameters.TryGetValue("target",    out string target);
+        parameters.TryGetValue("ver",       out string versionString);
+        parameters.TryGetValue("timeout",   out string timeoutString);
+        parameters.TryGetValue("community", out string communityString);
+        parameters.TryGetValue("oid",       out string oidString);
+
+        if (String.IsNullOrWhiteSpace(target)) { return Data.CODE_INVALID_ARGUMENT.Array; }
+        target = target.Trim();
 
         if (!IPAddress.TryParse(target, out IPAddress targetIp)) {
             try {
@@ -72,6 +83,13 @@ internal static partial class Polling {
         if (oidArray.Length == 0) return Data.CODE_INVALID_ARGUMENT.Array;
 
         try {
+            OctetString data = null;
+            if (operation == SnmpOperation.Set) {
+                parameters.TryGetValue("value", out string valueString);
+                if (valueString is null) { return Data.CODE_INVALID_ARGUMENT.Array; }
+                data = new OctetString(valueString);
+            }
+
             if (version == VersionCode.V3) {
                 parameters.TryGetValue("cred", out string credentialsString);
                 if (String.IsNullOrEmpty(credentialsString)) {
@@ -81,36 +99,13 @@ internal static partial class Polling {
                 Tools.SnmpProfiles.Profile[] profiles = Tools.SnmpProfiles.Load();
                 Tools.SnmpProfiles.Profile profile = profiles.First(o=> o.guid.ToString() == credentialsString);
 
-                if (operation == SnmpOperation.Set) {
-                    parameters.TryGetValue("value", out string valueString);
-                    if (valueString is null) { return Data.CODE_INVALID_ARGUMENT.Array; }
-                    OctetString data = new OctetString(valueString);
-
-                    IList<Variable> result = SnmpRequestV3(targetIp, timeout, profile, oidArray, operation, data);
-                    return ParseResponseToBytes(result);
-                }
-                else {
-                    IList<Variable> result = SnmpRequestV3(targetIp, timeout, profile, oidArray, operation);
-                    return ParseResponseToBytes(result);
-                }
+                return ParseResponseToBytes(SnmpRequestV3(targetIp, timeout, profile, oidArray, operation, data));
             }
-            else {
-                if (operation == SnmpOperation.Set) {
-                    parameters.TryGetValue("value", out string valueString);
-                    if (valueString is null) { return Data.CODE_INVALID_ARGUMENT.Array; }
-                    OctetString data = new OctetString(valueString);
 
-                    IList<Variable> result = SnmpRequestV1V2(targetIp, version, timeout, community, oidArray, operation, data);
-                    return ParseResponseToBytes(result);
-                }
-                else {
-                    IList<Variable> result = SnmpRequestV1V2(targetIp, version, timeout, community, oidArray, operation);
-                    return ParseResponseToBytes(result);
-                }
-            }
+            return ParseResponseToBytes(SnmpRequestV1V2(targetIp, version, timeout, community, oidArray, operation, data));
         }
         catch (Exception ex) {
-            return Encoding.UTF8.GetBytes($"{{\"error\":\"{ex.Message}\"}}");
+            return Encoding.UTF8.GetBytes($"{{\"error\":\"{Data.EscapeJsonText(ex.Message)}\"}}");
         }
     }
 

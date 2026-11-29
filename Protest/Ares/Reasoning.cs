@@ -47,18 +47,12 @@ internal static partial class Core {
         string address = type switch {
             "anthropic" => $"https://api.anthropic.com/v1/models/{Uri.EscapeDataString(model)}",
             "xai" => $"https://api.x.ai/v1/language-models/{Uri.EscapeDataString(model)}",
-            "ollama" => $"{NormalizeEndpoint(endpoint ?? "http://localhost:11434") ?? throw new ArgumentException("Invalid Ollama server URL")}/api/show",
+            "ollama" => OllamaAddress(endpoint, "/api/show"),
             _ => throw new ArgumentException("Unsupported agent provider", nameof(type))
         };
 
-        using HttpRequestMessage request = new HttpRequestMessage(type == "ollama" ? HttpMethod.Post : HttpMethod.Get, address);
-
-        if (!String.IsNullOrEmpty(key)) request.Headers.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", key);
-
-        if (type == "anthropic") {
-            request.Headers.Add("anthropic-version", "2026-10-21");
-        }
-        else if (type == "ollama") {
+        using HttpRequestMessage request = ProviderRequest(type == "ollama" ? HttpMethod.Post : HttpMethod.Get, address, type, key);
+        if (type == "ollama") {
             request.Content = new StringContent(JsonSerializer.Serialize(new { model }), Encoding.UTF8, "application/json");
         }
 

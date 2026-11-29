@@ -1324,9 +1324,10 @@ internal static partial class Traps {
             && DateTime.TryParseExact(value, TIMESTAMP_FORMAT, CultureInfo.InvariantCulture, DateTimeStyles.None, out _);
     }
 
+    internal static byte[] ListHandler(HttpListenerContext ctx) => ListEntries(Listener.ParseQuery(ctx) ?? new Dictionary<string, string>());
+
     //pages back in time, newest first. "before" is inclusive: "skip" counts the lines at exactly "before" that were already returned
-    internal static byte[] ListHandler(HttpListenerContext ctx) {
-        Dictionary<string, string> parameters = Listener.ParseQuery(ctx) ?? new Dictionary<string, string>();
+    internal static byte[] ListEntries(Dictionary<string, string> parameters) {
 
         parameters.TryGetValue("before", out string before);
         parameters.TryGetValue("from", out string from);

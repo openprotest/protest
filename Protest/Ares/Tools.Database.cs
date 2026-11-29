@@ -1,0 +1,94 @@
+using System.Collections.Generic;
+using System.Globalization;
+using System.Net;
+using System.Text.Json;
+using Protest.Http;
+
+namespace Protest.Ares;
+
+//Ares searches the devices and users like the find box of their windows: an entry matches when each word is in one of its attributes.
+//Like their lists, it never reads a password: those attributes are neither searched nor returned, so they never reach the provider.
+internal static partial class Core {
+    private const int DEFAULT_DATABASE_ENTRIES = 20;
+
+    private static object DatabaseParameters(string kind, string attributes) => new {
+        type = "object",
+        properties = new {
+            keyword    = new { type = "string", description = $"Words to find, separated by spaces, ignoring case. Leave it out to list the {kind}s." },
+            type       = new { type = "string", description = $"The {kind} type, as a whole value, ignoring case." },
+            attributes = new { type = "string", description = $"Attribute names to return, separated by commas, such as {attributes}. Defaults to all." },
+            limit      = new { type = "integer", description = $"Number of entries, at most {MAX_TOOL_ROWS}. Defaults to {DEFAULT_DATABASE_ENTRIES}." }
+        }
+    };
+
+    private static bool IsPasswordAttribute(string name) => name.Contains("password", StringComparison.OrdinalIgnoreCase);
+
+    //A device by its file, or with access to the devices, by its name, hostname or address, like the windows that list them.
+    private static string FindDeviceFile(HttpListenerContext ctx, string device) {
+        if (DatabaseInstances.devices?.dictionary.ContainsKey(device) == true) return device;
+        if (!Auth.IsAuthorized(ctx, "/db/device/list")) return null;
+        return Protocols.SenderIndex.ResolveHost(device) ?? FindDeviceByName(device);
+    }
+
+    private static string FindDeviceByName(string name) {
+        if (DatabaseInstances.devices is null) return null;
+
+        foreach (KeyValuePair<string, Database.Entry> pair in DatabaseInstances.devices.dictionary) {
+            if (pair.Value.attributes.TryGetValue("name", out Database.Attribute attribute) && String.Equals(attribute?.value?.Trim(), name, StringComparison.OrdinalIgnoreCase)) {
+                return pair.Key;
+            }
+        }
+        return null;
+    }
+
+    private static (string file, Database.Entry entry) RequireDevice(HttpListenerContext ctx, string device) {
+        string file = FindDeviceFile(ctx, device);
+        Database.Entry entry = file is null ? null : DatabaseInstances.devices?.GetEntry(file);
+        return entry is null ? throw new InvalidOperationException($"No device in the devices database matches {device}.") : (file, entry);
+    }
+
+    private static string DeviceName(string file) {
+        if (DatabaseInstances.devices?.dictionary.TryGetValue(file, out Database.Entry entry) == true) {
+            foreach (string attribute in new[] { "name", "hostname", "ip" }) {
+                if (entry.attributes.TryGetValue(attribute, out Database.Attribute value) && !String.IsNullOrWhiteSpace(value?.value)) return value.value;
+            }
+        }
+        return file;
+    }
+
+    private static byte[] SearchDatabase(Database database, Dictionary<string, string> parameters) {
+        if (database is null) {
+            return JsonSerializer.SerializeToUtf8Bytes(new { error = "The database is not loaded." });
+        }
+
+        string[] keywords = (parameters.GetValueOrDefault("keyword") ?? String.Empty).Split(' ', StringSplitOptions.RemoveEmptyEntries);
+        string type = parameters.GetValueOrDefault("type")?.Trim();
+        string[] selected = (parameters.GetValueOrDefault("attributes") ?? String.Empty).Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        int limit = Math.Clamp(Int32.TryParse(parameters.GetValueOrDefault("limit"), NumberStyles.Integer, CultureInfo.InvariantCulture, out int value) ? value : DEFAULT_DATABASE_ENTRIES, 1, MAX_TOOL_ROWS);
+
+        bool Matches(Database.Entry entry) {
+            if (!String.IsNullOrEmpty(type) && !String.Equals(entry.attributes.GetValueOrDefault("type")?.value?.Trim(), type, StringComparison.OrdinalIgnoreCase)) return false;
+
+            return keywords.All(keyword => entry.attributes.Any(pair =>
+                !IsPasswordAttribute(pair.Key) && pair.Value?.value?.Contains(keyword, StringComparison.OrdinalIgnoreCase) == true));
+        }
+
+        //The lists name the attributes in lower case.
+        Dictionary<string, string> Attributes(Database.Entry entry) {
+            Dictionary<string, string> attributes = new Dictionary<string, string>();
+            foreach (KeyValuePair<string, Database.Attribute> pair in entry.attributes.OrderBy(pair => pair.Key, StringComparer.OrdinalIgnoreCase)) {
+                if (IsPasswordAttribute(pair.Key) || String.IsNullOrEmpty(pair.Value?.value)) continue;
+                if (selected.Length > 0 && !selected.Contains(pair.Key, StringComparer.OrdinalIgnoreCase)) continue;
+                attributes.TryAdd(pair.Key.ToLowerInvariant(), pair.Value.value);
+            }
+            return attributes;
+        }
+
+        Database.Entry[] matches = database.dictionary.Values.Where(Matches).OrderBy(entry => entry.filename, StringComparer.Ordinal).ToArray();
+
+        return JsonSerializer.SerializeToUtf8Bytes(new {
+            entries = matches.Take(limit).Select(entry => new { file = entry.filename, attributes = Attributes(entry) }),
+            total   = matches.Length
+        });
+    }
+}

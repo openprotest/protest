@@ -643,24 +643,29 @@ internal static class Auth {
 
             case "terminal:write":
                 path.Add("/ws/terminal");
+                path.Add("/ares/session/close");
                 break;
 
             case "serial console:write":
                 path.Add("/serial/ports");
                 path.Add("/ws/serial");
+                path.Add("/ares/session/close");
                 break;
 
             case "remote shell:write":
                 path.Add("/ws/winrm");
+                path.Add("/ares/session/close");
                 break;
 
             case "telnet:write":
                 path.Add("/ws/telnet");
+                path.Add("/ares/session/close");
                 break;
 
             case "secure shell:write":
                 path.Add("/ws/ssh");
                 path.Add("/ws/sftp");
+                path.Add("/ares/session/close");
                 path.Add("/sftp/download");
                 path.Add("/sftp/upload");
                 break;
@@ -748,6 +753,8 @@ internal static class Auth {
                 path.Add("/ares/history/get");
                 path.Add("/ares/history/branch");
                 path.Add("/ares/history/stop");
+                path.Add("/ares/history/approve");
+                path.Add("/ares/session/state");
                 path.Add("/ares/history/delete");
                 break;
 

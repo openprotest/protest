@@ -1,6 +1,8 @@
-﻿using System.IO;
+﻿using System.Collections.Generic;
+using System.IO;
 using System.Net;
 using System.Text;
+using System.Text.Json;
 
 namespace Protest.Tools;
 
@@ -23,11 +25,18 @@ internal static partial class MacLookup {
         return Encoding.UTF8.GetBytes(name);
     }
 
+    internal static byte[] Lookup(Dictionary<string, string> parameters) {
+        if (parameters is null || !parameters.TryGetValue("query", out string query) || String.IsNullOrWhiteSpace(query)) {
+            return null;
+        }
+        return JsonSerializer.SerializeToUtf8Bytes(Protocols.Icmp.SplitHosts(query).Select(LookupToString).ToArray());
+    }
+
     public static string LookupToString(string mac) {
         if (table.Length == 0) return "not found";
-        if (mac.Length < 6) return "not found";
 
         mac = mac.Replace("-", String.Empty).Replace(":", String.Empty).Replace(" ", String.Empty).Replace(".", String.Empty);
+        if (mac.Length < 6) return "not found";
         if (!byte.TryParse(mac[0..2], System.Globalization.NumberStyles.HexNumber, null, out byte a)) return "not found";
         if (!byte.TryParse(mac[2..4], System.Globalization.NumberStyles.HexNumber, null, out byte b)) return "not found";
         if (!byte.TryParse(mac[4..6], System.Globalization.NumberStyles.HexNumber, null, out byte c)) return "not found";

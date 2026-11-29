@@ -13,7 +13,7 @@ using Renci.SshNet.Common;
 
 namespace Protest.Protocols;
 
-internal static class Ssh {
+internal static partial class Ssh {
 
     private const int DEFAULT_PORT = 22;
 
@@ -40,25 +40,36 @@ internal static class Ssh {
     private static int ParsePort(string value, int defaultPort) =>
         int.TryParse(value, out int port) && port is > 0 and <= 65535 ? port : defaultPort;
 
-    private static (string host, int port) GetDeviceTarget(ConcurrentDictionary<string, Database.Attribute> attributes) {
+    //A device's address, with the port its protocol override names: "ssh:2222" in .overwriteprotocol, for example.
+    internal static (string host, int port) DeviceTarget(ConcurrentDictionary<string, Database.Attribute> attributes, string protocol = "ssh", int defaultPort = DEFAULT_PORT) {
         if (!attributes.TryGetValue("ip", out Database.Attribute address)) {
             attributes.TryGetValue("hostname", out address);
         }
 
-        (string host, int port) = ParseTarget(address?.value?.Split(';', 2)[0]);
+        (string host, int port) = ParseTarget(address?.value?.Split(';', 2)[0], defaultPort);
 
         //match the device view: the public override takes precedence over the legacy one
-        string sshPort = null;
+        string protocolPort = null;
         foreach (string name in new string[] { ".overwriteprotocol", "overwriteprotocol" }) {
             if (!attributes.TryGetValue(name, out Database.Attribute attribute) || String.IsNullOrEmpty(attribute.value)) continue;
 
             foreach (string item in attribute.value.Split(';', StringSplitOptions.TrimEntries)) {
                 string[] parts = item.Split(':');
-                if (parts.Length == 2 && parts[0] == "ssh") sshPort = parts[1];
+                if (parts.Length == 2 && parts[0] == protocol) protocolPort = parts[1];
             }
         }
 
-        return (host, String.IsNullOrEmpty(sshPort) ? port : ParsePort(sshPort, DEFAULT_PORT));
+        return (host, String.IsNullOrEmpty(protocolPort) ? port : ParsePort(protocolPort, defaultPort));
+    }
+
+    //A device's saved login: the one of the protocol when it has one, "ssh username" for example, else the general one.
+    internal static (string username, string password) DeviceLogin(ConcurrentDictionary<string, Database.Attribute> attributes, string protocol = "ssh") {
+        string Read(string name) =>
+            attributes.TryGetValue($"{protocol} {name}", out Database.Attribute specific) ? specific.value
+            : attributes.TryGetValue(name, out Database.Attribute general) ? general.value
+            : String.Empty;
+
+        return (Read("username"), Read("password"));
     }
 
     public static async Task WebSocketHandler(HttpListenerContext ctx) {
@@ -102,6 +113,12 @@ internal static class Ssh {
             string credentialGuid = null;
             username = String.Empty;
             string password = String.Empty;
+            //a window taking over a session A.R.E.S. opened for this user
+            if (lines.FirstOrDefault(line => line.StartsWith("attach=")) is string attach) {
+                await Tools.RemoteSession.TakeOverAsync(ctx, ws, attach[7..], origin, "ssh", "/ws/ssh");
+                return;
+            }
+
             for (int i = 0; i < lines.Length; i++) {
                 if (lines[i].StartsWith("target="))     target         = lines[i][7..];
                 if (lines[i].StartsWith("file="))       file           = lines[i][5..];
@@ -144,7 +161,7 @@ internal static class Ssh {
                 }
 
                 ConcurrentDictionary<string, Database.Attribute> attributes = entry.attributes;
-                (string deviceHost, int devicePort) = GetDeviceTarget(attributes);
+                (string deviceHost, int devicePort) = DeviceTarget(attributes);
                 if (deviceHost.Length == 0 || !String.Equals(host, deviceHost, StringComparison.OrdinalIgnoreCase) || port != devicePort) {
                     await WebSocketHelper.WsWriteText(ws, "{\"error\":\"SSH target does not match the saved device\"}"u8.ToArray());
                     await ws.CloseAsync(WebSocketCloseStatus.NormalClosure, String.Empty, CancellationToken.None);
@@ -152,20 +169,7 @@ internal static class Ssh {
                 }
 
                 (host, port) = (deviceHost, devicePort);
-
-                if (attributes.TryGetValue("ssh username", out Database.Attribute usernameAttribute)) {
-                    username = usernameAttribute.value;
-                }
-                else if (attributes.TryGetValue("username", out usernameAttribute)) {
-                    username = usernameAttribute.value;
-                }
-
-                if (attributes.TryGetValue("ssh password", out Database.Attribute passwordAttribute)) {
-                    password = passwordAttribute.value;
-                }
-                else if (attributes.TryGetValue("password", out passwordAttribute)) {
-                    password = passwordAttribute.value;
-                }
+                (username, password) = DeviceLogin(attributes);
             }
 
             if (authMethods is null && (String.IsNullOrEmpty(username) || String.IsNullOrEmpty(password))) {

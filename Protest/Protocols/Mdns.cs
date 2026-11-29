@@ -31,37 +31,27 @@ internal class Mdns {
         public byte       error;
     }
 
-    public static byte[] Resolve(HttpListenerContext ctx) {
-        Dictionary<string, string> parameters = Listener.ParseQuery(ctx);
+    public static byte[] Resolve(HttpListenerContext ctx) => Resolve(Listener.ParseQuery(ctx));
 
+    internal static byte[] Resolve(Dictionary<string, string> parameters) {
         if (parameters is null) {
             return Data.CODE_INVALID_ARGUMENT.Array;
         }
 
         parameters.TryGetValue("query", out string query);
+        if (String.IsNullOrWhiteSpace(query)) return Data.CODE_INVALID_ARGUMENT.Array;
+
         parameters.TryGetValue("type", out string typeString);
         parameters.TryGetValue("timeout", out string timeoutString);
         parameters.TryGetValue("additionalrrs", out string additionalString);
 
-        if (!int.TryParse(Uri.UnescapeDataString(timeoutString), out int timeout)) {
+        if (!int.TryParse(Uri.UnescapeDataString(timeoutString ?? String.Empty), out int timeout)) {
             timeout = DEFAULT_TIMEOUT;
         }
 
         timeout = Math.Max(timeout, 500);
 
-        RecordType type = Uri.UnescapeDataString(typeString) switch {
-            "A"     => RecordType.A,
-            "NS"    => RecordType.NS,
-            "CNAME" => RecordType.CNAME,
-            "SOA"   => RecordType.SOA,
-            "PTR"   => RecordType.PTR,
-            "MX"    => RecordType.MX,
-            "TXT"   => RecordType.TXT,
-            "AAAA"  => RecordType.AAAA,
-            "SRV"   => RecordType.SRV,
-            "ANY"   => RecordType.ANY,
-            _       => RecordType.A,
-        };
+        RecordType type = ParseRecordType(typeString);
 
         bool includeAdditionalRrs = additionalString?.Equals("true", StringComparison.OrdinalIgnoreCase) ?? false;
 

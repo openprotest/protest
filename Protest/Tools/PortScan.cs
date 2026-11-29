@@ -2,7 +2,7 @@
 using System.Net;
 using System.Net.Sockets;
 using System.Net.WebSockets;
-using System.Text;
+using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
 using Protest.Http;
@@ -233,7 +233,9 @@ internal static class PortScan {
                     await scanLimiter.WaitAsync(tokenSource.Token);
 
                     try {
-                        await ScanHostAsync(ws, writeSemaphore, host, portFrom, portTo, timeout, tokenSource.Token);
+                        await ScanRangeAsync(host, portFrom, portTo, timeout, open =>
+                            WebSocketHelper.WsWriteText(ws, $"{host}{(char)127}{String.Join((char)127, open)}{(char)127}", writeSemaphore, tokenSource.Token), tokenSource.Token);
+                        await WebSocketHelper.WsWriteText(ws, $"done{(char)127}{host}", writeSemaphore, tokenSource.Token);
                     }
                     catch (OperationCanceledException) { } //ignore
                     catch (Exception ex) {
@@ -263,6 +265,9 @@ internal static class PortScan {
         catch (Exception ex) {
             Logger.Error(ex);
         }
+        finally {
+            tokenSource.Cancel(); //stop the scans of a closed socket
+        }
 
         Task[] remaining;
         lock (activeScans) {
@@ -285,49 +290,55 @@ internal static class PortScan {
         }
     }
 
-    private static async Task ScanHostAsync(WebSocket ws, SemaphoreSlim writeSemaphore, string host, int portFrom, int portTo, int timeout, CancellationToken token) {
+    internal static byte[] Scan(Dictionary<string, string> parameters) {
+        if (parameters is null || !parameters.TryGetValue("query", out string query) || String.IsNullOrWhiteSpace(query)) { return null; }
+
+        //The same limits as the port scan window.
+        int from    = Math.Clamp(ReadInt(parameters, "from", 1), 1, 65535);
+        int to      = Math.Clamp(ReadInt(parameters, "to", 1023), 1, 65535);
+        int timeout = Math.Clamp(ReadInt(parameters, "timeout", 2000), 50, 30_000);
+        if (from > to) {
+            (from, to) = (to, from);
+        }
+
+        object[] result = Task.WhenAll(Protocols.Icmp.SplitHosts(query).Select(host => ScanHostAsync(host, from, to, timeout))).GetAwaiter().GetResult();
+        return JsonSerializer.SerializeToUtf8Bytes(result);
+    }
+
+    private static int ReadInt(Dictionary<string, string> parameters, string name, int fallback) =>
+        parameters.TryGetValue(name, out string value) && int.TryParse(value, out int number) ? number : fallback;
+
+    private static async Task<object> ScanHostAsync(string host, int from, int to, int timeout) {
+        if (host.Length == 0) return new { host, open = Array.Empty<int>() };
+
+        await scanLimiter.WaitAsync();
+        try {
+            return new { host, open = (await ScanRangeAsync(host, from, to, timeout, null, CancellationToken.None)).ToArray() };
+        }
+        finally {
+            scanLimiter.Release();
+        }
+    }
+
+    //Scans in batches of 256 ports, and reports the open ports of each batch as it completes.
+    private static async Task<List<int>> ScanRangeAsync(string host, int portFrom, int portTo, int timeout, Func<int[], Task> onOpen, CancellationToken token) {
+        List<int> open = new List<int>();
+
         for (int i = portFrom; i <= portTo; i += 256) {
             token.ThrowIfCancellationRequested();
-
-            if (ws.State != WebSocketState.Open) return;
 
             int from = i;
             int to = Math.Min(i + 255, portTo);
 
             bool[] scanResult = await PortsScanAsync(host, from, to, timeout, token);
+            int[] batch = Enumerable.Range(from, scanResult.Length).Where(port => scanResult[port - from]).ToArray();
+            if (batch.Length == 0) continue;
 
-            StringBuilder builder = new StringBuilder();
-
-            for (int port = 0; port < scanResult.Length; port++) {
-                if (!scanResult[port]) continue;
-                builder.Append($"{(port + from)}{(char)127}");
-            }
-
-            if (builder.Length > 0) {
-                string result = host + (char)127 + builder;
-                byte[] bytes = Encoding.UTF8.GetBytes(result);
-
-                try {
-                    await writeSemaphore.WaitAsync(token);
-                    await ws.SendAsync(new ArraySegment<byte>(bytes), WebSocketMessageType.Text, true,token);
-                }
-                finally {
-                    writeSemaphore.Release();
-                }
-            }
+            open.AddRange(batch);
+            if (onOpen is not null) await onOpen(batch);
         }
 
-        string done = $"done{(char)127}{host}";
-
-        byte[] doneBytes = Encoding.UTF8.GetBytes(done);
-
-        try {
-            await writeSemaphore.WaitAsync(token);
-            await ws.SendAsync(new ArraySegment<byte>(doneBytes), WebSocketMessageType.Text, true, token);
-        }
-        finally {
-            writeSemaphore.Release();
-        }
+        return open;
     }
 
     public static async Task<bool[]> PortsScanAsync(string host, short[] ports, int timeout, CancellationToken token) {

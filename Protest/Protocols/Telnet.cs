@@ -11,7 +11,7 @@ using Protest.Http;
 
 namespace Protest.Protocols;
 
-internal static class Telnet {
+internal static partial class Telnet {
     public static async Task WebSocketHandler(HttpListenerContext ctx) {
         if (!Auth.IsAuthenticatedAndAuthorized(ctx, ctx.Request.Url.AbsolutePath)) {
             ctx.Response.Close();
@@ -45,6 +45,12 @@ internal static class Telnet {
             byte[] connectionBuffer = new byte[512];
             WebSocketReceiveResult targetResult = await ws.ReceiveAsync(connectionBuffer, CancellationToken.None);
             string target = Encoding.UTF8.GetString(connectionBuffer, 0, targetResult.Count);
+
+            //a window taking over a session A.R.E.S. opened for this user
+            if (target.StartsWith("attach=")) {
+                await Tools.RemoteSession.TakeOverAsync(ctx, ws, target[7..], origin, "telnet", "/ws/telnet");
+                return;
+            }
 
             string[] split = target.Split(':');
             host = split[0];
@@ -142,36 +148,40 @@ internal static class Telnet {
                 return false;
             }
 
-            int width  = Math.Clamp(cols.GetInt32(), 1, 65535);
-            int height = Math.Clamp(rows.GetInt32(), 1, 65535);
-
-            const byte IAC = 255, WILL = 251, SB = 250, SE = 240, NAWS = 31;
-
-            if (!nawsAnnounced) {
-                stream.Write(new byte[] { IAC, WILL, NAWS }, 0, 3);
-                nawsAnnounced = true;
-            }
-
-            List<byte> payload = new List<byte> { IAC, SB, NAWS };
-            //Data bytes equal to IAC (255) must be doubled inside the subnegotiation.
-            void AddEscaped(byte b) {
-                payload.Add(b);
-                if (b == IAC) payload.Add(IAC);
-            }
-            AddEscaped((byte)(width >> 8));
-            AddEscaped((byte)(width & 0xFF));
-            AddEscaped((byte)(height >> 8));
-            AddEscaped((byte)(height & 0xFF));
-            payload.Add(IAC);
-            payload.Add(SE);
-
-            stream.Write(payload.ToArray(), 0, payload.Count);
-            stream.Flush();
+            SendWindowSize(stream, cols.GetInt32(), rows.GetInt32(), ref nawsAnnounced);
             return true;
         }
         catch {
             return false;
         }
+    }
+
+    internal static void SendWindowSize(Stream stream, int cols, int rows, ref bool nawsAnnounced) {
+        int width  = Math.Clamp(cols, 1, 65535);
+        int height = Math.Clamp(rows, 1, 65535);
+
+        const byte IAC = 255, WILL = 251, SB = 250, SE = 240, NAWS = 31;
+
+        if (!nawsAnnounced) {
+            stream.Write(new byte[] { IAC, WILL, NAWS }, 0, 3);
+            nawsAnnounced = true;
+        }
+
+        List<byte> payload = new List<byte> { IAC, SB, NAWS };
+        //Data bytes equal to IAC (255) must be doubled inside the subnegotiation.
+        void AddEscaped(byte b) {
+            payload.Add(b);
+            if (b == IAC) payload.Add(IAC);
+        }
+        AddEscaped((byte)(width >> 8));
+        AddEscaped((byte)(width & 0xFF));
+        AddEscaped((byte)(height >> 8));
+        AddEscaped((byte)(height & 0xFF));
+        payload.Add(IAC);
+        payload.Add(SE);
+
+        stream.Write(payload.ToArray(), 0, payload.Count);
+        stream.Flush();
     }
 
     private static async Task HandleDownstream(HttpListenerContext ctx, WebSocket ws, TcpClient telnet, Stream stream, SessionRecording recording) {

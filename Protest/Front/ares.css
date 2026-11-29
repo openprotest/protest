@@ -416,7 +416,7 @@
 	background-color: currentColor;
 	mask: url(mono/guitarpick.svg) center / contain no-repeat;
 	transform: rotate(-90deg);
-	transition: .2s;
+	transition: transform .2s;
 }
 
 .ares-box .ares-reasoning[open] > summary::before {
@@ -429,6 +429,333 @@
 	padding: 8px 12px;
 	overflow-y: auto;
 	overflow-wrap: anywhere;
+}
+
+.ares-box .ares-tools {
+	display: flex;
+	flex-direction: column;
+	align-items: flex-start;
+	gap: 4px;
+	margin: 4px 16px;
+}
+
+.ares-box .ares-tool {
+	box-sizing: border-box;
+	min-width: min(240px, 100%);
+	max-width: 100%;
+	padding: 4px 8px;
+	font-size: 14px;
+	color: light-dark(var(--clr-dark), var(--clr-light));
+	border-left: 2px solid var(--clr-contrast);
+	border-radius: 2px 4px 4px 2px;
+	background-color: light-dark(rgb(150,150,150), rgb(36,36,36));
+	-webkit-user-select: text; user-select: text;
+}
+
+.ares-box .ares-tool-header {
+	display: flex;
+	align-items: center;
+	gap: 6px;
+}
+
+.ares-box .ares-tool-icon {
+	flex: none;
+	width: 16px;
+	height: 16px;
+	background-color: currentColor;
+	mask: url(mono/ping.svg) center / contain no-repeat;
+}
+
+.ares-box .ares-tool-title {
+	flex: none;
+	font-weight: 600;
+}
+
+.ares-box .ares-tool-target {
+	min-width: 0;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+	font-family: monospace;
+	opacity: .75;
+}
+
+.ares-box .ares-tool-body {
+	display: grid;
+	grid-template-columns: auto auto minmax(5em, 1fr) auto;
+	justify-content: start;
+	align-items: center;
+	column-gap: 8px;
+	row-gap: 2px;
+	max-height: 240px;
+	margin: 6px 0 4px;
+	padding-right: 4px;
+	overflow-y: auto;
+}
+
+.ares-box .ares-tool-row {
+	display: contents;
+}
+
+.ares-box .ares-tool-dot {
+	width: 10px;
+	height: 10px;
+	border-radius: 5px;
+}
+
+.ares-box .ares-tool-label {
+	font-family: monospace;
+	overflow-wrap: anywhere;
+}
+
+.ares-box .ares-tool-value {
+	font-variant-numeric: tabular-nums;
+	overflow-wrap: break-word;
+}
+
+.ares-box .ares-tool-detail {
+	font-size: 12px;
+	opacity: .7;
+	white-space: nowrap;
+}
+
+.ares-box .ares-tool-record > .ares-tool-label {
+	font-weight: 600;
+}
+
+.ares-box .ares-tool-record > .ares-tool-value {
+	overflow-wrap: anywhere;
+}
+
+.ares-box .ares-tool-note {
+	grid-column: 1 / -1;
+	opacity: .75;
+}
+
+.ares-box .ares-tool-raw {
+	grid-column: 1 / -1;
+	margin: 0;
+	max-width: 100%;
+	white-space: pre-wrap;
+	overflow-wrap: anywhere;
+	font-size: 12px;
+}
+
+.ares-box .ares-tool-hostname {
+	display: inline-block;
+	max-width: 100%;
+	margin-left: 8px;
+	opacity: .7;
+	overflow-wrap: anywhere;
+}
+
+.ares-box .ares-tool-host {
+	margin-top: 4px;
+	font-family: monospace;
+	font-weight: 600;
+	opacity: 1;
+}
+
+/*Statuses are short, let the host column wrap instead.*/
+.ares-box .ares-tool:is([data-tool="ping"], [data-tool="arp_ping"]) > .ares-tool-body {
+	grid-template-columns: auto minmax(0, auto) max-content auto;
+}
+
+.ares-box .ares-tool:is([data-tool="ping"], [data-tool="arp_ping"]) .ares-tool-value {
+	white-space: nowrap;
+}
+
+/*Vendor names wrap between words, let the address column give way. Lookups have no status dot.*/
+.ares-box .ares-tool[data-tool="mac_lookup"] > .ares-tool-body {
+	grid-template-columns: minmax(0, auto) minmax(min-content, 1fr) auto;
+}
+
+.ares-box .ares-tool:is([data-tool="mac_lookup"], [data-tool="snmp_get"], [data-tool="snmp_walk"], [data-tool="wmi_query"], [data-tool="search_devices"], [data-tool="search_users"], [data-tool="ntp"]) .ares-tool-dot {
+	display: none;
+}
+
+.ares-box .ares-tool[data-tool="mac_lookup"] .ares-tool-value {
+	overflow-wrap: normal;
+}
+
+/*The round-trip time is the point of a trace, keep it visible and let the address column wrap.*/
+.ares-box .ares-tool[data-tool="traceroute"] > .ares-tool-body {
+	grid-template-columns: auto auto minmax(0, 1fr) max-content;
+}
+
+.ares-box .ares-tool[data-tool="traceroute"] .ares-tool-detail {
+	display: block;
+}
+
+/*SNMP, WMI and database rows are a name and a value, which can be long and wraps anywhere.*/
+.ares-box .ares-tool:is([data-tool="snmp_get"], [data-tool="snmp_walk"], [data-tool="wmi_query"], [data-tool="search_devices"], [data-tool="search_users"], [data-tool="ntp"]) > .ares-tool-body {
+	grid-template-columns: minmax(0, auto) minmax(5em, 1fr) auto;
+}
+
+.ares-box .ares-tool:is([data-tool="snmp_get"], [data-tool="snmp_walk"], [data-tool="wmi_query"], [data-tool="search_devices"], [data-tool="search_users"], [data-tool="ntp"]) .ares-tool-value {
+	overflow-wrap: anywhere;
+}
+
+/*Terminal output as the shell printed it, columns kept: it scrolls rather than wraps. Then the buttons to continue in a Terminal window.*/
+.ares-box .ares-tool-output {
+	grid-column: 1 / -1;
+	box-sizing: border-box;
+	max-width: 100%;
+	max-height: 180px;
+	margin: 2px 0;
+	padding: 6px 8px;
+	overflow: auto;
+	border-radius: 3px;
+	font-family: monospace;
+	font-size: 12px;
+	white-space: pre;
+	background-color: rgba(0,0,0,.2);
+}
+
+.ares-box .ares-tool-actions {
+	grid-column: 1 / -1;
+	display: flex;
+	justify-content: flex-end;
+	gap: 6px;
+	margin-top: 2px;
+}
+
+.ares-box .ares-tool-actions > button {
+	min-width: 0;
+	height: 24px;
+	margin: 0;
+	padding: 0 10px;
+	font-size: 12px;
+}
+
+.ares-box .ares-tool-note[hidden] {
+	display: none;
+}
+
+/*Remote access cards take the whole width, also while they wait for the user.*/
+.ares-box .ares-tool-wide,
+.ares-box .ares-tool-pending:has(> .ares-tool-wide) {
+	align-self: stretch;
+}
+
+.ares-box .ares-tool-pending > .ares-tool-wide {
+	flex: 1 1 auto;
+}
+
+/*A command shows whole, so the user sees all of what they allow.*/
+.ares-box .ares-tool-wide .ares-tool-target {
+	white-space: pre-wrap;
+	overflow-wrap: anywhere;
+}
+
+/*A call that waits for the user: its card, and next to it a small box to allow or deny it.*/
+.ares-box .ares-tool-pending {
+	display: flex;
+	align-items: center;
+	gap: 6px;
+	max-width: 100%;
+}
+
+.ares-box .ares-tool-pending > .ares-tool {
+	min-width: 0;
+}
+
+.ares-box .ares-approval {
+	flex: none;
+	display: flex;
+	gap: 2px;
+	padding: 4px;
+	border-radius: 4px;
+	color: var(--clr-dark);
+	background-color: light-dark(rgb(150,150,150), rgb(36,36,36));
+}
+
+.ares-box .ares-approval > button {
+	display: inline-flex;
+	align-items: center;
+	gap: 4px;
+	min-width: 0;
+	height: 22px;
+	margin: 0;
+	padding: 0 6px;
+	border-radius: 3px;
+	font-size: 12px;
+	color: inherit;
+	background-color: var(--clr-accent);
+	box-shadow: none;
+	animation: none !important;
+}
+
+.ares-box .ares-approval > button:focus,
+.ares-box .ares-approval > button:hover {
+	filter: brightness(1.2);
+}
+
+.ares-box .ares-approval > button:active {
+	filter: brightness(.85);
+}
+
+.ares-box .ares-approval > button[aria-disabled="true"] {
+	pointer-events: none;
+}
+
+.ares-box .ares-approval[data-answer=""] > button[aria-disabled="true"] {
+	opacity: .6;
+}
+
+.ares-box .ares-approval:not([data-answer=""]) {
+	opacity: .7;
+}
+
+.ares-box .ares-approval > button[hidden] {
+	display: none;
+}
+
+.ares-box .ares-approval-icon {
+	width: 14px;
+	height: 14px;
+	background-color: currentColor;
+	mask: url(mono/checked.svg) center / contain no-repeat;
+}
+
+/*Log entries keep the time on one line, the text wraps.*/
+.ares-box .ares-tool:is([data-tool="syslog"], [data-tool="snmp_traps"], [data-tool="windows_events"]) > .ares-tool-body {
+	grid-template-columns: auto max-content minmax(5em, 1fr) auto;
+}
+
+.ares-box .ares-tool:is([data-tool="syslog"], [data-tool="snmp_traps"], [data-tool="windows_events"]) .ares-tool-label {
+	font-size: 12px;
+	white-space: nowrap;
+}
+
+.ares-box .ares-tool:is([data-tool="syslog"], [data-tool="snmp_traps"], [data-tool="windows_events"]) .ares-tool-value {
+	overflow-wrap: anywhere;
+}
+
+/*More than one WMI object is a table, like in the WMI client. It scrolls on its own, within the card.*/
+.ares-box .ares-tool-table {
+	grid-column: 1 / -1;
+	min-width: 0;
+	max-height: 220px;
+	overflow: auto;
+}
+
+.ares-box .ares-tool-table > table {
+	border-collapse: collapse;
+	font-size: 12px;
+	white-space: nowrap;
+}
+
+.ares-box .ares-tool-table :is(th, td) {
+	padding: 1px 12px 1px 0;
+	text-align: left;
+}
+
+.ares-box .ares-tool-table th {
+	position: sticky;
+	top: 0;
+	font-weight: 600;
+	background-color: light-dark(rgb(150,150,150), rgb(36,36,36));
 }
 
 .ares-box .ares-response .ares-timestamp {
@@ -799,6 +1126,30 @@
 	.ares-box .ares-response .ares-timestamp {
 		display: none;
 	}
+
+	.ares-box .ares-tool-body {
+		grid-template-columns: auto auto minmax(5em, 1fr);
+	}
+
+	.ares-box .ares-tool:is([data-tool="ping"], [data-tool="arp_ping"]) > .ares-tool-body {
+		grid-template-columns: auto minmax(0, auto) max-content;
+	}
+
+	.ares-box .ares-tool[data-tool="mac_lookup"] > .ares-tool-body {
+		grid-template-columns: minmax(0, auto) minmax(min-content, 1fr);
+	}
+
+	.ares-box .ares-tool:is([data-tool="snmp_get"], [data-tool="snmp_walk"], [data-tool="wmi_query"], [data-tool="search_devices"], [data-tool="search_users"], [data-tool="ntp"]) > .ares-tool-body {
+		grid-template-columns: minmax(0, auto) minmax(5em, 1fr);
+	}
+
+	.ares-box .ares-tool:is([data-tool="syslog"], [data-tool="snmp_traps"], [data-tool="windows_events"]) > .ares-tool-body {
+		grid-template-columns: auto max-content minmax(5em, 1fr);
+	}
+
+	.ares-box .ares-tool-detail {
+		display: none;
+	}
 }
 
 .ares-settings {
@@ -807,13 +1158,68 @@
 	left: min(64px, 10%);
 	right: min(64px, 10%);
 	bottom: 8px;
+	display: flex;
+	align-items: center;
+	gap: 8px;
 	font-size: small;
 	color: var(--clr-dark);
+}
+
+.ares-mode {
+	flex: none;
+	display: inline-flex;
+	align-items: center;
+	gap: 6px;
+	box-sizing: border-box;
+	min-width: 0;
+	height: 28px;
+	margin: 0;
+	padding: 4px 12px 4px 10px;
+	border-radius: 12px;
+	font-size: inherit;
+	font-weight: normal;
+	color: var(--clr-dark);
+	background-color: var(--clr-pane);
+	filter: drop-shadow(light-dark(rgba(16,16,16,.8), rgba(32,32,32,.5)) -1px 1px 1px);
+	-webkit-user-select: none; user-select: none;
+}
+
+.ares-mode::before {
+	content: "";
+	width: 14px;
+	height: 14px;
+	background-color: currentColor;
+	mask: url(mono/permissions100.svg) center / contain no-repeat;
+}
+
+.ares-mode:hover {
+	background-color: rgb(208,208,208);
+}
+
+.ares-mode.ares-mode-autonomous {
+	background-color: var(--clr-accent);
+}
+
+.ares-mode.ares-mode-autonomous::before {
+	mask-image: url(mono/permissions0.svg);
+}
+
+/*Only keyboard focus shows, without the buttons' focus animation.*/
+.ares-mode:focus {
+	animation: none;
+	box-shadow: none;
+	outline: none;
+}
+
+.ares-mode:focus-visible {
+	outline: 2px solid var(--clr-accent);
+	outline-offset: 2px;
 }
 
 .ares-settings-summary {
 	box-sizing: border-box;
 	width: fit-content;
+	min-width: 0;
 	max-width: 100%;
 	height: 28px;
 	padding: 4px 12px;

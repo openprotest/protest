@@ -31,7 +31,17 @@ class Rs232 extends PtyHost {
 
 		this.ws = null;
 
-		this.ConnectDialog();
+		//an A.R.E.S. session to take over, once: reconnecting asks for the settings
+		const attach = this.args.attach;
+		delete this.args.attach;
+
+		if (attach) {
+			this.connectionType = "server";
+			this.ConnectViaServer(attach);
+		}
+		else {
+			this.ConnectDialog();
+		}
 	}
 
 	Close() { //overrides
@@ -217,7 +227,7 @@ class Rs232 extends PtyHost {
 		}
 	}
 
-	ConnectViaServer() {
+	ConnectViaServer(attach = null) {
 		this.statusBox.style.display = "initial";
 		this.statusBox.style.backgroundImage = "url(mono/connect.svg)";
 		this.statusBox.textContent = "Connecting...";
@@ -236,7 +246,7 @@ class Rs232 extends PtyHost {
 		catch {}
 
 		this.ws.onopen = ()=> {
-			this.ws.send(JSON.stringify(this.serial));
+			this.ws.send(JSON.stringify(attach ? {attach} : this.serial));
 		};
 
 		this.ws.onclose = ()=> {

@@ -1,0 +1,840 @@
+using System.Collections.Concurrent;
+using System.Net;
+using System.Net.Sockets;
+using System.Text;
+using System.Text.Json;
+using Protest.Http;
+using Protest.Tools;
+using System.Net.WebSockets;
+
+namespace Protest.Tests;
+
+using Ares = global::Protest.Ares.Core;
+
+//Ares offers and runs only the tools the signed-in user could also reach through their routes.
+[NonParallelizable]
+public class AresToolTests {
+    //A call to a loader that does not exist, as models make up: it loads every group.
+    private const string LOAD_TOOLS = "{\"message\":{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"function\":{\"name\":\"tools\",\"arguments\":{}}}]},\"done\":true}";
+    private const string PORT_SCAN  = "{\"message\":{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"function\":{\"name\":\"port_scan\",\"arguments\":{\"host\":\"127.0.0.1\"}}}]},\"done\":true}";
+    private const string ANSWER     = "{\"message\":{\"role\":\"assistant\",\"content\":\"Done.\"},\"done\":true}";
+    private const string SNMP_GET   = "{\"message\":{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"function\":{\"name\":\"snmp_get\",\"arguments\":{\"target\":\"127.0.0.1\",\"oid\":\"1.3.6.1.2.1.1.5.0\",\"profile\":\"Core switches\"}}}]},\"done\":true}";
+
+    private static readonly string[] NETWORK_TOOLS = ["dns_lookup", "ping", "arp_ping", "mdns_lookup", "traceroute", "port_scan", "mac_lookup", "ntp"];
+
+    private HttpListener listener = null!;
+    private int port;
+    private bool backdoor;
+    private string sessionId = String.Empty;
+
+    //The tool checks need a real request context. Starting a listener is slow, so the tests share one.
+    [OneTimeSetUp]
+    public void StartListener() {
+        port = FreePort();
+        listener = new HttpListener();
+        listener.Prefixes.Add($"http://127.0.0.1:{port}/");
+        listener.Start();
+    }
+
+    [OneTimeTearDown]
+    public void StopListener() => listener.Close();
+
+    [SetUp]
+    public void Setup() {
+        //The chat request comes from loopback, the backdoor would let it through without a session.
+        backdoor = Configuration.backdoor;
+        Configuration.backdoor = false;
+        sessionId = $"unit-test-{Guid.NewGuid()}";
+    }
+
+    [TearDown]
+    public void TearDown() {
+        Configuration.backdoor = backdoor;
+        Auth.sessions.TryRemove(sessionId, out _);
+    }
+
+    [Test]
+    public async Task NetworkUtilitiesAccessOffersEveryTool() {
+        SignIn(Auth.PopulateAccessPath(["ares:write", "network utilities:write"]));
+        List<JsonDocument> payloads = await ChatAsync(LOAD_TOOLS, ANSWER);
+
+        Assert.Multiple(() => {
+            Assert.That(payloads, Has.Count.EqualTo(2));
+            Assert.That(OfferedTools(payloads[0]), Is.EqualTo(new[] { "load_network" }));
+            Assert.That(GatewayDescription(payloads[0]), Does.Contain(String.Join(", ", NETWORK_TOOLS)));
+            Assert.That(OfferedTools(payloads[1]), Is.EquivalentTo(NETWORK_TOOLS));
+        });
+    }
+
+    [Test]
+    public async Task EachToolFollowsItsOwnRoute() {
+        SignIn(["/ares/chat", "/tools/bulkping", "/ws/traceroute"]);
+        List<JsonDocument> payloads = await ChatAsync(LOAD_TOOLS, ANSWER);
+        string[] denied = NETWORK_TOOLS.Except(["ping", "traceroute"]).ToArray();
+
+        Assert.Multiple(() => {
+            Assert.That(payloads, Has.Count.EqualTo(2));
+            Assert.That(OfferedTools(payloads[0]), Is.EqualTo(new[] { "load_network" }));
+            foreach (string tool in denied) {
+                Assert.That(GatewayDescription(payloads[0]), Does.Not.Contain(tool));
+            }
+            Assert.That(OfferedTools(payloads[1]), Is.EquivalentTo(new[] { "ping", "traceroute" }));
+        });
+    }
+
+    //Each group is a loader until a request needs it, and loading one leaves the others as they are.
+    [Test]
+    public async Task GroupsLoadOnlyWhenNeeded() {
+        SignIn(Auth.PopulateAccessPath(["ares:write", "network utilities:write", "devices:read"]));
+        List<JsonDocument> payloads = await ChatAsync(ToolCall("load_database", "{}"), ANSWER);
+
+        Assert.Multiple(() => {
+            Assert.That(OfferedTools(payloads[0]), Is.EqualTo(new[] { "load_network", "load_database" }));
+            Assert.That(OfferedTools(payloads[1]), Is.EqualTo(new[] { "load_network", "search_devices" }));
+        });
+    }
+
+    //The groups of tools used earlier in the conversation start loaded, the others are loaders.
+    [Test]
+    public async Task UsedGroupsStartLoaded() {
+        SignIn(Auth.PopulateAccessPath(["ares:write", "network utilities:write", "devices:read"]));
+        List<JsonDocument> payloads = await ChatAsync(null, ["ping"], ANSWER);
+
+        Assert.That(OfferedTools(payloads[0]), Is.EqualTo(NETWORK_TOOLS.Append("load_database")));
+    }
+
+    //WMI is a Windows API, other servers do not offer it to anyone.
+    [TestCase("snmp polling:write", new[] { "snmp_get", "snmp_walk" })]
+    [TestCase("wmi:write", new[] { "wmi_query" })]
+    [TestCase("syslog:write", new[] { "syslog" })]
+    [TestCase("snmp traps:write", new[] { "snmp_traps" })]
+    [TestCase("windows events:write", new[] { "windows_events" })]
+    [TestCase("devices:read", new[] { "search_devices" })]
+    [TestCase("users:read", new[] { "search_users" })]
+    [TestCase("terminal:write", new[] { "terminal_command", "terminal_session" })]
+    [TestCase("secure shell:write", new[] { "ssh_command", "ssh_session" })]
+    [TestCase("telnet:write", new[] { "telnet_command", "telnet_session" })]
+    [TestCase("serial console:write", new[] { "serial_command", "serial_session" })]
+    [TestCase("remote shell:write", new[] { "winrm_command", "winrm_session" })]
+    public async Task EachPermissionOffersItsTools(string permission, string[] tools) {
+        string[] expected = tools.Where(tool => !(tool == "wmi_query" || tool.StartsWith("winrm_")) || OperatingSystem.IsWindows()).ToArray();
+        SignIn(Auth.PopulateAccessPath(["ares:write", permission]));
+
+        List<JsonDocument> payloads = await ChatAsync(expected.Length > 0 ? [LOAD_TOOLS, ANSWER] : [ANSWER]);
+
+        Assert.That(OfferedTools(payloads[^1]), Is.EquivalentTo(expected));
+    }
+
+    //Saved SNMP profiles hold credentials. The SNMP polling window lists them only to users who can read the profiles.
+    [TestCase(false, "You are not authorized to use the saved SNMP profiles.")]
+    [TestCase(true, "No SNMP profile is named Core switches")]
+    public async Task SnmpProfilesFollowTheirOwnRoute(bool readProfiles, string expected) {
+        HashSet<string> access = Auth.PopulateAccessPath(["ares:write", "snmp polling:write"]);
+        if (readProfiles) {
+            access.Add("/config/snmpprofiles/list");
+        }
+        SignIn(access);
+
+        List<JsonDocument> payloads = await ChatAsync(LOAD_TOOLS, SNMP_GET, ANSWER);
+        string[] results = ToolResults(payloads[^1]);
+
+        Assert.Multiple(() => {
+            Assert.That(results, Has.Length.EqualTo(1));
+            Assert.That(results.FirstOrDefault(), Does.Contain(expected));
+        });
+    }
+
+    //30 warnings and 5 notices, a second apart. Like the syslog window, notices are left out unless asked for.
+    [TestCase("{}", 20, true, "Warning")]
+    [TestCase("{\"limit\":40}", 30, false, "Warning")]
+    [TestCase("{\"severity\":\"notice\"}", 5, false, "Notice")]
+    public async Task LogsReadTheNewestEntries(string arguments, int count, bool more, string severity) {
+        string device = $"unit-test-{Guid.NewGuid()}";
+        string date = DateTime.UtcNow.ToString(Data.DATE_FORMAT_FILE);
+        string day = DateTime.UtcNow.ToString("yyyy-MM-dd");
+        IEnumerable<string> lines = Enumerable.Range(0, 35).Select(i =>
+            $"{day} 00:{i / 60:00}:{i % 60:00}.000\t{(i < 30 ? 4 : 5)}\t1\t10.0.0.9\tcore-sw1\tapp\t-\t-\t-\tMessage {i}");
+
+        Directory.CreateDirectory(Path.Join(Data.DIR_SYSLOG, device));
+        File.WriteAllLines(Path.Join(Data.DIR_SYSLOG, device, $"{date}.log"), lines);
+
+        try {
+            SignIn(Auth.PopulateAccessPath(["ares:write", "syslog:write"]));
+            string call = ToolCall("syslog", arguments.Insert(1, $"\"device\":\"{device}\"{(arguments == "{}" ? "" : ",")}"));
+
+            using JsonDocument result = JsonDocument.Parse(ToolResults((await ChatAsync(LOAD_TOOLS, call, ANSWER))[^1]).Single());
+            JsonElement[] entries = result.RootElement.GetProperty("entries").EnumerateArray().ToArray();
+            string[] times = entries.Select(entry => entry.GetProperty("time").GetString()!).ToArray();
+
+            Assert.Multiple(() => {
+                Assert.That(entries, Has.Length.EqualTo(count));
+                Assert.That(times, Is.EqualTo(times.OrderDescending(StringComparer.Ordinal)), "newest first");
+                Assert.That(entries.Select(entry => entry.GetProperty("severity").GetString()), Is.All.EqualTo(severity));
+                Assert.That(entries.Select(entry => entry.GetProperty("device").GetString()), Is.All.EqualTo(device), "named by its folder without access to the devices");
+                Assert.That(result.RootElement.GetProperty("more").GetBoolean(), Is.EqualTo(more));
+            });
+        }
+        finally {
+            Directory.Delete(Path.Join(Data.DIR_SYSLOG, device), true);
+        }
+    }
+
+    [Test]
+    public async Task LogsReportDevicesWithoutEntries() {
+        SignIn(Auth.PopulateAccessPath(["ares:write", "syslog:write"]));
+        string results = ToolResults((await ChatAsync(LOAD_TOOLS, ToolCall("syslog", "{\"device\":\"no-such-device\"}"), ANSWER))[^1]).Single();
+        Assert.That(results, Does.Contain("no entries stored for no-such-device"));
+    }
+
+    //One line of each log, as its listener writes it, and some of the fields Ares reads from it.
+    [TestCase("syslog", "3\t4\t10.0.0.9\tcore-sw1\tsshd\t-\t-\t-\tFailed password\\tfor root",
+        "{\"severity\":\"Error\",\"facility\":\"auth\",\"source\":\"10.0.0.9\",\"hostname\":\"core-sw1\",\"app\":\"sshd\",\"message\":\"Failed password\\tfor root\"}")]
+    [TestCase("snmp_traps", "1\t2c\t10.0.0.9\ttrap\t\t1.3.6.1.6.3.1.1.5.3\t12345600\t\t[[\"1.3.6.1.2.1.2.2.1.1.3\",\"Integer32\",\"3\"]]",
+        "{\"severity\":\"Major\",\"version\":\"2c\",\"pdu\":\"trap\",\"oid\":\"1.3.6.1.6.3.1.1.5.3\",\"uptime\":\"1.10:17:36\",\"variables\":[{\"oid\":\"1.3.6.1.2.1.2.2.1.1.3\",\"type\":\"Integer32\",\"value\":\"3\"}]}")]
+    [TestCase("windows_events", "1\tSystem\t4242\tService Control Manager\t7031\tNone\tThe Spooler service terminated unexpectedly.",
+        "{\"severity\":\"Error\",\"log\":\"System\",\"record\":\"4242\",\"source\":\"Service Control Manager\",\"eventId\":\"7031\",\"message\":\"The Spooler service terminated unexpectedly.\"}")]
+    public async Task EachLogReadsItsFields(string tool, string fields, string expected) {
+        (string root, string permission) = tool switch {
+            "syslog"     => (Data.DIR_SYSLOG, "syslog:write"),
+            "snmp_traps" => (Data.DIR_SNMP_TRAPS, "snmp traps:write"),
+            _            => (Data.DIR_WIN_EVENTS, "windows events:write")
+        };
+
+        string device = $"unit-test-{Guid.NewGuid()}";
+        DateTime now = DateTime.UtcNow;
+        Directory.CreateDirectory(Path.Join(root, device));
+        File.WriteAllText(Path.Join(root, device, $"{now.ToString(Data.DATE_FORMAT_FILE)}.log"), $"{now:yyyy-MM-dd HH:mm:ss.fff}\t{fields}\n");
+
+        try {
+            SignIn(Auth.PopulateAccessPath(["ares:write", permission]));
+            string results = ToolResults((await ChatAsync(LOAD_TOOLS, ToolCall(tool, $"{{\"device\":\"{device}\"}}"), ANSWER))[^1]).Single();
+
+            using JsonDocument result = JsonDocument.Parse(results);
+            JsonElement entry = result.RootElement.GetProperty("entries").EnumerateArray().Single();
+            using JsonDocument wanted = JsonDocument.Parse(expected);
+
+            Assert.Multiple(() => {
+                Assert.That(entry.GetProperty("time").GetString(), Is.EqualTo($"{now:yyyy-MM-ddTHH:mm:ss.fff}Z"));
+                foreach (JsonProperty property in wanted.RootElement.EnumerateObject()) {
+                    Assert.That(entry.TryGetProperty(property.Name, out JsonElement value) ? value.GetRawText() : null, Is.EqualTo(property.Value.GetRawText()), property.Name);
+                }
+            });
+        }
+        finally {
+            Directory.Delete(Path.Join(root, device), true);
+        }
+    }
+
+    //Like the find box of the Devices window: each word in one of the attributes, and the type filter is the whole value.
+    //Passwords are neither searched nor returned.
+    [TestCase("{\"keyword\":\"core 10.0.0\"}", new[] { "core-sw1" }, 1)]
+    [TestCase("{\"keyword\":\"CORE\"}", new[] { "core-sw1", "printer-3" }, 2)]
+    [TestCase("{\"keyword\":\"s3cret\"}", new string[0], 0)]
+    [TestCase("{\"type\":\"firewall\"}", new[] { "fw-edge" }, 1)]
+    [TestCase("{\"limit\":2}", new[] { "core-sw1", "fw-edge" }, 3)]
+    public async Task DevicesAreSearchedLikeTheirWindow(string arguments, string[] names, int total) {
+        Database? previous = DatabaseInstances.devices;
+        DirectoryInfo directory = Directory.CreateTempSubdirectory("ares-devices-");
+        Database devices = new Database("device", directory.FullName);
+        void Add(string file, params (string name, string value)[] attributes) =>
+            devices.dictionary[file] = new Database.Entry {
+                filename   = file,
+                attributes = new ConcurrentDictionary<string, Database.Attribute>(attributes.Select(attribute => KeyValuePair.Create(attribute.name, new Database.Attribute { value = attribute.value }))),
+                mutex      = new Lock()
+            };
+
+        Add("1", ("name", "core-sw1"), ("type", "Switch"), ("ip", "10.0.0.2"), ("password", "s3cret"), ("ssh password", "s3cret"));
+        Add("2", ("name", "fw-edge"), ("type", "Firewall"), ("ip", "10.0.0.1"));
+        Add("3", ("name", "printer-3"), ("type", "Printer"), ("ip", "10.0.1.3"), ("location", "Core room"));
+
+        try {
+            DatabaseInstances.devices = devices;
+            SignIn(Auth.PopulateAccessPath(["ares:write", "devices:read"]));
+
+            string results = ToolResults((await ChatAsync(LOAD_TOOLS, ToolCall("search_devices", arguments), ANSWER))[^1]).Single();
+            using JsonDocument result = JsonDocument.Parse(results);
+            JsonElement[] entries = result.RootElement.GetProperty("entries").EnumerateArray().ToArray();
+
+            Assert.Multiple(() => {
+                Assert.That(entries.Select(entry => entry.GetProperty("attributes").GetProperty("name").GetString()), Is.EqualTo(names));
+                Assert.That(result.RootElement.GetProperty("total").GetInt32(), Is.EqualTo(total));
+                Assert.That(results, Does.Not.Contain("password").And.Not.Contain("s3cret"));
+            });
+        }
+        finally {
+            DatabaseInstances.devices = previous;
+            directory.Delete(true);
+        }
+    }
+
+    [Test]
+    public async Task DatabaseSearchReturnsTheAttributesAskedFor() {
+        Database? previous = DatabaseInstances.users;
+        DirectoryInfo directory = Directory.CreateTempSubdirectory("ares-users-");
+        Database users = new Database("user", directory.FullName);
+        users.dictionary["1"] = new Database.Entry {
+            filename   = "1",
+            attributes = new ConcurrentDictionary<string, Database.Attribute>(new Dictionary<string, Database.Attribute> {
+                ["first name"] = new Database.Attribute { value = "Ada" },
+                ["username"]   = new Database.Attribute { value = "ada" },
+                ["e-mail"]     = new Database.Attribute { value = "ada@example.com" },
+                ["password"]   = new Database.Attribute { value = "s3cret" }
+            }),
+            mutex = new Lock()
+        };
+
+        try {
+            DatabaseInstances.users = users;
+            SignIn(Auth.PopulateAccessPath(["ares:write", "users:read"]));
+
+            string results = ToolResults((await ChatAsync(LOAD_TOOLS, ToolCall("search_users", "{\"keyword\":\"ada\",\"attributes\":\"username, E-mail, password\"}"), ANSWER))[^1]).Single();
+            using JsonDocument result = JsonDocument.Parse(results);
+
+            Assert.That(result.RootElement.GetProperty("entries")[0].GetProperty("attributes").EnumerateObject().Select(attribute => attribute.Name),
+                Is.EquivalentTo(new[] { "username", "e-mail" }));
+        }
+        finally {
+            DatabaseInstances.users = previous;
+            directory.Delete(true);
+        }
+    }
+
+    [TestCase("echo hello", 0, false, "hello")]
+    [TestCase("echo oops; exit 3", 3, false, "oops")]
+    [TestCase("sleep 5", null, true, "")]
+    [Platform(Exclude = "Win")]
+    public async Task TerminalCommandsReturnOutputAndExitCode(string command, int? exitCode, bool timedOut, string output) {
+        SignIn(Auth.PopulateAccessPath(["ares:write", "terminal:write"]));
+        string arguments = JsonSerializer.Serialize(new { command, timeout = 1 });
+
+        using JsonDocument result = JsonDocument.Parse(ToolResults((await ChatAsync(LOAD_TOOLS, ToolCall("terminal_command", arguments), ANSWER))[^1]).Single());
+
+        Assert.Multiple(() => {
+            Assert.That(result.RootElement.GetProperty("exitCode").ValueKind == JsonValueKind.Null ? (int?)null : result.RootElement.GetProperty("exitCode").GetInt32(), Is.EqualTo(exitCode));
+            Assert.That(result.RootElement.GetProperty("timedOut").GetBoolean(), Is.EqualTo(timedOut));
+            Assert.That(result.RootElement.GetProperty("output").GetString()!.Trim(), Is.EqualTo(output));
+        });
+    }
+
+    //A session keeps its shell between calls. Calls that send nothing are not put to the user, and only the owner reaches the session.
+    [Test]
+    [Platform(Exclude = "Win")]
+    public async Task TerminalSessionsKeepTheirShell() {
+        SignIn(Auth.PopulateAccessPath(["ares:write", "terminal:write"]));
+        List<string> asked = new List<string>();
+        Task<bool?[]> Approve(Ares.ToolApproval[] approvals) {
+            asked.AddRange(approvals.Select(approval => approval.Arguments));
+            return Task.FromResult(approvals.Select(_ => (bool?)true).ToArray());
+        }
+
+        async Task<JsonElement> Call(object arguments) =>
+            JsonDocument.Parse(ToolResults((await ChatAsync(Approve, LOAD_TOOLS, ToolCall("terminal_session", JsonSerializer.Serialize(arguments)), ANSWER))[^1]).Single()).RootElement;
+
+        string session = (await Call(new { })).GetProperty("session").GetString()!;
+        try {
+            await Call(new { session, input = "ARES_TEST=forty-two" });
+            JsonElement echoed = await Call(new { session, input = "echo value-$ARES_TEST" });
+            JsonElement read = await Call(new { session });
+
+            string owner = sessionId;
+            sessionId = $"unit-test-{Guid.NewGuid()}";
+            SignIn(Auth.PopulateAccessPath(["ares:write", "terminal:write"]));
+            JsonElement stranger = await Call(new { session, input = "echo hi" });
+
+            Assert.Multiple(() => {
+                Assert.That(echoed.GetProperty("output").GetString(), Does.Contain("value-forty-two"), "the shell keeps its state between calls");
+                Assert.That(read.GetProperty("closed").GetBoolean(), Is.False);
+                Assert.That(asked, Has.Count.EqualTo(3), "opening and typing are asked, reading is not");
+                Assert.That(stranger.GetProperty("error").GetString(), Does.Contain("No open session"));
+            });
+
+            Auth.sessions.TryRemove(sessionId, out _);
+            sessionId = owner;
+            JsonElement closed = await Call(new { session, close = true });
+            JsonElement after = await Call(new { session, input = "echo again" });
+            Assert.Multiple(() => {
+                Assert.That(closed.GetProperty("closed").GetBoolean(), Is.True);
+                Assert.That(after.GetProperty("error").GetString(), Does.Contain("No open session"));
+            });
+        }
+        finally {
+            if (RemoteSession.Find(session, sessionId) is RemoteSession.Session open) RemoteSession.End(open);
+        }
+    }
+
+    //The Terminal window takes the shell over as it is, with what it printed so far. A.R.E.S. keeps using it, and reads what the user typed.
+    [Test]
+    [Platform(Exclude = "Win")]
+    public async Task TakingOverSharesTheShell() {
+        SignIn(Auth.PopulateAccessPath(["ares:write", "terminal:write"]));
+        RemoteSession.Session session = await Terminal.OpenSessionAsync(sessionId);
+        int appPort = FreePort();
+        Listener app = new Listener("127.0.0.1", (ushort)appPort, Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "../../../../Protest/Front")));
+        _ = app.StartAsync();
+
+        try {
+            await RemoteSession.SendAsync(session, "echo before-take-over", false);
+            await RemoteSession.ReadAsync(session, TimeSpan.FromSeconds(5));
+
+            using ClientWebSocket window = new ClientWebSocket();
+            window.Options.SetRequestHeader("Cookie", $"{Auth.SESSION_COOKIE}={sessionId}");
+            window.Options.SetRequestHeader("Origin", $"http://127.0.0.1:{appPort}");
+            await window.ConnectAsync(new Uri($"ws://127.0.0.1:{appPort}/ws/terminal"), CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(10));
+            await window.SendAsync(Encoding.UTF8.GetBytes(JsonSerializer.Serialize(new { attach = session.Id })), WebSocketMessageType.Text, true, CancellationToken.None);
+
+            async Task<string> ReadUntil(string text) {
+                StringBuilder received = new StringBuilder();
+                byte[] buffer = new byte[8192];
+                using CancellationTokenSource timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+                while (!received.ToString().Contains(text)) {
+                    WebSocketReceiveResult result = await window.ReceiveAsync(buffer, timeout.Token);
+                    received.Append(Encoding.UTF8.GetString(buffer, 0, result.Count));
+                }
+                return received.ToString();
+            }
+
+            string replay = await ReadUntil("before-take-over");
+            await window.SendAsync(Encoding.UTF8.GetBytes("echo after-$((6*7))\r"), WebSocketMessageType.Text, true, CancellationToken.None);
+            string typed = await ReadUntil("after-42");
+
+            string shared = ToolResults((await ChatAsync(LOAD_TOOLS, ToolCall("terminal_session", JsonSerializer.Serialize(new { session = session.Id, input = "echo ares-$((7*6))", wait = 5 })), ANSWER))[^1]).Single();
+            string seen = await ReadUntil("ares-42");
+
+            Assert.Multiple(() => {
+                Assert.That(replay, Does.Contain("\"connected\":true"));
+                Assert.That(typed, Does.Contain("after-42"));
+                Assert.That(session.CurrentState, Is.EqualTo(RemoteSession.State.TakenOver));
+                Assert.That(shared, Does.Contain("after-42").And.Contain("ares-42"), "A.R.E.S. reads what the user typed, and its own command");
+                Assert.That(seen, Does.Contain("ares-42"), "the window shows what A.R.E.S. typed");
+            });
+
+            await window.CloseAsync(WebSocketCloseStatus.NormalClosure, null, CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(10));
+            for (int i = 0; i < 50 && session.CurrentState != RemoteSession.State.Closed; i++) await Task.Delay(100);
+            Assert.That(session.CurrentState, Is.EqualTo(RemoteSession.State.Closed), "closing the window closes the shell");
+        }
+        finally {
+            app.Stop();
+            RemoteSession.End(session);
+        }
+    }
+
+    //Credentials stay on the server: SSH needs a device's saved login or a vault credential, each with the vault permission,
+    //and finding a device by name needs the devices permission.
+    [TestCase(new[] { "secure shell:write" }, "{\"host\":\"127.0.0.1\",\"command\":\"uptime\"}", "SSH needs a saved login")]
+    [TestCase(new[] { "secure shell:write" }, "{\"host\":\"127.0.0.1\",\"credential\":\"admins\",\"command\":\"uptime\"}", "not authorized to use the vault")]
+    [TestCase(new[] { "secure shell:write", "vault:read" }, "{\"host\":\"127.0.0.1\",\"credential\":\"no-such-credential\",\"command\":\"uptime\"}", "No credential in the vault is named no-such-credential")]
+    [TestCase(new[] { "secure shell:write", "devices:read" }, "{\"device\":\"no-such-device\",\"command\":\"uptime\"}", "No device in the devices database matches no-such-device")]
+    [TestCase(new[] { "secure shell:write" }, "{\"command\":\"uptime\"}", "Give a device, or a host")]
+    public async Task SshNeedsASavedLogin(string[] permissions, string arguments, string error) {
+        SignIn(Auth.PopulateAccessPath(["ares:write", .. permissions]));
+        string result = ToolResults((await ChatAsync(LOAD_TOOLS, ToolCall("ssh_command", arguments), ANSWER))[^1]).Single();
+        Assert.That(result, Does.Contain(error));
+    }
+
+    [Test]
+    public async Task SerialPortsThatDoNotExistAreReported() {
+        SignIn(Auth.PopulateAccessPath(["ares:write", "serial console:write"]));
+        string result = ToolResults((await ChatAsync(LOAD_TOOLS, ToolCall("serial_command", "{\"port\":\"/dev/no-such-port\",\"command\":\"show version\"}"), ANSWER))[^1]).Single();
+        Assert.That(result, Does.Contain("\"error\""));
+    }
+
+    //A telnet server that negotiates options and asks for a login, then answers echo commands.
+    private sealed class FakeTelnetServer : IDisposable {
+        private readonly TcpListener listener = new TcpListener(IPAddress.Loopback, 0);
+        public readonly List<string> Received = new List<string>();
+        public readonly List<byte> Negotiation = new List<byte>();
+        public int Port => ((IPEndPoint)listener.LocalEndpoint).Port;
+
+        public FakeTelnetServer() {
+            listener.Start();
+            _ = Task.Run(async () => {
+                while (true) {
+                    TcpClient client;
+                    try { client = await listener.AcceptTcpClientAsync(); } catch { return; }
+                    _ = Task.Run(() => Serve(client));
+                }
+            });
+        }
+
+        private async Task Serve(TcpClient client) {
+            using (client) {
+                NetworkStream stream = client.GetStream();
+                async Task Send(string text) => await stream.WriteAsync(Encoding.ASCII.GetBytes(text));
+
+                //IAC DO NAWS, IAC WILL ECHO, then the login
+                await stream.WriteAsync(new byte[] { 255, 253, 31, 255, 251, 1 });
+                await Send("Fake switch\r\nUsername: ");
+
+                byte[] buffer = new byte[1024];
+                StringBuilder line = new StringBuilder();
+                string stage = "username";
+                try {
+                    while (true) {
+                        int count = await stream.ReadAsync(buffer);
+                        if (count == 0) return;
+                        for (int i = 0; i < count; i++) {
+                            if (buffer[i] == 255 && i + 2 < count) {
+                                lock (Negotiation) Negotiation.AddRange(buffer.AsSpan(i, 3).ToArray());
+                                i += 2;
+                                continue;
+                            }
+                            if (buffer[i] == '\n') continue;
+                            if (buffer[i] != '\r') { line.Append((char)buffer[i]); continue; }
+
+                            string text = line.ToString();
+                            line.Clear();
+                            lock (Received) Received.Add(text);
+
+                            if (stage == "username") { stage = "password"; await Send($"{text}\r\nPassword: "); }
+                            else if (stage == "password") { stage = "shell"; await Send(text == "s3cret" ? "\r\nWelcome\r\nswitch# " : "\r\nLogin failed\r\n"); }
+                            else if (text.StartsWith("echo ")) await Send($"{text}\r\n{text[5..]}\r\nswitch# ");
+                            else await Send($"{text}\r\nswitch# ");
+                        }
+                    }
+                }
+                catch { }
+            }
+        }
+
+        public void Dispose() => listener.Stop();
+    }
+
+    //With the device's saved login, Pro-test logs in itself: the password reaches the server, never the model.
+    //The session keeps its connection between calls, and the Telnet window takes it over through its own route.
+    [Test]
+    public async Task TelnetLogsInWithTheSavedLogin() {
+        using FakeTelnetServer server = new FakeTelnetServer();
+        Database? previous = DatabaseInstances.devices;
+        DirectoryInfo directory = Directory.CreateTempSubdirectory("ares-telnet-");
+        Database devices = new Database("device", directory.FullName);
+        devices.dictionary["switch1"] = new Database.Entry {
+            filename   = "switch1",
+            attributes = new ConcurrentDictionary<string, Database.Attribute>(new Dictionary<string, Database.Attribute> {
+                ["name"]               = new Database.Attribute { value = "core-sw1" },
+                ["ip"]                 = new Database.Attribute { value = "127.0.0.1" },
+                [".overwriteprotocol"] = new Database.Attribute { value = $"telnet:{server.Port}" },
+                ["username"]           = new Database.Attribute { value = "admin" },
+                ["password"]           = new Database.Attribute { value = "s3cret" }
+            }),
+            mutex = new Lock()
+        };
+
+        int appPort = FreePort();
+        Listener app = new Listener("127.0.0.1", (ushort)appPort, Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "../../../../Protest/Front")));
+        string? session = null;
+
+        try {
+            DatabaseInstances.devices = devices;
+            SignIn(Auth.PopulateAccessPath(["ares:write", "telnet:write", "devices:read", "vault:read"]));
+
+            async Task<string> Call(string tool, object arguments) =>
+                ToolResults((await ChatAsync(LOAD_TOOLS, ToolCall(tool, JsonSerializer.Serialize(arguments)), ANSWER))[^1]).Single();
+
+            string single = await Call("telnet_command", new { device = "core-sw1", command = "echo one-off", timeout = 3 });
+            using JsonDocument opened = JsonDocument.Parse(await Call("telnet_session", new { device = "core-sw1", wait = 3 }));
+            session = opened.RootElement.GetProperty("session").GetString()!;
+            string echoed = await Call("telnet_session", new { session, input = "echo in-session", wait = 3 });
+
+            Assert.Multiple(() => {
+                Assert.That(single, Does.Contain("one-off").And.Not.Contain("s3cret").And.Not.Contain("Username"), "a single command returns only its own output");
+                Assert.That(opened.RootElement.GetProperty("output").GetString(), Does.Contain("Welcome").And.Not.Contain("s3cret"));
+                Assert.That(echoed, Does.Contain("in-session"));
+                Assert.That(server.Received, Does.Contain("admin").And.Contain("s3cret"), "the server logged in with the saved login");
+                lock (server.Negotiation) Assert.That(server.Negotiation, Is.SupersetOf(new byte[] { 255, 252, 31, 255, 253, 1 }), "refuses NAWS, accepts echo");
+            });
+
+            _ = app.StartAsync();
+            using ClientWebSocket window = new ClientWebSocket();
+            window.Options.SetRequestHeader("Cookie", $"{Auth.SESSION_COOKIE}={sessionId}");
+            window.Options.SetRequestHeader("Origin", $"http://127.0.0.1:{appPort}");
+            await window.ConnectAsync(new Uri($"ws://127.0.0.1:{appPort}/ws/telnet"), CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(10));
+            await window.SendAsync(Encoding.UTF8.GetBytes($"attach={session}"), WebSocketMessageType.Text, true, CancellationToken.None);
+
+            StringBuilder received = new StringBuilder();
+            byte[] buffer = new byte[8192];
+            using CancellationTokenSource timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+            while (!received.ToString().Contains("in-session")) {
+                WebSocketReceiveResult result = await window.ReceiveAsync(buffer, timeout.Token);
+                received.Append(Encoding.UTF8.GetString(buffer, 0, result.Count));
+            }
+
+            Assert.That(await Call("telnet_session", new { session, input = "echo again", wait = 3 }), Does.Contain("again"), "A.R.E.S. keeps using the session it shares");
+            await window.CloseAsync(WebSocketCloseStatus.NormalClosure, null, CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(10));
+        }
+        finally {
+            app.Stop();
+            if (session is not null && RemoteSession.Find(session, sessionId) is RemoteSession.Session open) RemoteSession.End(open);
+            DatabaseInstances.devices = previous;
+            directory.Delete(true);
+        }
+    }
+
+    //Models often leave the session id out when they mean the open session: a call without an id or a target uses the only one,
+    //open starts another, and with more than one open the model is told which there are.
+    [Test]
+    [Platform(Exclude = "Win")]
+    public async Task CallsWithoutAnIdUseTheOnlyOpenSession() {
+        SignIn(Auth.PopulateAccessPath(["ares:write", "terminal:write", "secure shell:write"]));
+        async Task<JsonElement> Call(string tool, object arguments) =>
+            JsonDocument.Parse(ToolResults((await ChatAsync(LOAD_TOOLS, ToolCall(tool, JsonSerializer.Serialize(arguments)), ANSWER))[^1]).Single()).RootElement;
+
+        string first = (await Call("terminal_session", new { input = "ARES_REUSE=forty-two", wait = 3 })).GetProperty("session").GetString()!;
+        try {
+            JsonElement reused = await Call("terminal_session", new { input = "echo again-$ARES_REUSE", wait = 3 });
+            string second = (await Call("terminal_session", new { open = true, wait = 3 })).GetProperty("session").GetString()!;
+            JsonElement ambiguous = await Call("terminal_session", new { input = "echo which" });
+            JsonElement none = await Call("ssh_session", new { input = "uptime" });
+
+            Assert.Multiple(() => {
+                Assert.That(reused.GetProperty("session").GetString(), Is.EqualTo(first));
+                Assert.That(reused.GetProperty("output").GetString(), Does.Contain("again-forty-two"), "the same shell");
+                Assert.That(second, Is.Not.EqualTo(first));
+                Assert.That(ambiguous.GetProperty("error").GetString(), Does.Contain("More than one session").And.Contain(first).And.Contain(second));
+                Assert.That(none.GetProperty("error").GetString(), Does.Contain("No session of this kind is open. Give the device or host to open one."));
+            });
+        }
+        finally {
+            foreach (RemoteSession.Session open in RemoteSession.List(sessionId, "terminal")) RemoteSession.End(open);
+        }
+    }
+
+    //Earlier requests reach the model as text only: the session tool names the user's open sessions, so a later request can reuse one.
+    [Test]
+    [Platform(Exclude = "Win")]
+    public async Task OpenSessionsAreListedForLaterRequests() {
+        SignIn(Auth.PopulateAccessPath(["ares:write", "terminal:write"]));
+        string Description(JsonDocument payload) => payload.RootElement.GetProperty("tools").EnumerateArray()
+            .First(tool => tool.GetProperty("function").GetProperty("name").GetString() == "terminal_session")
+            .GetProperty("function").GetProperty("description").GetString()!;
+
+        RemoteSession.Session session = await Terminal.OpenSessionAsync(sessionId);
+        try {
+            string listed = Description((await ChatAsync(null, ["terminal_session"], ANSWER))[0]);
+            RemoteSession.End(session);
+            string none = Description((await ChatAsync(null, ["terminal_session"], ANSWER))[0]);
+
+            Assert.Multiple(() => {
+                Assert.That(listed, Does.Contain(session.Id).And.Contain("reuse"));
+                Assert.That(none, Does.Contain("No session of this kind is open now").And.Not.Contain(session.Id));
+            });
+        }
+        finally {
+            RemoteSession.End(session);
+        }
+    }
+
+    //The chat asks once, when it shows a conversation: only the user's own sessions read as open.
+    [Test]
+    [Platform(Exclude = "Win")]
+    public async Task SessionStatesAreTheUsersOwn() {
+        SignIn(Auth.PopulateAccessPath(["ares:write", "terminal:write"]));
+        RemoteSession.Session mine = await Terminal.OpenSessionAsync(sessionId);
+        RemoteSession.Session theirs = await Terminal.OpenSessionAsync("someone-else");
+
+        async Task<Dictionary<string, string>> States(params string[] ids) {
+            using HttpClient browser = new HttpClient();
+            using HttpRequestMessage request = new HttpRequestMessage(HttpMethod.Get, $"http://127.0.0.1:{port}/ares/session/state?ids={String.Join(",", ids)}");
+            request.Headers.Add("Cookie", $"{Auth.SESSION_COOKIE}={sessionId}");
+            Task<HttpResponseMessage> response = browser.SendAsync(request);
+            HttpListenerContext ctx = await listener.GetContextAsync();
+            byte[] body = RemoteSession.StateHandler(ctx);
+            ctx.Response.Close();
+            (await response).Dispose();
+            return JsonSerializer.Deserialize<Dictionary<string, string>>(body)!;
+        }
+
+        try {
+            Dictionary<string, string> open = await States(mine.Id, theirs.Id, "no-such-session");
+            RemoteSession.End(mine);
+            Dictionary<string, string> ended = await States(mine.Id);
+
+            Assert.Multiple(() => {
+                Assert.That(open[mine.Id], Is.EqualTo("open"));
+                Assert.That(open[theirs.Id], Is.EqualTo("closed"), "another user's session");
+                Assert.That(open["no-such-session"], Is.EqualTo("closed"));
+                Assert.That(ended[mine.Id], Is.EqualTo("closed"));
+            });
+        }
+        finally {
+            RemoteSession.End(mine);
+            RemoteSession.End(theirs);
+        }
+    }
+
+    [Test]
+    public void TerminalActionsAreLoggedOnBehalfOfTheUser() {
+        Assert.That(RemoteSession.AresOrigin("alice"), Is.EqualTo("A.R.E.S o.b.o alice"));
+    }
+
+    //Supervised, a call waits for the user and only an allowed one runs. Without an answer it does not run either.
+    [TestCase(true)]
+    [TestCase(false)]
+    [TestCase(null)]
+    public async Task SupervisedToolsRunOnlyWhenAllowed(bool? answer) {
+        SignIn(Auth.PopulateAccessPath(["ares:write", "network utilities:write"]));
+        List<Ares.ToolApproval> asked = new List<Ares.ToolApproval>();
+
+        List<JsonDocument> payloads = await ChatAsync(approvals => {
+            asked.AddRange(approvals);
+            return Task.FromResult(approvals.Select(_ => answer).ToArray());
+        }, LOAD_TOOLS, ToolCall("mac_lookup", "{\"query\":\"00:1A:2B:3C:4D:5E\"}"), ANSWER);
+        string result = ToolResults(payloads[^1]).Single();
+
+        Assert.Multiple(() => {
+            Assert.That(asked.Select(approval => (approval.Name, approval.Arguments, approval.Allowed)), Is.EqualTo(new[] { ("mac_lookup", "{\"query\":\"00:1A:2B:3C:4D:5E\"}", (bool?)null) }));
+            if (answer == true) {
+                Assert.That(result, Does.StartWith("[").And.Not.Contain("denied"));
+            }
+            else {
+                Assert.That(result, Does.Contain("\"denied\":true").And.Contain(answer is null ? "did not answer" : "denied this tool call"));
+            }
+        });
+    }
+
+    //A refused call runs nothing, so it is not put to the user.
+    [Test]
+    public async Task RefusedToolsAreNotPutToTheUser() {
+        SignIn(Auth.PopulateAccessPath(["ares:write", "snmp polling:write"]));
+        int asked = 0;
+
+        List<JsonDocument> payloads = await ChatAsync(approvals => {
+            asked += approvals.Length;
+            return Task.FromResult(approvals.Select(_ => (bool?)true).ToArray());
+        }, LOAD_TOOLS, SNMP_GET, ANSWER);
+
+        Assert.Multiple(() => {
+            Assert.That(asked, Is.Zero);
+            Assert.That(ToolResults(payloads[^1]).Single(), Does.Contain("not authorized to use the saved SNMP profiles"));
+        });
+    }
+
+    //Only the owner of the conversation answers, for its current request, and each call once.
+    //The call's result then takes the place of its approval.
+    [Test]
+    public void ApprovalsBelongToTheActiveTurn() {
+        string owner = $"approval-test-{Guid.NewGuid()}";
+        string conversationId = Guid.NewGuid().ToString();
+        string requestId = Guid.NewGuid().ToString();
+        Ares.HistoryTurn turn = Ares.history.Begin(owner, conversationId, 0, requestId, "Ping it");
+
+        try {
+            Ares.ToolApproval approval = new Ares.ToolApproval(Guid.NewGuid().ToString(), "ping", "{\"query\":\"127.0.0.1\"}");
+            Task<bool> answer = Ares.history.RequestApproval(turn, approval);
+
+            Assert.Multiple(() => {
+                Assert.That(Ares.history.GetState(owner, conversationId).Pending.Approvals, Is.EqualTo(new[] { approval }));
+                Assert.That(Ares.history.Approve($"{owner}-other", conversationId, requestId, approval.Id, true), Is.False, "another user");
+                Assert.That(Ares.history.Approve(owner, conversationId, Guid.NewGuid().ToString(), approval.Id, true), Is.False, "another request");
+                Assert.That(Ares.history.Approve(owner, conversationId, requestId, Guid.NewGuid().ToString(), true), Is.False, "another call");
+                Assert.That(answer.IsCompleted, Is.False);
+
+                Assert.That(Ares.history.Approve(owner, conversationId, requestId, approval.Id, false), Is.True);
+                Assert.That(answer.IsCompletedSuccessfully && !answer.Result, Is.True);
+                Assert.That(Ares.history.Approve(owner, conversationId, requestId, approval.Id, true), Is.False, "answered once");
+                Assert.That(Ares.history.GetState(owner, conversationId).Pending.Approvals.Single().Allowed, Is.False);
+            });
+
+            Ares.history.AppendTool(turn, new Ares.ToolResult("ping", approval.Arguments, "[]", approval.Id));
+            Assert.That(Ares.history.GetState(owner, conversationId).Pending.Approvals, Is.Empty);
+        }
+        finally {
+            Ares.history.Release(turn);
+        }
+    }
+
+    [TestCase("ares:write", Description = "signed in without network utilities")]
+    [TestCase("", Description = "signed in without any permission")]
+    [TestCase(null, Description = "not signed in")]
+    public async Task WithoutAccessNoToolsAreOffered(string? permission) {
+        if (permission is not null) {
+            SignIn(Auth.PopulateAccessPath(permission.Length == 0 ? [] : [permission]));
+        }
+
+        List<JsonDocument> payloads = await ChatAsync(ANSWER);
+
+        Assert.Multiple(() => {
+            Assert.That(payloads, Has.Count.EqualTo(1));
+            Assert.That(payloads[0].RootElement.TryGetProperty("tools", out _), Is.False);
+        });
+    }
+
+    //A provider could still return a call to a tool it was not given. It must not run.
+    [Test]
+    public void ToolsOutsideTheUsersAccessDoNotRun() {
+        SignIn(["/ares/chat", "/tools/bulkping"]);
+
+        InvalidOperationException? error = Assert.ThrowsAsync<InvalidOperationException>(() => ChatAsync(LOAD_TOOLS, PORT_SCAN));
+        Assert.That(error?.Message, Does.Contain("not authorized to use the port_scan tool"));
+    }
+
+    private void SignIn(HashSet<string> accessPath) {
+        Auth.sessions[sessionId] = new Auth.Session {
+            access    = new Auth.AccessControl { username = sessionId, authorization = [], accessPath = accessPath },
+            ip        = IPAddress.Loopback,
+            sessionId = sessionId,
+            guid      = Guid.NewGuid(),
+            loginDate = DateTime.UtcNow.Ticks,
+            ttl       = TimeSpan.TicksPerHour
+        };
+    }
+
+    private Task<List<JsonDocument>> ChatAsync(params string[] replies) => ChatAsync(null, null, replies);
+
+    private Task<List<JsonDocument>> ChatAsync(Func<Ares.ToolApproval[], Task<bool?[]>>? approve, params string[] replies) => ChatAsync(approve, null, replies);
+
+    //Sends a chat request with the session cookie, and answers each provider request with the next reply.
+    //approve answers the tool calls when the user supervises them, without it they run without asking.
+    //usedTools are the tools of earlier turns.
+    private async Task<List<JsonDocument>> ChatAsync(Func<Ares.ToolApproval[], Task<bool?[]>>? approve, string[]? usedTools, params string[] replies) {
+        using HttpClient browser = new HttpClient();
+        using HttpRequestMessage chat = new HttpRequestMessage(HttpMethod.Get, $"http://127.0.0.1:{port}/ares/chat");
+        chat.Headers.Add("Cookie", $"{Auth.SESSION_COOKIE}={sessionId}");
+        Task<HttpResponseMessage> response = browser.SendAsync(chat);
+        HttpListenerContext ctx = await listener.GetContextAsync();
+
+        List<JsonDocument> payloads = new List<JsonDocument>();
+        Queue<string> pending = new Queue<string>(replies);
+        using HttpClient provider = new HttpClient(new ProviderHandler(body => {
+            payloads.Add(JsonDocument.Parse(body));
+            return pending.Dequeue();
+        }));
+
+        try {
+            await Ares.FetchReplyAsync("ollama", "", "test-model", [new("user", "Ping 127.0.0.1")], provider, endpoint: "http://127.0.0.1:11434", ctx: ctx, usedTools: usedTools, approve: approve);
+            return payloads;
+        }
+        finally {
+            ctx.Response.Close();
+            (await response).Dispose();
+        }
+    }
+
+    private static string[] OfferedTools(JsonDocument payload) =>
+        payload.RootElement.TryGetProperty("tools", out JsonElement tools)
+            ? tools.EnumerateArray().Select(tool => tool.GetProperty("function").GetProperty("name").GetString()!).ToArray()
+            : [];
+
+    private static string ToolCall(string name, string arguments) =>
+        $"{{\"message\":{{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{{\"function\":{{\"name\":\"{name}\",\"arguments\":{arguments}}}}}]}},\"done\":true}}";
+
+    private static string[] ToolResults(JsonDocument payload) =>
+        payload.RootElement.GetProperty("messages").EnumerateArray()
+            .Where(message => message.GetProperty("role").GetString() == "tool")
+            .Select(message => message.GetProperty("content").GetString()!).ToArray();
+
+    private static string GatewayDescription(JsonDocument payload) =>
+        payload.RootElement.GetProperty("tools")[0].GetProperty("function").GetProperty("description").GetString()!;
+
+    private static int FreePort() {
+        using TcpListener probe = new TcpListener(IPAddress.Loopback, 0);
+        probe.Start();
+        return ((IPEndPoint)probe.LocalEndpoint).Port;
+    }
+
+    private sealed class ProviderHandler(Func<string, string> respond) : HttpMessageHandler {
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken) {
+            string body = await request.Content!.ReadAsStringAsync(cancellationToken);
+            return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(body.Length == 0 ? "" : respond(body), Encoding.UTF8) };
+        }
+    }
+}

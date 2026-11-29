@@ -207,8 +207,13 @@ internal static partial class Core {
         lock (mutex) {
             //Ignore results from requests that started before the agent was edited or removed.
             if (ReadAgent(agent.Id) != agent) return Error("The agent configuration changed. Refresh the agent list.");
-            if (error is null) errors.Remove(agent.Id);
-            else errors[agent.Id] = error;
+
+            if (error is null) {
+                errors.Remove(agent.Id);
+            }
+            else {
+                errors[agent.Id] = error;
+            }
         }
 
         if (test) Logger.Action(origin, "A.R.E.S.", $"Test {ProviderLabel(agent.Type)} agent: {agent.Name} ({(error is null ? "succeeded" : "failed")})");
@@ -264,6 +269,9 @@ internal static partial class Core {
         if (GetString(root, "revision") != Revision(agent)) {
             return Error("The agent settings changed. Reopen A.R.E.S. and confirm your selection.");
         }
+
+        if (root.TryGetProperty("autonomous", out JsonElement autonomousValue) && autonomousValue.ValueKind is not (JsonValueKind.True or JsonValueKind.False or JsonValueKind.Null)) return Data.CODE_INVALID_ARGUMENT.Array;
+        bool autonomous = autonomousValue.ValueKind == JsonValueKind.True;
 
         string reasoning = GetString(root, "reasoning");
         if (root.TryGetProperty("reasoning", out JsonElement reasoningValue) && reasoningValue.ValueKind is not (JsonValueKind.String or JsonValueKind.Null)) return Data.CODE_INVALID_ARGUMENT.Array;
@@ -326,6 +334,23 @@ internal static partial class Core {
             }
         }
 
+        async Task<bool?[]> AskUserAsync(ToolApproval[] approvals) {
+            Task<bool>[] answers = new Task<bool>[approvals.Length];
+            for (int i = 0; i < approvals.Length; i++) {
+                answers[i] = history.RequestApproval(turn, approvals[i]);
+                await SendEvent(new { type = "approval", id = approvals[i].Id, name = approvals[i].Name, arguments = approvals[i].Arguments }, generation);
+            }
+
+            return await Task.WhenAll(approvals.Select(async (approval, i) => {
+                try {
+                    return (bool?)await answers[i].WaitAsync(APPROVAL_TIMEOUT, generation);
+                }
+                catch (TimeoutException) {
+                    return history.Answer(turn, approval.Id, false) ? null : await answers[i]; //answered in the meantime
+                }
+            }));
+        }
+
         try {
             await SendEvent(new { type = "accepted", conversationId = turn.Conversation.Id, conversationRevision = turn.Conversation.Revision, requestId = turn.RequestId }, generation);
             if (!String.IsNullOrEmpty(reasoning)) {
@@ -363,7 +388,10 @@ internal static partial class Core {
             }, reasoning, onReasoning: async delta => {
                 history.AppendReasoning(turn, delta);
                 await SendEvent(new { type = "reasoning", text = delta }, generation);
-            });
+            }, ctx, onTool: async tool => {
+                history.AppendTool(turn, tool);
+                await SendEvent(new { type = "tool", id = tool.Id, name = tool.Name, arguments = tool.Arguments, result = tool.Result }, generation);
+            }, usedTools: turn.Conversation.Messages.Where(message => message.Tools is not null).SelectMany(message => message.Tools).Select(tool => tool.Name).ToArray(), approve: autonomous ? null : AskUserAsync);
 
             lock (mutex) {
                 current = ReadAgent(agent.Id) == agent;
@@ -451,20 +479,41 @@ internal static partial class Core {
 
     private static bool IsOpenAiCompatible(string type) => type is "openai" or "xai" or "google";
 
-    internal static async Task<string> FetchReplyAsync(string type, string key, string model, Message[] messages, HttpClient client, CancellationToken token = default, string endpoint = null, Func<string, Task> onText = null, string reasoning = null, Func<string, Task> onReasoning = null) {
+    internal static async Task<string> FetchReplyAsync(string type, string key, string model, Message[] messages, HttpClient client, CancellationToken token = default, string endpoint = null, Func<string, Task> onText = null, string reasoning = null, Func<string, Task> onReasoning = null, HttpListenerContext ctx = null, Func<ToolResult, Task> onTool = null, string[] usedTools = null, Func<ToolApproval[], Task<bool?[]>> approve = null) {
         string address = type switch {
             "openai"    => "https://api.openai.com/v1/chat/completions",
             "xai"       => "https://api.x.ai/v1/chat/completions",
             "google"    => "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
             "anthropic" => "https://api.anthropic.com/v1/messages",
-            "ollama"    => $"{NormalizeEndpoint(endpoint ?? "http://localhost:11434") ?? throw new ArgumentException("Invalid Ollama server URL")}/api/chat",
+            "ollama"    => OllamaAddress(endpoint, "/api/chat"),
             _ => throw new ArgumentException("Unsupported agent provider", nameof(type))
         };
 
-        Message[] requestMessages = type == "anthropic" ? messages : [new Message(PersonaRole(type, model), PERSONA), ..messages];
+        //Tool rounds append to requestMessages, the payload holds a reference to the same list.
+        List<object> requestMessages = new List<object>();
+        if (type != "anthropic") {
+            requestMessages.Add(new Message(PersonaRole(type, model), PERSONA));
+        }
+        requestMessages.AddRange(messages);
+
         Dictionary<string, object> payload = new Dictionary<string, object> {
             ["model"] = model, ["messages"] = requestMessages, ["stream"] = onText is not null
         };
+
+        //A group is offered as its loader until it is needed, then as its tools. The groups used earlier in the conversation start loaded.
+        Tool[] authorizedTools = AuthorizedTools(ctx);
+        HashSet<string> groups = authorizedTools.Select(tool => tool.Group).ToHashSet();
+        HashSet<string> loaded = authorizedTools.Where(tool => usedTools?.Contains(tool.Name) == true).Select(tool => tool.Group).ToHashSet();
+
+        void OfferTools() {
+            if (authorizedTools.Length == 0) return;
+            payload["tools"] = ProviderTools(type, toolGroups.Where(group => groups.Contains(group.Name)).SelectMany(group => loaded.Contains(group.Name)
+                ? authorizedTools.Where(tool => tool.Group == group.Name).Select(tool => DescribeSessions(tool, ctx))
+                : [ToolGateway(group, authorizedTools)]));
+            if (IsOpenAiCompatible(type)) payload["tool_choice"] = "auto";
+        }
+
+        OfferTools();
 
         if (type == "openai") {
             payload["store"] = false;
@@ -490,67 +539,158 @@ internal static partial class Core {
             payload["think"] = reasoning switch { "true" => (object)true, "false" => false, _ => reasoning };
         }
 
-        using HttpRequestMessage request = new HttpRequestMessage(HttpMethod.Post, address);
-        if (!String.IsNullOrEmpty(key)) {
-            request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", key);
-        }
+        //Separate the text of consecutive tool rounds, so it does not run together.
+        bool separate = false;
+        Func<string, Task> emit = onText is null ? null : delta => {
+            if (separate) {
+                separate = false;
+                delta = "\n\n" + delta;
+            }
+            return onText(delta);
+        };
 
-        if (type == "anthropic") {
-            request.Headers.Add("anthropic-version", "2026-10-21");
-        }
+        for (int round = 0; ; round++) {
+            using HttpRequestMessage request = ProviderRequest(HttpMethod.Post, address, type, key);
 
-        string requestBody = JsonSerializer.Serialize(payload, jsonOptions);
-        request.Content = new StringContent(requestBody, Encoding.UTF8, "application/json");
+            string requestBody = JsonSerializer.Serialize(payload, jsonOptions);
+            request.Content = new StringContent(requestBody, Encoding.UTF8, "application/json");
 #if DEBUG
-        LogProviderChatJson(requestBody, false);
+            LogProviderChatJson(requestBody, false);
 #endif
 
-        using HttpResponseMessage response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, token);
-        if (!response.IsSuccessStatusCode) {
-            string body = await response.Content.ReadAsStringAsync(token);
-            throw new HttpRequestException(ReadProviderError(type, response.StatusCode, body, key), null, response.StatusCode);
-        }
+            using HttpResponseMessage response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, token);
+            if (!response.IsSuccessStatusCode) {
+                string body = await response.Content.ReadAsStringAsync(token);
+                throw new HttpRequestException(ReadProviderError(type, response.StatusCode, body, key), null, response.StatusCode);
+            }
 
-        if (onText is not null) {
-            using Stream stream = await response.Content.ReadAsStreamAsync(token);
-            using StreamReader reader = new StreamReader(stream, Encoding.UTF8);
-            return await ReadReplyStreamAsync(type, reader, onText, token, key, onReasoning);
-        }
-
-        string responseBody = await response.Content.ReadAsStringAsync(token);
-        using JsonDocument doc = JsonDocument.Parse(responseBody);
-        JsonElement root = doc.RootElement;
-        if (root.ValueKind != JsonValueKind.Object) throw new JsonException("Invalid provider response");
-        if (IsProviderError(root)) throw new InvalidOperationException(ReadProviderError(type, null, root, key));
+            ProviderReply reply;
+            if (onText is not null) {
+                using Stream stream = await response.Content.ReadAsStreamAsync(token);
+                using StreamReader reader = new StreamReader(stream, Encoding.UTF8);
+                reply = await ReadReplyStreamAsync(type, reader, emit, token, key, onReasoning);
+            }
+            else {
+                string responseBody = await response.Content.ReadAsStringAsync(token);
+                using JsonDocument doc = JsonDocument.Parse(responseBody);
+                JsonElement root = doc.RootElement;
+                if (root.ValueKind != JsonValueKind.Object) throw new JsonException("Invalid provider response");
+                if (IsProviderError(root)) throw new InvalidOperationException(ReadProviderError(type, null, root, key));
 #if DEBUG
-        LogProviderChatJson(responseBody, true);
+                LogProviderChatJson(responseBody, true);
 #endif
+                reply = ParseProviderReply(type, root);
+                if (onReasoning is not null && !String.IsNullOrEmpty(reply.Thinking)) {
+                    await onReasoning(reply.Thinking);
+                }
+            }
 
+            //Before a group is loaded, a model that wants one of its tools may call the group's loader, call a tool it only knows by name, or stop with nothing:
+            //providers drop calls to tools they were not given. Load the groups it asked for, or all of them when that is unclear, and ask again without keeping that attempt.
+            HashSet<string> wanted = reply.Calls.Count == 0
+                ? (String.IsNullOrWhiteSpace(reply.Text) ? [..groups] : [])
+                : reply.Calls.Where(call => !authorizedTools.Any(tool => tool.Name == call.Name))
+                    .SelectMany(call => toolGroups.FirstOrDefault(group => group.Gateway == call.Name && groups.Contains(group.Name)) is ToolGroup group ? [group.Name] : groups)
+                    .ToHashSet();
+            wanted.ExceptWith(loaded);
+
+            if (wanted.Count > 0) {
+                loaded.UnionWith(wanted);
+                OfferTools();
+                if (!String.IsNullOrWhiteSpace(reply.Text)) separate = true;
+                continue;
+            }
+
+            if (reply.Calls.Count == 0) {
+                if (String.IsNullOrWhiteSpace(reply.Text)) throw new JsonException("The provider returned no text response");
+                return reply.Text;
+            }
+
+            if (authorizedTools.Length == 0) throw new InvalidOperationException("The model requested a tool that is not available.");
+            if (round == MAX_TOOL_ROUNDS) throw new InvalidOperationException("The model exceeded the maximum number of tool rounds for one response.");
+            if (reply.Calls.Count > MAX_TOOL_CALLS_PER_ROUND) {
+                throw new InvalidOperationException($"The model requested more than {MAX_TOOL_CALLS_PER_ROUND} tools in one response.");
+            }
+
+            //A call to a tool of a group that is not loaded yet runs directly, with the same authorization and approval.
+            ToolResult[] results = await RunToolsAsync(ctx, reply.Calls, approve);
+            AppendToolMessages(type, requestMessages, reply, results);
+
+            //The groups of the tools that ran are loaded for the next round.
+            int count = loaded.Count;
+            loaded.UnionWith(results.Select(result => authorizedTools.First(tool => tool.Name == result.Name).Group));
+            if (loaded.Count != count) {
+                OfferTools();
+            }
+
+            if (!String.IsNullOrWhiteSpace(reply.Text)) {
+                separate = true;
+            }
+
+            if (onTool is not null) {
+                foreach (ToolResult result in results) await onTool(result);
+            }
+        }
+    }
+
+    private static ProviderReply ParseProviderReply(string type, JsonElement root) {
         string text = null;
         string reasoningText = null;
+        object assistantContent = null;
+        List<ToolCall> calls = new List<ToolCall>();
+
         if (IsOpenAiCompatible(type) && root.TryGetProperty("choices", out JsonElement choices) && choices.ValueKind == JsonValueKind.Array && choices.GetArrayLength() > 0) {
             JsonElement message = choices[0].GetProperty("message");
             text = GetString(message, "content") ?? GetString(message, "refusal");
             reasoningText = ReadReasoningText(message);
+            calls.AddRange(ReadToolCalls(message));
         }
         else if (type == "anthropic" && root.TryGetProperty("content", out JsonElement content) && content.ValueKind == JsonValueKind.Array) {
+            assistantContent = content.Clone();
             text = String.Join("\n", content.EnumerateArray().Where(block => GetString(block, "type") == "text").Select(block => GetString(block, "text")));
             reasoningText = String.Join("\n\n", content.EnumerateArray().Where(block => GetString(block, "type") == "thinking").Select(block => GetString(block, "thinking")));
+            calls.AddRange(content.EnumerateArray().Where(block => GetString(block, "type") == "tool_use").Select(block => new ToolCall(GetToolCallId(block), GetString(block, "name"), block.GetProperty("input").GetRawText())));
         }
         else if (type == "ollama" && root.TryGetProperty("message", out JsonElement ollamaMessage)) {
             text = GetString(ollamaMessage, "content");
             reasoningText = ReadReasoningText(ollamaMessage);
+            calls.AddRange(ReadToolCalls(ollamaMessage));
         }
 
-        if (onReasoning is not null && !String.IsNullOrEmpty(reasoningText)) {
-            await onReasoning(reasoningText);
-        }
+        return new ProviderReply(text, calls, assistantContent, reasoningText);
+    }
 
-        if (String.IsNullOrWhiteSpace(text)) {
-            throw new JsonException("The provider returned no text response");
+    private static void AppendToolMessages(string type, List<object> messages, ProviderReply reply, ToolResult[] results) {
+        if (type == "anthropic") {
+            //Return the assistant blocks unchanged, thinking blocks must keep their signatures.
+            messages.Add(new { role = "assistant", content = reply.AssistantContent });
+            messages.Add(new { role = "user", content = reply.Calls.Select((call, i) => new { type = "tool_result", tool_use_id = call.Id, content = results[i].Result }).ToArray() });
         }
+        else if (IsOpenAiCompatible(type)) {
+            messages.Add(new {
+                role = "assistant",
+                content = reply.Text,
+                tool_calls = reply.Calls.Select(call => new { id = call.Id, type = "function", function = new { name = call.Name, arguments = call.Arguments } }).ToArray()
+            });
+            messages.AddRange(reply.Calls.Select((call, i) => new { role = "tool", tool_call_id = call.Id, name = call.Name, content = results[i].Result }));
+        }
+        else {
+            Dictionary<string, object> assistant = new Dictionary<string, object> {
+                ["role"] = "assistant",
+                ["tool_calls"] = reply.Calls.Select((call, index) => new { type = "function", function = new { index, name = call.Name, arguments = JsonElement.Parse(call.Arguments) } }).ToArray()
+            };
 
-        return text;
+            if (!String.IsNullOrEmpty(reply.Text)) {
+                assistant["content"] = reply.Text;
+            }
+
+            if (!String.IsNullOrEmpty(reply.Thinking)) {
+                assistant["thinking"] = reply.Thinking;
+            }
+
+            messages.Add(assistant);
+            messages.AddRange(reply.Calls.Select((call, i) => new { role = "tool", tool_name = call.Name, content = results[i].Result }));
+        }
     }
 
     private static string ReadReasoningText(JsonElement message) {
@@ -558,12 +698,18 @@ internal static partial class Core {
             string value = GetString(message, field);
             if (!String.IsNullOrEmpty(value)) return value;
         }
+
         return null;
     }
 
-    private static async Task<string> ReadReplyStreamAsync(string type, StreamReader reader, Func<string, Task> onText, CancellationToken token, string key, Func<string, Task> onReasoning) {
+    private static async Task<ProviderReply> ReadReplyStreamAsync(string type, StreamReader reader, Func<string, Task> onText, CancellationToken token, string key, Func<string, Task> onReasoning) {
         StringBuilder text = new StringBuilder();
+        StringBuilder thinking = new StringBuilder();
         StringBuilder eventData = new StringBuilder();
+        Dictionary<int, ToolCallBuilder> openAiCalls = new Dictionary<int, ToolCallBuilder>();
+        Dictionary<int, AnthropicBlock> anthropicBlocks = new Dictionary<int, AnthropicBlock>();
+        List<ToolCall> calls = new List<ToolCall>();
+
         bool completed = false;
         bool hasTextBlock = false;
         bool hasThinkingBlock = false;
@@ -580,7 +726,10 @@ internal static partial class Core {
             else {
                 //SSE events may span multiple data lines; comments and other fields carry no text.
                 if (line.StartsWith("data:", StringComparison.Ordinal)) {
-                    if (eventData.Length > 0) eventData.Append('\n');
+                    if (eventData.Length > 0) {
+                        eventData.Append('\n');
+                    }
+
                     string value = line[5..];
                     eventData.Append(value.StartsWith(' ') ? value[1..] : value);
                 }
@@ -617,10 +766,37 @@ internal static partial class Core {
                 choices[0].TryGetProperty("delta", out JsonElement change) && change.ValueKind == JsonValueKind.Object) {
                 delta = GetString(change, "content") ?? GetString(change, "refusal");
                 reasoningDelta = ReadReasoningText(change);
+
+                if (change.TryGetProperty("tool_calls", out JsonElement toolCalls) && toolCalls.ValueKind == JsonValueKind.Array) {
+                    foreach (JsonElement toolCall in toolCalls.EnumerateArray()) {
+                        string id = GetString(toolCall, "id");
+                        bool hasFunction = toolCall.TryGetProperty("function", out JsonElement function) && function.ValueKind == JsonValueKind.Object;
+                        string name = hasFunction ? GetString(function, "name") : null;
+
+                        int index = toolCall.TryGetProperty("index", out JsonElement indexValue) && indexValue.TryGetInt32(out int parsedIndex)
+                            ? parsedIndex
+                            : FindToolCallIndex(openAiCalls, id, name);
+
+                        if (!openAiCalls.TryGetValue(index, out ToolCallBuilder builder)) {
+                            openAiCalls[index] = builder = new ToolCallBuilder();
+                        }
+
+                        if (!String.IsNullOrWhiteSpace(id)) builder.Id = id;
+                        if (!String.IsNullOrEmpty(name)) builder.Name = name;
+                        if (hasFunction) builder.Arguments.Append(GetString(function, "arguments"));
+                    }
+                }
             }
             else if (type == "anthropic") {
                 string eventType = GetString(root, "type");
+                int index = root.TryGetProperty("index", out JsonElement indexValue) && indexValue.TryGetInt32(out int parsedIndex)
+                    ? parsedIndex
+                    : anthropicBlocks.Count == 0 ? 0 : anthropicBlocks.Keys.Max() + (eventType == "content_block_start" ? 1 : 0);
+                anthropicBlocks.TryGetValue(index, out AnthropicBlock contentBlock);
+
                 if (eventType == "content_block_start" && root.TryGetProperty("content_block", out JsonElement block) && block.ValueKind == JsonValueKind.Object) {
+                    anthropicBlocks[index] = new AnthropicBlock(block);
+
                     switch (GetString(block, "type")) {
                         case "text":
                             delta = (hasTextBlock ? "\n" : String.Empty) + GetString(block, "text");
@@ -637,25 +813,42 @@ internal static partial class Core {
                     switch (GetString(blockDelta, "type")) {
                         case "text_delta":
                             delta = GetString(blockDelta, "text");
+                            contentBlock?.Content.Append(delta);
                             break;
 
                         case "thinking_delta":
                             reasoningDelta = GetString(blockDelta, "thinking");
+                            contentBlock?.Content.Append(reasoningDelta);
+                            break;
+
+                        case "input_json_delta":
+                            contentBlock?.Content.Append(GetString(blockDelta, "partial_json"));
+                            break;
+
+                        case "signature_delta":
+                            contentBlock?.Properties["signature"] = GetString(blockDelta, "signature");
                             break;
                     }
                 }
+                else if (eventType == "content_block_stop" && contentBlock?.Type == "tool_use") {
+                    calls.Add(new ToolCall(contentBlock.Id ?? Guid.NewGuid().ToString(), contentBlock.Name, contentBlock.Arguments));
+                }
+
                 completed = eventType == "message_stop";
             }
             else if (type == "ollama") {
                 if (root.TryGetProperty("message", out JsonElement message) && message.ValueKind == JsonValueKind.Object) {
                     delta = GetString(message, "content");
                     reasoningDelta = ReadReasoningText(message);
+                    calls.AddRange(ReadToolCalls(message));
                 }
+
                 completed = root.TryGetProperty("done", out JsonElement done) && done.ValueKind == JsonValueKind.True;
             }
 
-            if (onReasoning is not null && !String.IsNullOrEmpty(reasoningDelta)) {
-                await onReasoning(reasoningDelta);
+            if (!String.IsNullOrEmpty(reasoningDelta)) {
+                thinking.Append(reasoningDelta);
+                if (onReasoning is not null) await onReasoning(reasoningDelta);
             }
 
             if (!String.IsNullOrEmpty(delta)) {
@@ -664,11 +857,20 @@ internal static partial class Core {
             }
         }
 
-        if (!completed || String.IsNullOrWhiteSpace(text.ToString())) {
-            throw new JsonException("The provider returned an incomplete or empty text response");
+        foreach (ToolCallBuilder builder in openAiCalls.OrderBy(entry => entry.Key).Select(entry => entry.Value)) {
+            calls.Add(new ToolCall(builder.Id, builder.Name, builder.Arguments.Length == 0 ? "{}" : builder.Arguments.ToString()));
         }
 
-        return text.ToString();
+        //An empty but complete reply is left to the caller, it may mean the model wanted a tool it was not given yet.
+        if (!completed) {
+            throw new JsonException("The provider returned an incomplete text response");
+        }
+
+        object assistantContent = type == "anthropic"
+            ? anthropicBlocks.OrderBy(entry => entry.Key).Select(entry => entry.Value.Build()).ToArray()
+            : null;
+
+        return new ProviderReply(text.ToString(), calls, assistantContent, thinking.ToString());
     }
 
     internal static async Task<Model[]> FetchModelsAsync(string type, string key, HttpClient client, CancellationToken token = default, string endpoint = null) {
@@ -677,7 +879,7 @@ internal static partial class Core {
             "xai"       => "https://api.x.ai/v1/models",
             "google"    => "https://generativelanguage.googleapis.com/v1beta/openai/models",
             "anthropic" => "https://api.anthropic.com/v1/models?limit=1000",
-            "ollama"    => $"{NormalizeEndpoint(endpoint ?? "http://localhost:11434") ?? throw new ArgumentException("Invalid Ollama server URL")}/api/tags",
+            "ollama"    => OllamaAddress(endpoint, "/api/tags"),
             _ => throw new ArgumentException("Unsupported agent provider", nameof(type))
         };
 
@@ -687,9 +889,7 @@ internal static partial class Core {
 
         do {
             string url = cursor is null ? address : $"{address}&after_id={Uri.EscapeDataString(cursor)}";
-            using HttpRequestMessage request = new HttpRequestMessage(HttpMethod.Get, url);
-            if (!String.IsNullOrEmpty(key)) request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", key);
-            if (type == "anthropic") request.Headers.Add("anthropic-version", "2026-10-21");
+            using HttpRequestMessage request = ProviderRequest(HttpMethod.Get, url, type, key);
 
             using HttpResponseMessage response = await client.SendAsync(request, token);
             response.EnsureSuccessStatusCode();
@@ -721,6 +921,22 @@ internal static partial class Core {
     private static string Revision(Agent agent) => Convert.ToHexString(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(agent, jsonOptions)));
 
     private static string ReadKey(Agent agent) => String.IsNullOrEmpty(agent.Secret) ? String.Empty : Encoding.UTF8.GetString(Cryptography.Decrypt(Convert.FromBase64String(agent.Secret), Configuration.DB_KEY, Configuration.DB_KEY_IV));
+
+    private static string OllamaAddress(string endpoint, string path) =>
+        $"{NormalizeEndpoint(endpoint ?? "http://localhost:11434") ?? throw new ArgumentException("Invalid Ollama server URL")}{path}";
+
+    private static HttpRequestMessage ProviderRequest(HttpMethod method, string address, string type, string key) {
+        HttpRequestMessage request = new HttpRequestMessage(method, address);
+        if (!String.IsNullOrEmpty(key)) {
+            request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", key);
+        }
+
+        if (type == "anthropic") {
+            request.Headers.Add("anthropic-version", "2026-10-21");
+        }
+
+        return request;
+    }
 
     internal static string NormalizeEndpoint(string endpoint) =>
         endpoint is not null && endpoint.Length <= 2048 && Uri.TryCreate(endpoint.Trim(), UriKind.Absolute, out Uri uri)

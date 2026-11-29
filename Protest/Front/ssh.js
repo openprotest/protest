@@ -11,7 +11,14 @@ class Ssh extends PtyHost {
 		const isRestored = this.args.autoconnect === false;
 		delete this.args.autoconnect;
 
-		if (isRestored) {
+		//an A.R.E.S. session to take over, once: reconnecting asks for a target
+		const attach = this.args.attach;
+		delete this.args.attach;
+
+		if (attach && !isRestored) {
+			this.Connect(this.args.host ?? "", `attach=${attach}`);
+		}
+		else if (isRestored) {
 			this.ConnectDialog(this.args.host, true);
 		}
 		else if (this.args.credential) {

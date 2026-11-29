@@ -8,7 +8,16 @@ class Telnet extends PtyHost {
 
 		this.resizeAware = true;
 
-		this.ConnectDialog(this.args.host, true);
+		//an A.R.E.S. session to take over, once: reconnecting asks for a target
+		const attach = this.args.attach;
+		delete this.args.attach;
+
+		if (attach) {
+			this.Connect(this.args.host ?? "", `attach=${attach}`);
+		}
+		else {
+			this.ConnectDialog(this.args.host, true);
+		}
 	}
 
 	ConnectDialog(target, isNew=false) { //overrides
@@ -66,7 +75,8 @@ class Telnet extends PtyHost {
 		setTimeout(()=> hostInput.focus(), 200);
 	}
 
-	Connect(target) {
+	//handshake is the target, or attach=id to take over an A.R.E.S. session
+	Connect(target, handshake = target) {
 		this.args.host = target;
 
 		this.statusBox.style.display = "initial";
@@ -88,7 +98,7 @@ class Telnet extends PtyHost {
 
 		this.ws.onopen = ()=> {
 			this.connectButton.disabled = true;
-			this.ws.send(target);
+			this.ws.send(handshake);
 		};
 
 		this.ws.onclose = ()=> {

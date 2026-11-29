@@ -33,6 +33,8 @@ class Ares extends Window {
 		this.pendingResponse = null;
 		this.pendingController = null;
 		this.pendingTimer = null;
+		this.approvalAnswers = new Map(); //tool calls answered from this window, by approval id
+		this.approvalsInFlight = new Set();
 		this.speech = null;
 		this.speechSettings = {rate:1, volume:1};
 		this.speechVoice = "";
@@ -234,7 +236,14 @@ class Ares extends Window {
 		this.settingsError.hidden = true;
 		this.settingsPanel.appendChild(this.settingsError);
 
-		this.settingsMenu.append(this.settingsSummary, this.settingsPanel);
+		//Supervised asks before each tool runs, autonomous runs them without asking.
+		this.modeButton = doc.createElement("button");
+		this.modeButton.type = "button";
+		this.modeButton.className = "ares-mode";
+		this.modeButton.onclick = ()=> this.SetAutonomous(this.args.autonomous !== true);
+		this.UpdateModeButton();
+
+		this.settingsMenu.append(this.modeButton, this.settingsSummary, this.settingsPanel);
 		this.chatPane.appendChild(this.settingsMenu);
 
 		this.agentSelect.onchange = ()=> this.LoadModels(this.agentSelect.value);
@@ -282,6 +291,60 @@ class Ares extends Window {
 		this.LayoutComposer();
 
 		if (open && !this.settingsController) this.LoadAgents();
+	}
+
+	UpdateModeButton() {
+		const autonomous = this.args.autonomous === true;
+		this.modeButton.textContent = autonomous ? "Autonomous" : "Supervised";
+		this.modeButton.classList.toggle("ares-mode-autonomous", autonomous);
+		this.modeButton.title = autonomous
+			? "Autonomous: A.R.E.S. runs tools without asking. Select to ask before each one."
+			: "Supervised: A.R.E.S. asks before running each tool. Select to run tools without asking.";
+	}
+
+	SetAutonomous(autonomous) {
+		this.args.autonomous = autonomous;
+		this.UpdateModeButton();
+		if (autonomous) this.ApprovePending();
+	}
+
+	//Autonomous also answers the calls that wait, of a response that began supervised.
+	ApprovePending() {
+		for (const approval of this.pendingResponse?.approvals ?? []) {
+			if (approval.allowed === null || approval.allowed === undefined) this.AnswerApproval(approval.id, true);
+		}
+	}
+
+	async AnswerApproval(id, allow) {
+		const pending = this.pendingResponse;
+		const conversationId = this.args.conversationId;
+		if (this.isClosed || !this.canUse || !pending || this.approvalsInFlight.has(id) || this.approvalAnswers.has(id)) return;
+
+		const Render = ()=> {
+			if (!this.isClosed && this.pendingResponse === pending) this.RenderTools(pending.bubble, pending.tools ?? [], pending.approvals ?? []);
+		};
+
+		this.approvalsInFlight.add(id);
+		Render();
+
+		try {
+			const response = await fetch(`ares/history/approve?id=${encodeURIComponent(conversationId)}&requestId=${encodeURIComponent(pending.requestId)}&call=${encodeURIComponent(id)}&allow=${allow}`, {method:"POST"});
+			if (response.status !== 200) LOADER.HttpErrorHandler(response.status);
+			const result = await response.json();
+			if (result.error) throw new Error(result.error);
+
+			//Not answered when the call stopped waiting, its result follows. Either way, autonomous does not ask again.
+			this.approvalAnswers.set(id, result.answered ? allow : undefined);
+		}
+		catch (ex) {
+			if (!this.isClosed && this.pendingResponse === pending) {
+				this.ConfirmBox(`Unable to answer the tool request: ${ex.message ?? ex}`, true, "mono/error.svg");
+			}
+		}
+		finally {
+			this.approvalsInFlight.delete(id);
+			Render();
+		}
 	}
 
 	LayoutComposer() {
@@ -873,6 +936,7 @@ class Ares extends Window {
 			}
 			else if (saved.pending) {
 				this.RenderPendingReasoning(saved.pending.reasoningText ?? "");
+				this.RenderPendingTools(saved.pending.tools ?? [], saved.pending.approvals ?? []);
 				this.RenderPendingResponse(saved.pending.response ?? "");
 			}
 		}
@@ -914,7 +978,7 @@ class Ares extends Window {
 			section.open = open;
 
 			const summary = doc.createElement("summary");
-			summary.textContent = "Model reasoning";
+			summary.textContent = "Reasoning";
 
 			content = doc.createElement("div");
 			content.className = "ares-reasoning-text";
@@ -926,7 +990,7 @@ class Ares extends Window {
 				incoming.after(section);
 			}
 			else {
-				incoming.before(section);
+				(response.querySelector(":scope > .ares-tools") ?? incoming).before(section);
 			}
 		}
 
@@ -943,6 +1007,112 @@ class Ares extends Window {
 		this.RenderReasoning(pending.bubble, text);
 	}
 
+	//Tool results come from Pro-test, not the model, and render between the reasoning and the reply.
+	//Calls that wait for the user follow the results, each with its answer box.
+	RenderTools(reply, tools, approvals = []) {
+		const response = reply.closest(".ares-response");
+		let section = response.querySelector(":scope > .ares-tools");
+		if (!tools?.length && !approvals?.length && !section) return;
+
+		const follow = !this.restoringHistory && this.IsScrolledToBottom();
+		const doc = response.ownerDocument;
+		if (!section) {
+			section = doc.createElement("div");
+			section.className = "ares-tools";
+
+			const incoming = reply.parentElement;
+			const reasoning = response.querySelector(":scope > .ares-reasoning");
+			if (reasoning) {
+				reasoning.after(section);
+			}
+			else if (reply.classList.contains("ares-thinking")) {
+				incoming.after(section);
+			}
+			else {
+				incoming.before(section);
+			}
+		}
+
+		const firstPending = section.querySelector(":scope > .ares-tool-pending");
+		for (const tool of (tools ?? []).slice(section.querySelectorAll(":scope > .ares-tool").length)) {
+			section.insertBefore(Ares.CreateToolCard(doc, tool), firstPending);
+		}
+
+		const waiting = new Set(approvals.map(approval=> approval.id));
+		for (const entry of section.querySelectorAll(":scope > .ares-tool-pending")) {
+			if (!waiting.has(entry.dataset.id)) entry.remove();
+		}
+
+		for (const approval of approvals) {
+			let entry = Array.from(section.querySelectorAll(":scope > .ares-tool-pending")).find(element=> element.dataset.id === approval.id);
+			if (!entry) {
+				entry = this.CreateApprovalEntry(doc, approval);
+				section.appendChild(entry);
+			}
+			this.UpdateApprovalEntry(entry, approval);
+		}
+
+		if (!section.childElementCount) section.remove();
+		if (follow) this.chatBox.scrollTop = this.chatBox.scrollHeight;
+	}
+
+	RenderPendingTools(tools, approvals = []) {
+		const pending = this.pendingResponse;
+		if (!pending || tools.length < (pending.tools?.length ?? 0)) return;
+		pending.tools = tools;
+		pending.approvals = approvals;
+		this.RenderTools(pending.bubble, tools, approvals);
+		if (this.args.autonomous === true) this.ApprovePending();
+	}
+
+	//The tool card as it will run, and a small box to allow or deny it.
+	CreateApprovalEntry(doc, approval) {
+		const entry = doc.createElement("div");
+		entry.className = "ares-tool-pending";
+		entry.dataset.id = approval.id;
+
+		const label = Ares.TOOL_VIEWS[approval.name]?.label ?? approval.name;
+		const box = doc.createElement("div");
+		box.className = "ares-approval";
+		box.setAttribute("role", "group");
+		box.setAttribute("aria-label", `Run ${label}?`);
+
+		for (const allow of [true, false]) {
+			const button = doc.createElement("button");
+			button.type = "button";
+			button.className = allow ? "ares-approval-allow" : "ares-approval-deny";
+
+			const icon = doc.createElement("span");
+			icon.className = "ares-approval-icon";
+			icon.style.maskImage = `url(${allow ? "mono/checked.svg" : "mono/delete.svg"})`;
+
+			const caption = doc.createElement("span");
+			button.append(icon, caption);
+			button.onclick = ()=> this.AnswerApproval(approval.id, allow);
+			box.appendChild(button);
+		}
+
+		entry.append(Ares.CreateToolCard(doc, {name:approval.name, arguments:approval.arguments, result:null}), box);
+		return entry;
+	}
+
+	//Once answered, only the answer stays.
+	UpdateApprovalEntry(entry, approval) {
+		const allowed = approval.allowed ?? this.approvalAnswers.get(approval.id) ?? null;
+		const busy = this.approvalsInFlight.has(approval.id);
+		const label = Ares.TOOL_VIEWS[approval.name]?.label ?? approval.name;
+
+		for (const button of entry.querySelectorAll(".ares-approval > button")) {
+			const allow = button.classList.contains("ares-approval-allow");
+			button.hidden = allowed !== null && allow !== allowed;
+			button.setAttribute("aria-disabled", String(busy || allowed !== null || this.approvalAnswers.has(approval.id)));
+			button.lastChild.textContent = allowed === null ? (allow ? "Allow" : "Deny") : (allow ? "Allowed" : "Denied");
+			button.title = allowed === null ? `${allow ? "Allow" : "Deny"} ${label}` : "";
+		}
+
+		entry.querySelector(".ares-approval").dataset.answer = allowed === null ? "" : allowed ? "allowed" : "denied";
+	}
+
 	RenderPendingResponse(text) {
 		const pending = this.pendingResponse;
 		if (!pending || !text || text.length < (pending.response?.length ?? 0)) return;
@@ -957,11 +1127,11 @@ class Ares extends Window {
 		const response = reply.closest(".ares-response");
 		if (thinking) {
 			reply.classList.remove("ares-thinking");
-			const reasoning = response.querySelector(":scope > .ares-reasoning");
-			if (reasoning) {
+			const details = response.querySelector(":scope > .ares-tools") ?? response.querySelector(":scope > .ares-reasoning");
+			if (details) {
 				const incoming = reply.parentElement;
 				const focused = incoming === incoming.ownerDocument.activeElement;
-				reasoning.after(incoming);
+				details.after(incoming);
 				if (focused) incoming.focus({preventScroll:true});
 			}
 		}
@@ -980,7 +1150,9 @@ class Ares extends Window {
 		reply.removeAttribute("role");
 
 		if (text !== null) {
+			//An interrupted turn is saved without its reasoning and tool results.
 			response.querySelector(":scope > .ares-reasoning")?.remove();
+			response.querySelector(":scope > .ares-tools")?.remove();
 			const error = reply.ownerDocument.createElement("div");
 			error.className = "ares-error";
 			error.setAttribute("role", "alert");
@@ -993,6 +1165,7 @@ class Ares extends Window {
 		}
 
 		this.pendingResponse = null;
+		this.approvalAnswers.clear();
 		this.chatBox.removeAttribute("aria-busy");
 		this.UpdateResponseButtons(response);
 
@@ -1028,6 +1201,10 @@ class Ares extends Window {
 					this.RenderReasoning(bubble, message.reasoningText, expanded);
 				}
 
+				if (incoming && bubble && message.tools?.length) {
+					this.RenderTools(bubble, message.tools);
+				}
+
 				if (message.status === "interrupted") {
 					const reply = this.CreateBubble("in", `ares:${message.agent}`, `${message.agentName} - ${message.model}`, "var(--clr-accent)", time);
 
@@ -1057,7 +1234,10 @@ class Ares extends Window {
 				const request = this.requests.get(saved.id);
 				const text = request?.requestId === pending.requestId && request.responseText.length > (pending.response?.length ?? 0) ? request.responseText : pending.response;
 				const reasoningText = request?.requestId === pending.requestId && request.reasoningText.length > (pending.reasoningText?.length ?? 0) ? request.reasoningText : pending.reasoningText;
+				const tools = request?.requestId === pending.requestId && request.tools.length > (pending.tools?.length ?? 0) ? request.tools : pending.tools;
+				const approvals = request?.requestId === pending.requestId ? request.approvals : pending.approvals;
 				this.RenderPendingReasoning(reasoningText ?? "");
+				this.RenderPendingTools(tools ?? [], approvals ?? []);
 				this.RenderPendingResponse(text ?? "");
 			}
 			else {
@@ -1075,6 +1255,7 @@ class Ares extends Window {
 		this.SetTitle(`A.R.E.S. - ${saved.title}`);
 		this.chatBox.scrollTop = follow ? this.chatBox.scrollHeight : scroll;
 		this.UpdateHistoryControls();
+		this.CheckSessions();
 	}
 
 	async OpenConversation(id) {
@@ -1264,7 +1445,7 @@ class Ares extends Window {
 		const reasoning = this.GetReasoningLevel();
 		const requestId = UI.GenerateUuid();
 		const controller = new AbortController();
-		const request = {controller, requestId, responseText:"", reasoningText:"", accepted:false};
+		const request = {controller, requestId, responseText:"", reasoningText:"", tools:[], approvals:[], accepted:false};
 		this.requests.set(conversationId, request);
 		this.UpdateHistoryControls();
 		this.chatBox.setAttribute("aria-busy", "true");
@@ -1279,7 +1460,7 @@ class Ares extends Window {
 		bubble.style.boxShadow = "var(--clr-pane) 0 0 0 2px inset";
 
 		const reply = this.CreateThinkingBubble(connection.agent, connection.agentName, connection.modelName, nowString);
-		this.pendingResponse = {requestId, text, time:now, agent:connection.agent, agentName:connection.agentName, model:connection.model, reasoning, response:"", reasoningText:"", bubble:reply};
+		this.pendingResponse = {requestId, text, time:now, agent:connection.agent, agentName:connection.agentName, model:connection.model, reasoning, response:"", reasoningText:"", tools:[], approvals:[], bubble:reply};
 		this.ClearInput();
 
 		let terminal = false;
@@ -1291,6 +1472,7 @@ class Ares extends Window {
 			renderFrame = null;
 			if (!this.isClosed && IsVisible()) {
 				this.RenderPendingReasoning(request.reasoningText);
+				this.RenderPendingTools(request.tools, request.approvals);
 				this.RenderPendingResponse(request.responseText);
 			}
 		};
@@ -1299,7 +1481,7 @@ class Ares extends Window {
 			const response = await fetch(`ares/chat?id=${encodeURIComponent(connection.agent)}`, {
 				method: "POST",
 				headers: {"Content-Type":"application/json"},
-				body: JSON.stringify({model:connection.model, revision:connection.revision, text, conversationId, conversationRevision, requestId, reasoning:reasoning || undefined}),
+				body: JSON.stringify({model:connection.model, revision:connection.revision, text, conversationId, conversationRevision, requestId, reasoning:reasoning || undefined, autonomous:this.args.autonomous === true}),
 				signal: controller.signal
 			});
 
@@ -1336,6 +1518,15 @@ class Ares extends Window {
 				}
 				else if (event.type === "reasoning" && request.accepted && typeof event.text === "string") {
 					request.reasoningText += event.text;
+					if (IsVisible() && renderFrame === null) renderFrame = requestAnimationFrame(RenderReply);
+				}
+				else if (event.type === "approval" && request.accepted && typeof event.id === "string" && typeof event.name === "string" && typeof event.arguments === "string") {
+					request.approvals = [...request.approvals, {id:event.id, name:event.name, arguments:event.arguments, allowed:null}];
+					if (IsVisible() && renderFrame === null) renderFrame = requestAnimationFrame(RenderReply);
+				}
+				else if (event.type === "tool" && request.accepted && typeof event.name === "string" && typeof event.arguments === "string" && typeof event.result === "string") {
+					request.approvals = request.approvals.filter(approval=> approval.id !== event.id);
+					request.tools.push({id:event.id, name:event.name, arguments:event.arguments, result:event.result});
 					if (IsVisible() && renderFrame === null) renderFrame = requestAnimationFrame(RenderReply);
 				}
 				else if (event.type === "delta" && request.accepted && typeof event.text === "string") {
@@ -1462,6 +1653,630 @@ class Ares extends Window {
 			}
 		};
 		response.append(readButton, copyButton, branchButton);
+	}
+
+	static TOOL_VIEWS = {
+		dns_lookup : {
+			label  : "DNS lookup",
+			icon   : "mono/dns.svg",
+			target : args=> [args.domain, args.type ?? "A", args.server ? `@${args.server}` : null].filter(Boolean).join(" "),
+			render : (doc, body, args, result)=> Ares.RenderDnsResult(doc, body, result)
+		},
+		mdns_lookup : {
+			label  : "mDNS discovery",
+			icon   : "mono/dns.svg",
+			target : args=> [args.query, args.type ?? "ANY"].filter(Boolean).join(" "),
+			render : (doc, body, args, result)=> Ares.RenderDnsResult(doc, body, result)
+		},
+		ping : {
+			label  : "Ping",
+			icon   : "mono/ping.svg",
+			target : args=> Ares.ToolHosts(args).filter(Boolean).join(", "),
+			render : (doc, body, args, result)=> Ares.RenderHostRows(doc, body, Ares.ToolHosts(args), result, Ares.PingStatus)
+		},
+		arp_ping : {
+			label  : "ARP ping",
+			icon   : "mono/ping.svg",
+			target : args=> Ares.ToolHosts(args).filter(Boolean).join(", "),
+			render : (doc, body, args, result)=> Ares.RenderHostRows(doc, body, Ares.ToolHosts(args), result, Ares.ArpStatus)
+		},
+		traceroute : {
+			label  : "Trace route",
+			icon   : "mono/traceroute.svg",
+			target : args=> Ares.ToolHosts(args).filter(Boolean).join(", "),
+			render : (doc, body, args, result)=> Ares.RenderTraceResult(doc, body, result)
+		},
+		port_scan : {
+			label  : "TCP port scan",
+			icon   : "mono/portscan.svg",
+			target : args=> `${Ares.ToolHosts(args).filter(Boolean).join(", ")} \u00b7 ${Ares.PortRange(args)}`,
+			render : (doc, body, args, result)=> Ares.RenderPortScanResult(doc, body, args, result)
+		},
+		mac_lookup : {
+			label  : "MAC lookup",
+			icon   : "mono/maclookup.svg",
+			target : args=> Ares.ToolHosts(args).filter(Boolean).join(", "),
+			render : (doc, body, args, result)=> Ares.RenderHostRows(doc, body, Ares.ToolHosts(args), result, Ares.MacStatus)
+		},
+		ntp : {
+			label  : "NTP client",
+			icon   : "mono/clock.svg",
+			target : args=> args.server || "time.nist.gov",
+			render : (doc, body, args, result)=> Ares.RenderNtpResult(doc, body, result)
+		},
+		snmp_get : {
+			label  : "SNMP polling",
+			icon   : "mono/snmp.svg",
+			target : args=> Ares.SnmpTarget("get", args),
+			render : (doc, body, args, result)=> Ares.RenderSnmpResult(doc, body, result)
+		},
+		snmp_walk : {
+			label  : "SNMP polling",
+			icon   : "mono/snmp.svg",
+			target : args=> Ares.SnmpTarget("walk", args),
+			render : (doc, body, args, result)=> Ares.RenderSnmpResult(doc, body, result)
+		},
+		snmp_traps : {
+			label  : "SNMP traps",
+			icon   : "mono/trap.svg",
+			target : args=> Ares.LogTarget(args),
+			render : (doc, body, args, result)=> Ares.RenderLogResult(doc, body, result, Ares.TRAP_COLORS, Ares.TrapText)
+		},
+		syslog : {
+			label  : "Syslog",
+			icon   : "mono/syslog.svg",
+			target : args=> Ares.LogTarget(args),
+			render : (doc, body, args, result)=> Ares.RenderLogResult(doc, body, result, Ares.SYSLOG_COLORS, entry=> [entry.app, entry.message].filter(Boolean).join(": "))
+		},
+		windows_events : {
+			label  : "Windows events",
+			icon   : "mono/eventlogger.svg",
+			target : args=> Ares.LogTarget(args),
+			render : (doc, body, args, result)=> Ares.RenderLogResult(doc, body, result, Ares.EVENT_COLORS, entry=> [[entry.source, entry.eventId].filter(Boolean).join(" "), entry.message].filter(Boolean).join(": "))
+		},
+		search_devices : {
+			label  : "Devices",
+			icon   : "mono/devices.svg",
+			target : args=> Ares.DatabaseTarget(args, "All devices"),
+			render : (doc, body, args, result)=> Ares.RenderDatabaseResult(doc, body, args, result, Ares.DeviceLabel, ["type", "ip", "hostname", "mac address", "serial number"])
+		},
+		search_users : {
+			label  : "Users",
+			icon   : "mono/users.svg",
+			target : args=> Ares.DatabaseTarget(args, "All users"),
+			render : (doc, body, args, result)=> Ares.RenderDatabaseResult(doc, body, args, result, Ares.UserLabel, ["username", "e-mail"])
+		},
+		terminal_command : Ares.RemoteView("Terminal", "mono/terminal.svg"),
+		terminal_session : Ares.RemoteView("Terminal session", "mono/terminal.svg", (id, args)=> new Terminal({attach:id})),
+		ssh_command      : Ares.RemoteView("SSH", "mono/ssh.svg"),
+		ssh_session      : Ares.RemoteView("SSH session", "mono/ssh.svg", (id, args)=> new Ssh({attach:id, host:args.host ?? ""})),
+		winrm_command    : Ares.RemoteView("Remote shell", "mono/remoteshell.svg"),
+		winrm_session    : Ares.RemoteView("Remote shell session", "mono/remoteshell.svg", (id, args)=> new RemoteShell({attach:id, host:args.host ?? ""})),
+		telnet_command   : Ares.RemoteView("Telnet", "mono/telnet.svg"),
+		telnet_session   : Ares.RemoteView("Telnet session", "mono/telnet.svg", (id, args)=> new Telnet({attach:id, host:args.host ?? ""})),
+		serial_command   : Ares.RemoteView("RS-232 console", "mono/serialconsole.svg"),
+		serial_session   : Ares.RemoteView("RS-232 session", "mono/serialconsole.svg", (id, args)=> new Rs232({attach:id})),
+		wmi_query : {
+			label  : "WMI client",
+			icon   : "mono/wmi.svg",
+			target : args=> [args.target, args.namespace && String(args.namespace).toUpperCase() !== "CIMV2" ? `root\\${args.namespace}` : null, args.query].filter(Boolean).join(" \u00b7 "),
+			render : (doc, body, args, result)=> Ares.RenderWmiResult(doc, body, result)
+		}
+	};
+
+	static ParseToolJson(text) {
+		try {
+			return JSON.parse(text);
+		}
+		catch {
+			return null;
+		}
+	}
+
+	//Hosts are separated by semicolons. Like on the server, empty entries keep their place, so results line up.
+	static ToolHosts(args) {
+		return String(args.query ?? "").split(";").map(host=> host.trim());
+	}
+
+	static CreateToolCard(doc, tool) {
+		const args = Ares.ParseToolJson(tool.arguments) ?? {};
+		const result = Ares.ParseToolJson(tool.result);
+		const view = Ares.TOOL_VIEWS[tool.name];
+
+		const card = doc.createElement("div");
+		card.className = view?.wide ? "ares-tool ares-tool-wide" : "ares-tool";
+		card.dataset.tool = tool.name;
+
+		const header = doc.createElement("div");
+		header.className = "ares-tool-header";
+
+		const icon = doc.createElement("span");
+		icon.className = "ares-tool-icon";
+		if (view?.icon) icon.style.maskImage = `url(${view.icon})`;
+
+		const title = doc.createElement("span");
+		title.className = "ares-tool-title";
+		title.textContent = view?.label ?? tool.name;
+
+		const target = doc.createElement("span");
+		target.className = "ares-tool-target";
+		target.textContent = view?.target(args) ?? "";
+		target.title = target.textContent;
+		header.append(icon, title, target);
+
+		//A call that waits for the user has no result yet.
+		if (tool.result === null || tool.result === undefined) {
+			card.appendChild(header);
+			return card;
+		}
+
+		const body = doc.createElement("div");
+		body.className = "ares-tool-body";
+
+		if (result?.error) {
+			body.appendChild(Ares.CreateToolRow(doc, "var(--clr-error)", result.denied ? "Denied" : result.errorcode > 0 ? `Error code ${result.errorcode}` : "Error", result.error));
+		}
+		else {
+			view?.render(doc, body, args, result);
+		}
+
+		//Unknown tools and unexpected results show the raw result.
+		if (!body.childElementCount) {
+			const raw = doc.createElement("pre");
+			raw.className = "ares-tool-raw";
+			raw.textContent = tool.result;
+			body.appendChild(raw);
+		}
+
+		card.append(header, body);
+		return card;
+	}
+
+	static CreateToolRow(doc, color, label, value, detail = null) {
+		const row = doc.createElement("div");
+		row.className = "ares-tool-row";
+
+		const dot = doc.createElement("span");
+		dot.className = "ares-tool-dot";
+		if (color) dot.style.backgroundColor = color;
+
+		const name = doc.createElement("span");
+		name.className = "ares-tool-label";
+		name.textContent = label;
+
+		const text = doc.createElement("span");
+		text.className = "ares-tool-value";
+		text.textContent = value;
+
+		//Rows share one grid, so each keeps all four cells.
+		const extra = doc.createElement("span");
+		extra.className = "ares-tool-detail";
+		extra.textContent = detail ?? "";
+
+		row.append(dot, name, text, extra);
+		return row;
+	}
+
+	static CreateToolNote(doc, text, className = "") {
+		const note = doc.createElement("div");
+		note.className = `ares-tool-note ${className}`.trim();
+		note.textContent = text;
+		return note;
+	}
+
+	//One row per host, in the order given. Status maps each result value to {color, text}, or to null to skip it.
+	static RenderHostRows(doc, body, hosts, result, Status) {
+		if (!Array.isArray(result)) return;
+
+		result.forEach((value, i)=> {
+			const status = Status(value);
+			if (status) body.appendChild(Ares.CreateToolRow(doc, status.color, hosts[i] || `Host ${i + 1}`, status.text));
+		});
+	}
+
+	static PingStatus(value) {
+		if (typeof value !== "number") return null;
+		if (value >= 0) return {color:UI.PingColor_LightDark(value), text:`${value} ms`};
+		return value === -1 ? {color:"var(--clr-error)", text:"No reply"} : {color:"var(--clr-orange)", text:"Error"};
+	}
+
+	static MacStatus(value) {
+		if (typeof value !== "string") return null;
+		return {color:null, text:value === "not found" ? "Not found" : value};
+	}
+
+	static ArpStatus(value) {
+		if (typeof value !== "string") return null;
+		if (value === "0") return {color:UI.PingColor_LightDark(0), text:"Answered"};
+		return {color:value === "Unreachable" ? "var(--clr-error)" : "var(--clr-orange)", text:value};
+	}
+
+	//The defaults match the port scan window. A single port shows on its own.
+	static PortRange(args) {
+		const from = String(args.from ?? 1);
+		const to = String(args.to ?? 1023);
+		return from === to ? from : `${from}\u2013${to}`;
+	}
+
+	static RenderPortScanResult(doc, body, args, result) {
+		if (!Array.isArray(result)) return;
+
+		for (const scan of result) {
+			if (!Array.isArray(scan?.open)) continue;
+
+			if (result.length > 1) {
+				body.appendChild(Ares.CreateToolNote(doc, String(scan.host ?? ""), "ares-tool-host"));
+			}
+
+			//The port scan window keeps the service names, as "name<tab>description".
+			for (const port of scan.open) {
+				const [name, description] = String((typeof PortScan === "undefined" ? null : PortScan.PROTOCOL[port]) ?? "").split("\t");
+				body.appendChild(Ares.CreateToolRow(doc, UI.PingColor_LightDark(0), String(port), name || "Open", description ?? null));
+			}
+
+			if (!scan.open.length) {
+				body.appendChild(Ares.CreateToolNote(doc, `No open ports in ${Ares.PortRange(args)}`));
+			}
+		}
+	}
+
+	static RenderTraceResult(doc, body, result) {
+		if (!Array.isArray(result)) return;
+
+		for (const trace of result) {
+			if (!Array.isArray(trace?.hops)) continue;
+
+			if (result.length > 1) {
+				body.appendChild(Ares.CreateToolNote(doc, String(trace.host ?? ""), "ares-tool-host"));
+			}
+
+			for (const hop of trace.hops) {
+				if (hop.timedOut) {
+					body.appendChild(Ares.CreateToolRow(doc, "var(--clr-error)", String(hop.hop), "Timed out"));
+					continue;
+				}
+
+				const row = Ares.CreateToolRow(doc, UI.PingColor_LightDark(hop.roundtrip), String(hop.hop), String(hop.address ?? ""), `${hop.roundtrip} ms`);
+				if (hop.hostname) {
+					const name = doc.createElement("span");
+					name.className = "ares-tool-hostname";
+					name.textContent = hop.hostname;
+					row.querySelector(".ares-tool-value").appendChild(name);
+				}
+				body.appendChild(row);
+			}
+
+			if (!trace.reached) {
+				body.appendChild(Ares.CreateToolNote(doc, trace.hops.length ? "The destination did not reply" : "No hops replied"));
+			}
+		}
+	}
+
+	//The severity colors of each log's window.
+	static SYSLOG_COLORS = {Emergency:"rgb(208,32,168)", Alert:"var(--clr-critical)", Critical:"var(--clr-error)", Error:"var(--clr-orange)", Warning:"var(--clr-warning)", Notice:"rgb(38,186,158)", Informational:"rgb(32,148,240)", Debug:"rgb(128,148,168)"};
+	static TRAP_COLORS   = {Critical:"var(--clr-critical)", Major:"var(--clr-error)", Minor:"var(--clr-orange)", Warning:"var(--clr-warning)", Indeterminate:"rgb(32,148,240)", Cleared:"rgb(112,192,48)"};
+	static EVENT_COLORS  = {Critical:"var(--clr-critical)", Error:"var(--clr-error)", Warning:"var(--clr-warning)", Information:"rgb(32,148,240)", Verbose:"rgb(128,148,168)"};
+
+	//The defaults match the tools: all devices, the newest 20.
+	static LogTarget(args) {
+		return [
+			args.device || "All devices",
+			args.severity,
+			args.search ? `"${args.search}"` : null,
+			args.before ? `before ${args.before}` : null,
+			`last ${args.limit ?? 20}`
+		].filter(Boolean).join(" \u00b7 ");
+	}
+
+	static LogTime(time) {
+		const date = new Date(time);
+		if (isNaN(date)) return String(time ?? "");
+		return date.toLocaleString(undefined, {month:"short", day:"numeric", hour:"2-digit", minute:"2-digit", second:"2-digit"});
+	}
+
+	//The trap, by name when the SNMP traps window knows it, and its first variables.
+	static TrapText(entry) {
+		const OidName = oid=> (typeof SnmpTraps === "undefined" ? null : SnmpTraps.KNOWN_OIDS[oid]) ?? oid;
+		const standard = ["1.3.6.1.2.1.1.3.0", "1.3.6.1.6.3.1.1.4.1.0"]; //sysUpTime.0 and snmpTrapOID.0 come with every v2c trap
+		const variables = (Array.isArray(entry.variables) ? entry.variables : []).filter(variable=> !standard.includes(variable?.oid));
+		const shown = variables.slice(0, 3).map(variable=> `${OidName(variable.oid)}=${variable.value}`);
+		if (variables.length > shown.length) shown.push("\u2026");
+		return [OidName(entry.oid), shown.join(", ")].filter(Boolean).join(" ");
+	}
+
+	//One row per entry, newest first: the time, the first line of the text, and the device.
+	static RenderLogResult(doc, body, result, colors, Text) {
+		if (!Array.isArray(result?.entries)) return;
+
+		for (const entry of result.entries) {
+			const row = Ares.CreateToolRow(doc, colors[entry.severity] ?? "rgb(128,148,168)", Ares.LogTime(entry.time), String(Text(entry) ?? "").split("\n")[0], entry.device ?? null);
+			row.querySelector(".ares-tool-dot").title = entry.severity ?? "";
+			body.appendChild(row);
+		}
+
+		if (!result.entries.length) {
+			body.appendChild(Ares.CreateToolNote(doc, "No entries found"));
+		}
+		else if (result.more) {
+			body.appendChild(Ares.CreateToolNote(doc, `The newest ${result.entries.length}, there are older entries`));
+		}
+	}
+
+	static DatabaseTarget(args, all) {
+		return [args.keyword ? `"${args.keyword}"` : all, args.type, args.attributes].filter(Boolean).join(" \u00b7 ");
+	}
+
+	static DeviceLabel(attributes) {
+		return attributes.name || attributes.hostname || attributes.ip;
+	}
+
+	static UserLabel(attributes) {
+		return [attributes["first name"], attributes["last name"]].filter(Boolean).join(" ") || attributes.username || attributes["e-mail"];
+	}
+
+	//One entry shows all its attributes. More show a row each, with the attributes asked for, or the list window's default columns.
+	static RenderDatabaseResult(doc, body, args, result, Label, columns) {
+		if (!Array.isArray(result?.entries)) return;
+
+		if (result.entries.length === 1) {
+			const entry = result.entries[0];
+			const attributes = entry.attributes ?? {};
+			body.appendChild(Ares.CreateToolNote(doc, Label(attributes) || entry.file, "ares-tool-host"));
+			for (const [name, value] of Object.entries(attributes)) {
+				body.appendChild(Ares.CreateToolRow(doc, null, name, String(value)));
+			}
+		}
+		else {
+			const keys = args.attributes ? String(args.attributes).split(",").map(key=> key.trim().toLowerCase()).filter(Boolean) : columns;
+			for (const entry of result.entries) {
+				const attributes = entry.attributes ?? {};
+				const label = Label(attributes) || entry.file;
+				const values = keys.map(key=> attributes[key]).filter(value=> value && value !== label);
+				body.appendChild(Ares.CreateToolRow(doc, null, label, values.join(" \u00b7 ")));
+			}
+		}
+
+		if (!result.entries.length) {
+			body.appendChild(Ares.CreateToolNote(doc, "No entries found"));
+		}
+		else if (result.total > result.entries.length) {
+			body.appendChild(Ares.CreateToolNote(doc, `Showing ${result.entries.length} of ${result.total}`));
+		}
+	}
+
+	static RenderNtpResult(doc, body, result) {
+		if (!result?.transmit) return;
+
+		body.appendChild(Ares.CreateToolRow(doc, null, "Time (UTC)", String(result.transmit)));
+		body.appendChild(Ares.CreateToolRow(doc, null, "Local time", String(result.local ?? "")));
+		body.appendChild(Ares.CreateToolRow(doc, null, "Round trip", `${result.roundtrip} ms`));
+		if (typeof result.offset === "number") {
+			body.appendChild(Ares.CreateToolRow(doc, null, "Clock offset", `${result.offset > 0 ? "+" : ""}${result.offset} ms`));
+		}
+	}
+
+	//Remote access cards take the whole width, and show where, then what: the command, or what a session call did.
+	//TakeOver opens the window of a session's kind on it, a single command has none.
+	static RemoteView(label, icon, TakeOver = null) {
+		return {
+			label,
+			icon,
+			wide   : true,
+			target : args=> Ares.RemoteTarget(args, !!TakeOver),
+			render : (doc, body, args, result)=> Ares.RenderRemoteResult(doc, body, args, result, TakeOver)
+		};
+	}
+
+	static RemoteTarget(args, session) {
+		const what = !session ? `$ ${args.command ?? ""}`
+			: args.input ? `$ ${args.input}` : args.interrupt ? "Ctrl+C" : args.close ? "Close" : args.session ? "Read output" : "Open";
+		return [args.device || args.host || args.port, what].filter(Boolean).join(" \u00b7 ");
+	}
+
+	//The output as the terminal showed it. An open session can be taken over in its window, where A.R.E.S. keeps using it too, or closed.
+	static RenderRemoteResult(doc, body, args, result, TakeOver) {
+		const session = !!TakeOver;
+		if (typeof result?.output !== "string") return;
+
+		const output = result.output.replace(/\s+$/, "");
+		if (output) {
+			const pre = doc.createElement("pre");
+			pre.className = "ares-tool-output";
+			pre.textContent = output;
+			body.appendChild(pre);
+		}
+
+		const state = session
+			? result.closed ? "Closed" : result.running ? "Still running" : null
+			: result.timedOut ? "Timed out" : typeof result.exitCode === "number" ? `Exit code ${result.exitCode}` : null;
+		const note = Ares.CreateToolNote(doc, state ?? "");
+		note.hidden = !state;
+		body.appendChild(note);
+
+		if (!session || result.closed) return;
+
+		const actions = doc.createElement("div");
+		actions.className = "ares-tool-actions";
+		actions.dataset.session = result.session;
+		body.appendChild(actions);
+
+		const AddButton = (text, action, onclick)=> {
+			const button = doc.createElement("button");
+			button.type = "button";
+			button.textContent = text;
+			button.dataset.action = action;
+			button.onclick = onclick;
+			actions.appendChild(button);
+			return button;
+		};
+
+		//the session stays open and shared, so it can still be closed from here. Every card of the session shows the same.
+		AddButton("Take over", "takeover", ()=> {
+			TakeOver(result.session, args);
+			Ares.ApplySessionStateToAll(doc, result.session, "takenover");
+		});
+
+		const close = AddButton("Close", "close", async ()=> {
+			close.disabled = true;
+			try {
+				const response = await fetch(`ares/session/close?id=${encodeURIComponent(result.session)}`, {method:"POST"});
+				if (response.status !== 200) LOADER.HttpErrorHandler(response.status);
+				const json = await response.json();
+				if (json.error) throw new Error(json.error);
+				Ares.ApplySessionStateToAll(doc, result.session, "closed"); //closed now, or already
+			}
+			catch (ex) {
+				close.disabled = false;
+				note.textContent = `Unable to close the session: ${ex.message ?? ex}`;
+				note.hidden = false;
+			}
+		});
+
+		//a session A.R.E.S. reused may be in a window already
+		if (result.takenOver) Ares.ApplySessionState(actions, "takenover");
+	}
+
+	static ApplySessionStateToAll(doc, session, state) {
+		for (const actions of doc.querySelectorAll(".ares-tool-actions[data-session]")) {
+			if (actions.dataset.session === session) Ares.ApplySessionState(actions, state);
+		}
+	}
+
+	//Once, when a conversation is shown: its session cards learn whether their sessions are still open.
+	//A closed session loses its buttons, one in a window can not be taken over again: one window at a time.
+	async CheckSessions() {
+		const cards = Array.from(this.chatBox.querySelectorAll(".ares-tool-actions[data-session]"));
+		const ids = [...new Set(cards.map(actions=> actions.dataset.session))];
+		if (!ids.length) return;
+
+		try {
+			const response = await fetch(`ares/session/state?ids=${encodeURIComponent(ids.join(","))}`, {cache:"no-store"});
+			if (response.status !== 200) return;
+			const states = await response.json();
+			if (states.error) return;
+
+			for (const actions of cards) {
+				if (actions.isConnected) Ares.ApplySessionState(actions, states[actions.dataset.session] ?? "closed");
+			}
+		}
+		catch {}
+	}
+
+	static ApplySessionState(actions, state) {
+		if (state === "open") return;
+
+		const note = actions.previousElementSibling;
+		if (note?.classList.contains("ares-tool-note")) {
+			note.textContent = state === "closed" ? "Closed" : "Taken over";
+			note.hidden = false;
+		}
+
+		if (state === "closed") {
+			actions.remove();
+		}
+		else {
+			const takeOver = actions.querySelector('[data-action="takeover"]');
+			if (takeOver) takeOver.disabled = true;
+		}
+	}
+
+	static SnmpTarget(operation, args) {
+		return [args.target, `${operation} ${args.oid ?? ""}`.trim(), args.profile ? `profile ${args.profile}` : null].filter(Boolean).join(" \u00b7 ");
+	}
+
+	static RenderSnmpResult(doc, body, result) {
+		if (!Array.isArray(result?.variables)) return;
+
+		for (const variable of result.variables) {
+			body.appendChild(Ares.CreateToolRow(doc, null, String(variable?.oid ?? ""), String(variable?.value ?? ""), variable?.type ?? null));
+		}
+
+		if (!result.variables.length) {
+			body.appendChild(Ares.CreateToolNote(doc, "No values returned"));
+		}
+		else if (result.total > result.variables.length) {
+			body.appendChild(Ares.CreateToolNote(doc, `Showing ${result.variables.length} of ${result.total} values`));
+		}
+	}
+
+	//Like in the WMI client, more than one object shows as a table. One object reads best as a list of its properties.
+	//Properties without a value are left out.
+	static RenderWmiResult(doc, body, result) {
+		if (!Array.isArray(result?.columns) || !Array.isArray(result?.rows)) return;
+
+		const HasValue = value=> value !== null && value !== undefined && value !== "";
+		const columns = result.columns.map((name, i)=> ({name:String(name), i})).filter(column=> result.rows.some(row=> HasValue(row?.[column.i])));
+
+		if (result.rows.length === 1) {
+			for (const column of columns) {
+				body.appendChild(Ares.CreateToolRow(doc, null, column.name, String(result.rows[0][column.i])));
+			}
+		}
+		else if (columns.length) {
+			const scroll = doc.createElement("div");
+			scroll.className = "ares-tool-table";
+
+			const table = doc.createElement("table");
+			const header = table.createTHead().insertRow();
+			for (const column of columns) {
+				const cell = doc.createElement("th");
+				cell.textContent = column.name;
+				header.appendChild(cell);
+			}
+
+			const rows = table.createTBody();
+			for (const row of result.rows) {
+				const line = rows.insertRow();
+				for (const column of columns) {
+					line.insertCell().textContent = HasValue(row?.[column.i]) ? String(row[column.i]) : "";
+				}
+			}
+
+			scroll.appendChild(table);
+			body.appendChild(scroll);
+		}
+
+		if (!result.rows.length) {
+			body.appendChild(Ares.CreateToolNote(doc, "No objects found"));
+		}
+		else if (!columns.length) {
+			body.appendChild(Ares.CreateToolNote(doc, "No values returned"));
+		}
+		else if (result.total > result.rows.length) {
+			body.appendChild(Ares.CreateToolNote(doc, `Showing ${result.rows.length} of ${result.total} objects`));
+		}
+	}
+
+	static RenderDnsResult(doc, body, result) {
+		if (!result || typeof result !== "object") return;
+
+		const RecordColor = type=> typeof DnsLookup === "undefined"
+			? "var(--clr-accent)"
+			: DnsLookup.RECORD_TYPES.find(entry=> entry[0] === type || entry[3] === type)?.[2] ?? "var(--clr-accent)";
+		const RecordName = type=> typeof type === "number" && typeof DnsLookup !== "undefined"
+			? DnsLookup.RECORD_TYPES.find(entry=> entry[3] === type)?.[0] ?? String(type)
+			: String(type);
+
+		if (result.replace) {
+			body.appendChild(Ares.CreateToolNote(doc, `Resolved as ${result.replace}`));
+		}
+
+		//Pro-test's resolver lists answers as {type, name, ttl}, DNS over HTTPS as {type, data, TTL}.
+		const answers = Array.isArray(result.answer) ? result.answer : Array.isArray(result.Answer) ? result.Answer : null;
+		if (!answers) return;
+
+		for (const answer of answers) {
+			//mDNS answers also name the device that responded.
+			const ttl = answer.ttl ?? answer.TTL;
+			const detail = [answer.remote, ttl !== undefined ? `TTL ${ttl}` : null].filter(Boolean).join(" \u00b7 ");
+			const row = Ares.CreateToolRow(doc, RecordColor(answer.type), RecordName(answer.type), String(answer.name ?? answer.data ?? ""), detail || null);
+			row.classList.add("ares-tool-record");
+			body.appendChild(row);
+		}
+
+		if (!answers.length) {
+			body.appendChild(Ares.CreateToolNote(doc, "No records found"));
+		}
 	}
 
 	static GetResponseText(response) {

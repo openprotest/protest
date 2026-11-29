@@ -3,6 +3,7 @@ using System.Net;
 using System.Net.NetworkInformation;
 using System.Net.WebSockets;
 using System.Text;
+using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
 using Protest.Http;
@@ -10,8 +11,14 @@ using Protest.Http;
 namespace Protest.Tools;
 
 internal static class TraceRoute {
+    private const int TIMEOUT = 2_000; //2s
+    private const short MAX_HOPS = 30;
 
     static readonly byte[] ICMP_PAYLOAD = "0123456789abcdef"u8.ToArray();
+
+    //Address is null when the hop timed out. Reached marks the reply from the destination itself.
+    private sealed record Hop(short Ttl, IPAddress Address, long RoundTrip, bool Reached);
+
     public static async Task WebSocketHandler(HttpListenerContext ctx) {
         if (!Auth.IsAuthenticatedAndAuthorized(ctx, ctx.Request.Url.AbsolutePath)) {
             ctx.Response.Close();
@@ -36,6 +43,8 @@ internal static class TraceRoute {
         using CancellationTokenSource cts = new CancellationTokenSource();
         using SemaphoreSlim writeSemaphore = new SemaphoreSlim(1, 1);
 
+        Task SendTextAsync(string text) => WebSocketHelper.WsWriteText(ws, text, writeSemaphore, cts.Token);
+
         try {
             while (ws.State == WebSocketState.Open) {
                 byte[] buff = new byte[2048];
@@ -58,87 +67,14 @@ internal static class TraceRoute {
                     continue;
                 }
 
-                const short timeout = 2_000; //2s
-                const short ttl = 30;
-
                 traceTask = Task.Run(async () => {
-                    List<IPAddress> ipList = new List<IPAddress>();
-                    string lastAddress = String.Empty;
+                    List<Hop> hops = await TraceAsync(hostname, hop => SendTextAsync(hop.Address is null
+                        ? $"{hostname}{(char)127}Timed out"
+                        : $"{hostname}{(char)127}{hop.Address}{(char)127}{hop.RoundTrip}"), cts.Token);
 
-                    using Ping p = new Ping();
-
-                    for (short i = 1; i <= ttl; i++) {
-                        if (cts.Token.IsCancellationRequested || ws.State != WebSocketState.Open) break;
-                        StringBuilder builder = new StringBuilder();
-                        builder.Append(hostname);
-                        builder.Append((char)127);
-
-                        try {
-                            PingReply reply = p.Send(hostname, timeout, ICMP_PAYLOAD, new PingOptions(i, true));
-
-                            if (reply.Status == IPStatus.Success || reply.Status == IPStatus.TtlExpired) {
-                                if (lastAddress == reply.Address.ToString()) {
-                                    break;
-                                }
-
-                                lastAddress = reply.Address.ToString();
-
-                                builder.Append(lastAddress);
-                                builder.Append((char)127);
-                                builder.Append(reply.RoundtripTime);
-
-                                ipList.Add(reply.Address);
-                            }
-                            else if (reply.Status == IPStatus.TimedOut) {
-                                builder.Append("Timed out");
-                            }
-                            else {
-                                break;
-                            }
-                        }
-                        catch (Exception ex) {
-                            Logger.Error(ex);
-                            break;
-                        }
-
-                        try {
-                            string result = builder.ToString();
-                            await writeSemaphore.WaitAsync(cts.Token);
-                            await ws.SendAsync(new ArraySegment<byte>(Encoding.UTF8.GetBytes(result), 0, result.Length), WebSocketMessageType.Text, true, cts.Token);
-                        }
-                        finally {
-                            writeSemaphore.Release();
-                        }
-                    }
-
-                    List<Task<string>> tasks = new List<Task<string>>(ipList.Count);
-                    for (int j = 0; j < ipList.Count; j++) {
-                        tasks.Add(Protocols.Dns.NativeReverseDnsLookupAsync(ipList[j]));
-                    }
-
-                    string[] hostnameArray = await Task.WhenAll(tasks);
-                    StringBuilder hostnamesBuilder = new StringBuilder($"[hostnames]{(char)127}{hostname}{(char)127}");
-                    for (int i = 0; i < hostnameArray.Length; i++) {
-                        if (hostnameArray[i].Length > 0 && hostnameArray[i] != ipList[i].ToString()) {
-                            hostnamesBuilder.Append($"{ipList[i]}{(char)127}{hostnameArray[i]}{(char)127}");
-                        }
-                    }
-
-                    string hostnames = hostnamesBuilder.ToString();
-                    if (hostnames.EndsWith(((char)127).ToString())) {
-                        hostnames = hostnames[..^1];
-                    }
-
-                    try {
-                        await writeSemaphore.WaitAsync(cts.Token);
-                        await ws.SendAsync(new ArraySegment<byte>(Encoding.UTF8.GetBytes(hostnames), 0, hostnames.Length), WebSocketMessageType.Text, true, cts.Token);
-
-                        byte[] over = Encoding.UTF8.GetBytes($"over{((char)127)}{hostname}");
-                        await ws.SendAsync(new ArraySegment<byte>(over, 0, over.Length), WebSocketMessageType.Text, true, cts.Token);
-                    }
-                    finally {
-                        writeSemaphore.Release();
-                    }
+                    IEnumerable<string> names = (await ReverseLookupAsync(hops)).Select(entry => $"{entry.Key}{(char)127}{entry.Value}");
+                    await SendTextAsync(String.Join((char)127, new[] { "[hostnames]", hostname }.Concat(names)));
+                    await SendTextAsync($"over{(char)127}{hostname}");
                 });
             }
         }
@@ -170,4 +106,78 @@ internal static class TraceRoute {
         }
     }
 
+    internal static byte[] Trace(Dictionary<string, string> parameters) {
+        if (parameters is null || !parameters.TryGetValue("query", out string query) || String.IsNullOrWhiteSpace(query)) { return null; }
+
+        object[] result = Task.WhenAll(Protocols.Icmp.SplitHosts(query).Select(host => Task.Run(() => TraceHostAsync(host)))).GetAwaiter().GetResult();
+        return JsonSerializer.SerializeToUtf8Bytes(result);
+    }
+
+    private static async Task<object> TraceHostAsync(string hostname) {
+        List<Hop> hops = hostname.Length == 0 ? [] : await TraceAsync(hostname, null, CancellationToken.None);
+        Dictionary<IPAddress, string> names = await ReverseLookupAsync(hops);
+
+        return new {
+            host    = hostname,
+            reached = hops.Any(hop => hop.Reached),
+            hops    = hops.Select(hop => hop.Address is null
+                ? (object)new { hop = hop.Ttl, timedOut = true }
+                : new { hop = hop.Ttl, address = hop.Address.ToString(), roundtrip = hop.RoundTrip, hostname = names.GetValueOrDefault(hop.Address) }).ToArray()
+        };
+    }
+
+    private static async Task<List<Hop>> TraceAsync(string hostname, Func<Hop, Task> onHop, CancellationToken token) {
+        List<Hop> hops = new List<Hop>();
+        string lastAddress = String.Empty;
+
+        using Ping p = new Ping();
+
+        for (short i = 1; i <= MAX_HOPS; i++) {
+            if (token.IsCancellationRequested) break;
+
+            Hop hop;
+            try {
+                PingReply reply = p.Send(hostname, TIMEOUT, ICMP_PAYLOAD, new PingOptions(i, true));
+
+                if (reply.Status == IPStatus.Success || reply.Status == IPStatus.TtlExpired) {
+                    if (lastAddress == reply.Address.ToString()) {
+                        break;
+                    }
+
+                    lastAddress = reply.Address.ToString();
+                    hop = new Hop(i, reply.Address, reply.RoundtripTime, reply.Status == IPStatus.Success);
+                }
+                else if (reply.Status == IPStatus.TimedOut) {
+                    hop = new Hop(i, null, 0, false);
+                }
+                else {
+                    break;
+                }
+            }
+            catch (Exception ex) {
+                Logger.Error(ex);
+                break;
+            }
+
+            hops.Add(hop);
+            if (onHop is not null) await onHop(hop);
+        }
+
+        return hops;
+    }
+
+    //Reverse DNS names of the hops that replied, leaving out addresses without one.
+    private static async Task<Dictionary<IPAddress, string>> ReverseLookupAsync(List<Hop> hops) {
+        IPAddress[] addresses = hops.Where(hop => hop.Address is not null).Select(hop => hop.Address).Distinct().ToArray();
+        string[] names = await Task.WhenAll(addresses.Select(address => Protocols.Dns.NativeReverseDnsLookupAsync(address)));
+
+        Dictionary<IPAddress, string> result = new Dictionary<IPAddress, string>();
+        for (int i = 0; i < addresses.Length; i++) {
+            if (names[i].Length > 0 && names[i] != addresses[i].ToString()) {
+                result[addresses[i]] = names[i];
+            }
+        }
+
+        return result;
+    }
 }

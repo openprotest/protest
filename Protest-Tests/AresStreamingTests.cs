@@ -233,6 +233,132 @@ public class AresStreamingTests {
         }
     }
 
+    //Through the chat and approval routes: supervised, the stream asks before the tool runs and the user's answer decides.
+    //Autonomous, the same request runs the tool without asking.
+    [Test]
+    [NonParallelizable]
+    public async Task SupervisedChatWaitsForTheUsersAnswer() {
+        int providerPort = FreePort();
+        int appPort = FreePort();
+
+        using HttpListener provider = new HttpListener();
+        provider.Prefixes.Add($"http://127.0.0.1:{providerPort}/");
+        provider.Start();
+
+        //Ollama, by what each request holds: load the network tools, call mac_lookup, then answer with the tool's result.
+        Task model = Task.Run(async () => {
+            while (provider.IsListening) {
+                HttpListenerContext context;
+                try { context = await provider.GetContextAsync(); } catch { return; }
+
+                using StreamReader input = new StreamReader(context.Request.InputStream);
+                using JsonDocument payload = JsonDocument.Parse(await input.ReadToEndAsync());
+                string[] tools = payload.RootElement.TryGetProperty("tools", out JsonElement offered)
+                    ? offered.EnumerateArray().Select(tool => tool.GetProperty("function").GetProperty("name").GetString()!).ToArray()
+                    : [];
+                JsonElement last = payload.RootElement.GetProperty("messages").EnumerateArray().Last();
+
+                string line = last.GetProperty("role").GetString() == "tool"
+                    ? JsonSerializer.Serialize(new { message = new { role = "assistant", content = $"Result: {last.GetProperty("content").GetString()}" }, done = true })
+                    : JsonSerializer.Serialize(new { message = new { role = "assistant", content = "", tool_calls = new[] { new { function = new {
+                        name = tools.Contains("mac_lookup") ? "mac_lookup" : "load_network",
+                        arguments = tools.Contains("mac_lookup") ? (object)new { query = "00:1A:2B:3C:4D:5E" } : new { } } } } }, done = true });
+
+                context.Response.ContentType = "application/x-ndjson";
+                await context.Response.OutputStream.WriteAsync(Encoding.UTF8.GetBytes(line + "\n"));
+                context.Response.Close();
+            }
+        });
+
+        string id = Guid.NewGuid().ToString();
+        byte[] agent = JsonSerializer.SerializeToUtf8Bytes(new { id, type = "ollama", name = $"Approval test {id}", enabled = true, secret = "", endpoint = $"http://127.0.0.1:{providerPort}" });
+        Directory.CreateDirectory(Data.DIR_ARES_AGENTS);
+        string agentPath = Path.Combine(Data.DIR_ARES_AGENTS, $"{id}.json");
+        File.WriteAllBytes(agentPath, agent);
+
+        string revision = Convert.ToHexString(SHA256.HashData(agent));
+        string sessionId = Guid.NewGuid().ToString();
+        string owner = $"approval-test-{id}";
+        string[] permissions = ["ares:write", "network utilities:write"];
+        Auth.sessions[sessionId] = new Auth.Session {
+            access = new Auth.AccessControl { username = owner, authorization = permissions, accessPath = Auth.PopulateAccessPath(permissions) },
+            ip = IPAddress.Loopback,
+            sessionId = sessionId,
+            loginDate = DateTime.UtcNow.Ticks,
+            ttl = TimeSpan.FromHours(1).Ticks
+        };
+
+        string front = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "../../../../Protest/Front"));
+        Listener listener = new Listener("127.0.0.1", (ushort)appPort, front);
+        _ = listener.StartAsync();
+        List<string> conversations = new List<string>();
+
+        using HttpClient client = new HttpClient();
+        HttpRequestMessage Request(HttpMethod method, string path) {
+            HttpRequestMessage request = new HttpRequestMessage(method, $"http://127.0.0.1:{appPort}/{path}");
+            request.Headers.Add("Cookie", $"{Auth.SESSION_COOKIE}={sessionId}");
+            request.Headers.Add("Origin", $"http://127.0.0.1:{appPort}");
+            return request;
+        }
+
+        async Task<(StreamReader reader, string conversationId, string requestId)> Chat(bool autonomous) {
+            string conversationId = Guid.NewGuid().ToString(), requestId = Guid.NewGuid().ToString();
+            conversations.Add(conversationId);
+            HttpRequestMessage request = Request(HttpMethod.Post, $"ares/chat?id={id}");
+            request.Content = new StringContent(JsonSerializer.Serialize(new { model = "selected", revision, conversationId, requestId, text = "Look up 00:1A:2B:3C:4D:5E", autonomous }));
+            HttpResponseMessage response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead).WaitAsync(TimeSpan.FromSeconds(10));
+            return (new StreamReader(await response.Content.ReadAsStreamAsync()), conversationId, requestId);
+        }
+
+        static async Task<JsonElement> Next(StreamReader reader) =>
+            JsonDocument.Parse((await reader.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds(10)))!).RootElement;
+
+        try {
+            (StreamReader supervised, string conversationId, string requestId) = await Chat(false);
+            Assert.That((await Next(supervised)).GetProperty("type").GetString(), Is.EqualTo("accepted"));
+
+            JsonElement approval = await Next(supervised);
+            string call = approval.GetProperty("id").GetString()!;
+            Assert.Multiple(() => {
+                Assert.That(approval.GetProperty("type").GetString(), Is.EqualTo("approval"));
+                Assert.That(approval.GetProperty("name").GetString(), Is.EqualTo("mac_lookup"));
+                Assert.That(Ares.history.GetState(owner, conversationId).Pending.Approvals.Single().Id, Is.EqualTo(call), "a reload shows the call that waits");
+            });
+
+            using (HttpResponseMessage answered = await client.SendAsync(Request(HttpMethod.Post, $"ares/history/approve?id={conversationId}&requestId={requestId}&call={call}&allow=false"))) {
+                Assert.That(JsonDocument.Parse(await answered.Content.ReadAsStringAsync()).RootElement.GetProperty("answered").GetBoolean(), Is.True);
+            }
+
+            JsonElement denied = await Next(supervised);
+            Assert.Multiple(() => {
+                Assert.That(denied.GetProperty("type").GetString(), Is.EqualTo("tool"));
+                Assert.That(denied.GetProperty("id").GetString(), Is.EqualTo(call));
+                Assert.That(denied.GetProperty("result").GetString(), Does.Contain("\"denied\":true"));
+            });
+            Assert.That((await Next(supervised)).GetProperty("text").GetString(), Does.StartWith("Result: {\"error\""));
+            Assert.That((await Next(supervised)).GetProperty("type").GetString(), Is.EqualTo("done"));
+
+            (StreamReader autonomous, _, _) = await Chat(true);
+            Assert.That((await Next(autonomous)).GetProperty("type").GetString(), Is.EqualTo("accepted"));
+            JsonElement ran = await Next(autonomous);
+            Assert.Multiple(() => {
+                Assert.That(ran.GetProperty("type").GetString(), Is.EqualTo("tool"), "no approval asked");
+                Assert.That(ran.GetProperty("result").GetString(), Does.StartWith("[").And.Not.Contain("denied"));
+            });
+            Assert.That((await Next(autonomous)).GetProperty("type").GetString(), Is.EqualTo("delta"));
+            Assert.That((await Next(autonomous)).GetProperty("type").GetString(), Is.EqualTo("done"));
+        }
+        finally {
+            listener.Stop();
+            provider.Stop();
+            Auth.sessions.TryRemove(sessionId, out _);
+            File.Delete(agentPath);
+            foreach (string conversationId in conversations) {
+                if (!Ares.history.IsActive(owner, conversationId)) Ares.history.Delete(owner, conversationId);
+            }
+        }
+    }
+
     private static int FreePort() {
         using TcpListener listener = new TcpListener(IPAddress.Loopback, 0);
         listener.Start();

@@ -76,31 +76,38 @@ internal static partial class Arp {
         try {
             using FileStream arpFile = new FileStream("/proc/net/arp", FileMode.Open, FileAccess.Read);
             using StreamReader reader = new StreamReader(arpFile);
-
-            Regex regex = LinuxAddressRegex();
-
-            reader.ReadLine(); //skip header
-
-            while (!reader.EndOfStream) {
-                string line = reader.ReadLine();
-
-                if (String.IsNullOrWhiteSpace(line)) {
-                    continue;
-                }
-
-                Match match = regex.Match(line);
-                if (match.Success && match.Groups.Count == 3) {
-                    string mac = match.Groups[2].Value.Replace('-', ':');
-                    return mac;
-                }
-            }
-
-            return String.Empty;
+            return ReadLinuxArpEntry(reader, ip);
         }
         catch (Exception ex) {
             Logger.Error(ex);
             return String.Empty;
         }
+    }
+
+    //The table lists every cached neighbor, only the requested address counts.
+    //Incomplete entries, for hosts that did not answer, carry an all-zero address.
+    private static string ReadLinuxArpEntry(StreamReader reader, IPAddress ip) {
+        Regex regex = LinuxAddressRegex();
+
+        reader.ReadLine(); //skip header
+
+        while (!reader.EndOfStream) {
+            string line = reader.ReadLine();
+
+            if (String.IsNullOrWhiteSpace(line)) {
+                continue;
+            }
+
+            Match match = regex.Match(line);
+            if (!match.Success || !IPAddress.TryParse(match.Groups[1].Value, out IPAddress entry) || !entry.Equals(ip)) {
+                continue;
+            }
+
+            string mac = match.Groups[2].Value.Replace('-', ':');
+            if (mac != "00:00:00:00:00:00") return mac;
+        }
+
+        return String.Empty;
     }
 
 

@@ -4,6 +4,7 @@ using System.Management;
 using System.Net;
 using System.Runtime.Versioning;
 using System.Text;
+using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
 using Protest.Http;
@@ -481,6 +482,58 @@ internal static class Wmi {
         }
         catch {
             return null;
+        }
+    }
+
+    //Ares runs the same queries as the WMI client and reads the objects as JSON rows: the property names once,
+    //then the values of each object. Rows past maxRows are counted in total but left out.
+    internal static byte[] Query(Dictionary<string, string> parameters, int maxRows) {
+        if (parameters is null || !parameters.TryGetValue("target", out string host) || String.IsNullOrWhiteSpace(host)) {
+            return null;
+        }
+
+        if (!parameters.TryGetValue("namespace", out string @namespace) || String.IsNullOrWhiteSpace(@namespace)) {
+            @namespace = "cimv2";
+        }
+
+        if (!parameters.TryGetValue("query", out string query) || String.IsNullOrWhiteSpace(query)) {
+            return null;
+        }
+
+        ManagementScope scope = Scope(host.Trim(), @namespace.Trim());
+        if (scope is null) {
+            return JsonSerializer.SerializeToUtf8Bytes(new { error = $"Could not connect to WMI on {host.Trim()}" });
+        }
+
+        try {
+            using ManagementObjectSearcher searcher = new ManagementObjectSearcher(scope.Path.ToString(), query.Trim().ReplaceLineEndings(" "));
+            using ManagementObjectCollection moc = searcher.Get();
+
+            string[] columns = null;
+            List<string[]> rows = new List<string[]>();
+            int total = 0;
+
+            foreach (ManagementObject o in moc.Cast<ManagementObject>()) {
+                using (o) {
+                    total++;
+                    columns ??= o.Properties.Cast<PropertyData>().Select(p => p.Name).ToArray();
+                    if (rows.Count >= maxRows) continue;
+
+                    rows.Add(o.Properties.Cast<PropertyData>().Select(p => {
+                        try {
+                            return FormatProperty(p);
+                        }
+                        catch {
+                            return null;
+                        }
+                    }).ToArray());
+                }
+            }
+
+            return JsonSerializer.SerializeToUtf8Bytes(new { columns = columns ?? Array.Empty<string>(), rows, total });
+        }
+        catch (Exception ex) {
+            return JsonSerializer.SerializeToUtf8Bytes(new { error = ex.Message });
         }
     }
 
