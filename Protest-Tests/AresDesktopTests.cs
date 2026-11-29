@@ -1,0 +1,627 @@
+using System.Collections.Concurrent;
+using System.Net;
+using System.Net.Sockets;
+using System.Net.WebSockets;
+using System.Text;
+using System.Text.Json;
+using Protest.Http;
+using Protest.Protocols;
+
+namespace Protest.Tests;
+
+using Ares = global::Protest.Ares.Core;
+
+//A.R.E.S. sees and uses the remote desktops the user has open in their windows. The window sends the screenshot, the gateway
+//writes the input in each protocol's own messages, and coordinates are pixels of the newest screenshot.
+[NonParallelizable]
+public class AresDesktopTests {
+    private const string ANSWER = "{\"message\":{\"role\":\"assistant\",\"content\":\"Done.\"},\"done\":true}";
+
+    private HttpListener listener = null!;
+    private int port;
+    private bool backdoor;
+    private string sessionId = String.Empty;
+
+    [OneTimeSetUp]
+    public void StartListener() {
+        port = FreePort();
+        listener = new HttpListener();
+        listener.Prefixes.Add($"http://127.0.0.1:{port}/");
+        listener.Start();
+    }
+
+    [OneTimeTearDown]
+    public void StopListener() => listener.Close();
+
+    [SetUp]
+    public void Setup() {
+        backdoor = Configuration.backdoor;
+        Configuration.backdoor = false;
+        sessionId = $"unit-test-{Guid.NewGuid()}";
+    }
+
+    [TearDown]
+    public void TearDown() {
+        Configuration.backdoor = backdoor;
+        Auth.sessions.TryRemove(sessionId, out _);
+    }
+
+    //Keys are named, or a character in lower case. A + of its own is the key.
+    [Test]
+    public void KeysAreNamedOrCharacters() {
+        Assert.Multiple(() => {
+            Assert.That(RemoteDesktop.ParseKeys("ctrl+alt+delete"), Is.EqualTo(new[] { new[] { "ctrl", "alt", "delete" } }));
+            Assert.That(RemoteDesktop.ParseKeys("Win+R"), Is.EqualTo(new[] { new[] { "meta", "r" } }));
+            Assert.That(RemoteDesktop.ParseKeys(" tab tab  Return "), Is.EqualTo(new[] { new[] { "tab" }, new[] { "tab" }, new[] { "enter" } }));
+            Assert.That(RemoteDesktop.ParseKeys("ctrl++"), Is.EqualTo(new[] { new[] { "ctrl", "+" } }));
+            Assert.That(RemoteDesktop.ParseKeys("+"), Is.EqualTo(new[] { new[] { "+" } }));
+            Assert.That(RemoteDesktop.ParseKeys("cmd+shift+T"), Is.EqualTo(new[] { new[] { "meta", "shift", "t" } }));
+            Assert.That(RemoteDesktop.Character("é"), Is.EqualTo((int)'é'));
+            Assert.That(RemoteDesktop.Character("enter"), Is.Null);
+            Assert.Throws<ArgumentException>(() => RemoteDesktop.ParseKeys("hyper+a"));
+            Assert.Throws<ArgumentException>(() => RemoteDesktop.ParseKeys("ctrl+"));
+            Assert.Throws<ArgumentException>(() => RemoteDesktop.ParseKeys(" "));
+        });
+    }
+
+    //VNC input is RFB pointer and key events, which the gateway's own check counts as input.
+    [Test]
+    public void VncInputIsRfbEvents() {
+        static bool HasInput(byte[] message) => Vnc.ReadClientMessages(message, out bool input, out _) && input;
+
+        Assert.Multiple(() => {
+            Assert.That(Vnc.PointerEvent(0x01, 1920, 1080), Is.EqualTo(new byte[] { 5, 1, 0x07, 0x80, 0x04, 0x38 }));
+            Assert.That(Vnc.PointerEvent(0, -5, 70_000), Is.EqualTo(new byte[] { 5, 0, 0, 0, 0xFF, 0xFF }), "clamped");
+            Assert.That(Vnc.KeyEvent(true, 0xffe3), Is.EqualTo(new byte[] { 4, 1, 0, 0, 0, 0, 0xFF, 0xE3 }));
+            Assert.That(Vnc.Keysym("enter"), Is.EqualTo(0xff0d));
+            Assert.That(Vnc.Keysym("a"), Is.EqualTo((uint)'a'));
+            Assert.That(Vnc.Keysym("é"), Is.EqualTo((uint)'é'), "Latin-1 as it is");
+            Assert.That(Vnc.Keysym("€"), Is.EqualTo(0x0100_20ACu), "any other with the Unicode flag");
+            Assert.That(HasInput([.. Vnc.PointerEvent(0, 10, 10), .. Vnc.PointerEvent(1, 10, 10), .. Vnc.PointerEvent(0, 10, 10)]), Is.True);
+            Assert.That(HasInput([.. Vnc.KeyEvent(true, 0xff0d), .. Vnc.KeyEvent(false, 0xff0d)]), Is.True);
+            Assert.That(HasInput(Vnc.PointerEvent(0, 10, 10)), Is.False, "a move alone");
+        });
+    }
+
+    //RDP input is fast-path input PDUs, with a one or two byte length, which the gateway's own check counts as input.
+    [Test]
+    public void RdpInputIsFastPathEvents() {
+        byte[] move = Rdp.MouseEvent(0x0800, 300, 200);
+        byte[] down = Rdp.MouseEvent(0x9000, 300, 200);
+        byte[] click = Rdp.FastPathInput([move, down, Rdp.MouseEvent(0x1000, 300, 200)]);
+        byte[] text = Rdp.FastPathInput(Enumerable.Repeat(Rdp.UnicodeEvent('x', false), 15).ToArray());
+        byte[] large = Rdp.FastPathInput([new byte[100], new byte[100]]);
+
+        Assert.Multiple(() => {
+            Assert.That(move, Is.EqualTo(new byte[] { 0x20, 0x00, 0x08, 0x2C, 0x01, 0xC8, 0x00 }));
+            Assert.That(click[0], Is.EqualTo(3 << 2), "fast-path, three events, not encrypted");
+            Assert.That(click[1], Is.EqualTo(click.Length));
+            Assert.That(text[0], Is.EqualTo(15 << 2));
+            Assert.That(text[1], Is.EqualTo(2 + 15 * 3));
+            Assert.That(large[1] & 0x80, Is.EqualTo(0x80), "a two byte length past 127");
+            Assert.That((large[1] & 0x7f) << 8 | large[2], Is.EqualTo(large.Length));
+            Assert.That(Rdp.ScancodeEvent(0x53, true, true), Is.EqualTo(new byte[] { 0x03, 0x53 }), "released and extended");
+            Assert.That(Rdp.UnicodeEvent('€', false), Is.EqualTo(new byte[] { 0x80, 0xAC, 0x20 }));
+            Assert.That(Rdp.WheelFlags(false, false), Is.EqualTo(0x0200 | 120), "up");
+            Assert.That(Rdp.WheelFlags(false, true), Is.EqualTo(0x0200 | 0x0100 | 0x88), "down, -120 in nine bits");
+            Assert.That(Rdp.WheelFlags(true, false), Is.EqualTo(0x0400 | 120), "right");
+            Assert.That(Rdp.Scancode("meta"), Is.EqualTo(((byte)0x5B, true)));
+            Assert.Throws<ArgumentException>(() => Rdp.Scancode("é"));
+            Assert.That(Rdp.FastPathInputs(Enumerable.Repeat(move, 16)), Has.Length.EqualTo(2), "fifteen events a PDU");
+            Assert.That(Rdp.HasUserInput(click), Is.True);
+            Assert.That(Rdp.HasUserInput(Rdp.FastPathInput([Rdp.ScancodeEvent(0x1C, false, false)])), Is.True);
+            Assert.That(Rdp.HasUserInput(Rdp.FastPathInput([move])), Is.False, "a move alone");
+        });
+    }
+
+    //RustDesk input is mouse and key event messages, which the gateway's filter lets through as the window's.
+    [Test]
+    public void RustDeskInputPassesTheGatewaysFilter() {
+        static (int field, Dictionary<int, List<ulong>> values, string text) Read(byte[] message) {
+            RustDesk.ProtoReader reader = new RustDesk.ProtoReader(message);
+            reader.Next();
+            int field = reader.Field;
+            Dictionary<int, List<ulong>> values = new Dictionary<int, List<ulong>>();
+            string text = String.Empty;
+            RustDesk.ProtoReader inner = reader.Nested();
+            while (inner.Next()) {
+                if (inner.WireType == 2) text = inner.String();
+                else (values.TryGetValue(inner.Field, out List<ulong>? list) ? list : values[inner.Field] = new List<ulong>()).Add(inner.Value);
+            }
+            return (field, values, text);
+        }
+
+        byte[] press = RustDesk.MouseEvent(1 << 3 | 1, 2880, -20);
+        byte[] copy = RustDesk.KeyPress("c", [4]);
+        byte[] enter = RustDesk.KeyPress("enter", []);
+        byte[] typed = RustDesk.KeySequence("hello");
+
+        Assert.Multiple(() => {
+            Assert.That(Read(press).field, Is.EqualTo(RustDesk.MOUSE_EVENT));
+            Assert.That(Read(press).values[1], Is.EqualTo(new ulong[] { 9 }), "left button down");
+            Assert.That(Read(press).values[2], Is.EqualTo(new ulong[] { 5760 }), "zigzag x");
+            Assert.That(Read(press).values[3], Is.EqualTo(new ulong[] { 39 }), "zigzag -20");
+            Assert.That(Read(copy).values[4], Is.EqualTo(new ulong[] { 'c' }), "a character as its code point");
+            Assert.That(Read(copy).values[8], Is.EqualTo(new ulong[] { 4 }), "with ctrl held");
+            Assert.That(Read(copy).values[2], Is.EqualTo(new ulong[] { 1 }), "pressed");
+            Assert.That(Read(enter).values[3], Is.EqualTo(new ulong[] { 27 }), "a named key as its control key");
+            Assert.That(Read(typed).text, Is.EqualTo("hello"));
+            Assert.That(Read(RustDesk.CtrlAltDel()).values[3], Is.EqualTo(new ulong[] { 100 }));
+            Assert.Throws<ArgumentException>(() => RustDesk.KeyPress("hyper", []));
+
+            foreach (byte[] message in new[] { press, copy, enter, typed }) {
+                Assert.That(RustDesk.IsAllowedClientMessage(message, out bool interaction), Is.True);
+                Assert.That(interaction, Is.True);
+            }
+            Assert.That(RustDesk.IsAllowedClientMessage(RustDesk.MouseEvent(0, 10, 10), out bool moved), Is.True);
+            Assert.That(moved, Is.False, "a move alone");
+        });
+    }
+
+    [Test]
+    public void ImagesHaveTheirSize() {
+        Assert.Multiple(() => {
+            Assert.That(Ares.ImageSize(new Ares.Frame("image/png", Png(1280, 720))), Is.EqualTo((1280, 720)));
+            Assert.That(Ares.ImageSize(new Ares.Frame("image/jpeg", Jpeg(640, 480))), Is.EqualTo((640, 480)));
+            Assert.That(Ares.ImageSize(new Ares.Frame("image/jpeg", [0xFF, 0xD8, 0xFF, 0xD9])), Is.Null);
+        });
+    }
+
+    //The window answers a request for its screen, and says when it is in view only, which stops the input.
+    [Test]
+    public async Task ScreenshotsComeFromTheWindow() {
+        await using Desktop desktop = await Desktop.OpenAsync(sessionId, 1920, 0, 1920, 1080, 1280, 720);
+
+        RemoteDesktop.Screenshot screen = await desktop.Session.ScreenshotAsync(CancellationToken.None);
+        desktop.Session.OnWindowMessage("{\"ares\":\"viewOnly\",\"viewOnly\":true}"u8);
+        InvalidOperationException? viewOnly = Assert.ThrowsAsync<InvalidOperationException>(() => desktop.Session.LeftClickAsync(10, 10, CancellationToken.None));
+        desktop.Session.OnWindowMessage("{\"ares\":\"viewOnly\",\"viewOnly\":false}"u8);
+        await desktop.Session.LeftClickAsync(10, 10, CancellationToken.None);
+
+        desktop.Error = "The window shows no picture yet.";
+        InvalidOperationException? none = Assert.ThrowsAsync<InvalidOperationException>(() => desktop.Session.ScreenshotAsync(CancellationToken.None));
+
+        Assert.Multiple(() => {
+            Assert.That(desktop.Requests[0], Is.EqualTo("{\"ares\":\"screenshot\",\"id\":1}"));
+            Assert.That(screen, Is.EqualTo(new RemoteDesktop.Screenshot(desktop.Image, 1920, 0, 1920, 1080)));
+            Assert.That(viewOnly?.Message, Does.Contain("view only"));
+            Assert.That(desktop.Session.Written, Is.EqualTo(new[] { "move 10,10", "left 10,10 x1" }));
+            Assert.That(desktop.Session.Interactions, Is.EqualTo(1));
+            Assert.That(none?.Message, Is.EqualTo("The window shows no picture yet."));
+        });
+    }
+
+    //x and y are pixels of the newest screenshot, which shows a part of the host's screen: here the second of two screens, halved.
+    //Each call returns a screenshot, and only the newest one goes to the model.
+    [Test]
+    public async Task CoordinatesArePixelsOfTheNewestScreenshot() {
+        SignIn(Auth.PopulateAccessPath(["ares:write", "rdp:write"]));
+        await using Desktop desktop = await Desktop.OpenAsync(sessionId, 1920, 0, 1920, 1080, 960, 540);
+
+        List<JsonDocument> payloads = await ChatAsync("ollama", null,
+            Call("ollama", new { action = "left_click", x = 100, y = 100 }),
+            Call("ollama", new { action = "screenshot" }),
+            Call("ollama", new { action = "double_click", x = 480, y = 270, wait = 0 }),
+            Call("ollama", new { action = "scroll", direction = "down", wait = 0 }),
+            Call("ollama", new { action = "keys", keys = "ctrl+a delete", wait = 0 }),
+            Call("ollama", new { action = "type", text = "hello\nworld", wait = 0 }),
+            ANSWER);
+
+        string[] results = ToolResults(payloads[^1]);
+        static string? Done(string result) => JsonDocument.Parse(result).RootElement.GetProperty("done").GetString();
+        JsonElement[] screenshots = payloads[^1].RootElement.GetProperty("messages").EnumerateArray().Where(message => message.TryGetProperty("images", out _)).ToArray();
+
+        Assert.Multiple(() => {
+            Assert.That(results[0], Does.Contain("Take a screenshot first"));
+            Assert.That(results[1], Is.EqualTo("{\"session\":\"" + desktop.Session.Id + "\",\"done\":null,\"screenshot\":{\"width\":960,\"height\":540}}"));
+            Assert.That(results.Skip(2).Select(Done), Is.EqualTo(new[] {
+                "Double-clicked at 480, 270",
+                "Scrolled down 3 at 480, 270", //the middle of the screen
+                "Pressed ctrl+a delete",
+                "Typed 11 characters"
+            }));
+            Assert.That(desktop.Session.Written, Is.EqualTo(new[] {
+                "move 2880,540", "left 2880,540 x2",
+                "scroll 2880,540 0,3",
+                "keys ctrl+a", "keys delete",
+                "text hello\nworld"
+            }));
+            Assert.That(screenshots, Has.Length.EqualTo(1), "only the newest");
+            Assert.That(screenshots[0].GetProperty("images")[0].GetString(), Is.EqualTo(Convert.ToBase64String(Png(960, 540))));
+            Assert.That(payloads[^1].RootElement.GetProperty("messages").EnumerateArray().Count(message => message.TryGetProperty("content", out JsonElement content) && content.GetString() == "[An earlier screenshot, left out]"), Is.EqualTo(4));
+            Assert.That(ToolDescription(payloads[1], "remote_desktop"), Does.EndWith($"Open remote desktops, by session id: {desktop.Session.Id} (RDP, 10.0.0.5:3389)."));
+        });
+    }
+
+    //Anthropic takes a screenshot in its tool result, other providers in a user message after the results.
+    [TestCase("anthropic")]
+    [TestCase("openai")]
+    public async Task ScreenshotsGoWithTheResultsInEachProvidersFormat(string type) {
+        SignIn(Auth.PopulateAccessPath(["ares:write", "rdp:write"]));
+        await using Desktop desktop = await Desktop.OpenAsync(sessionId, 0, 0, 1920, 1080, 1280, 720);
+
+        List<JsonDocument> payloads = await ChatAsync(type, null, Call(type, new { action = "screenshot" }), type == "anthropic"
+            ? "{\"content\":[{\"type\":\"text\",\"text\":\"Done.\"}]}"
+            : "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"Done.\"}}]}");
+
+        JsonElement messages = payloads[1].RootElement.GetProperty("messages");
+        JsonElement last = messages[messages.GetArrayLength() - 1];
+        string base64 = Convert.ToBase64String(Png(1280, 720));
+
+        Assert.Multiple(() => {
+            if (type == "anthropic") {
+                JsonElement content = last.GetProperty("content")[0].GetProperty("content");
+                Assert.That(last.GetProperty("content")[0].GetProperty("type").GetString(), Is.EqualTo("tool_result"));
+                Assert.That(content[0].GetProperty("text").GetString(), Does.Contain("\"width\":1280"));
+                Assert.That(content[1].GetProperty("source").GetProperty("data").GetString(), Is.EqualTo(base64));
+            }
+            else {
+                Assert.That(messages[messages.GetArrayLength() - 2].GetProperty("role").GetString(), Is.EqualTo("tool"));
+                Assert.That(last.GetProperty("role").GetString(), Is.EqualTo("user"));
+                Assert.That(last.GetProperty("content")[1].GetProperty("image_url").GetProperty("url").GetString(), Is.EqualTo($"data:image/png;base64,{base64}"));
+            }
+        });
+    }
+
+    //Supervised, input waits for the user and a screenshot does not. Input the session can not take is refused before it is asked.
+    [Test]
+    public async Task SupervisedInputIsAskedFirst() {
+        SignIn(Auth.PopulateAccessPath(["ares:write", "rdp:write"]));
+        await using Desktop desktop = await Desktop.OpenAsync(sessionId, 0, 0, 1920, 1080, 1920, 1080);
+
+        List<string> asked = new List<string>();
+        Task<bool?[]> Approve(Ares.ToolApproval[] approvals) {
+            asked.AddRange(approvals.Select(approval => approval.Arguments));
+            return Task.FromResult(approvals.Select(_ => (bool?)false).ToArray());
+        }
+
+        await ChatAsync("ollama", Approve, Call("ollama", new { action = "screenshot" }), Call("ollama", new { action = "left_click", x = 5, y = 5 }), ANSWER);
+        desktop.Session.Refused = "The session is still connecting.";
+        List<JsonDocument> payloads = await ChatAsync("ollama", Approve, Call("ollama", new { action = "left_click", x = 5, y = 5 }), ANSWER);
+
+        Assert.Multiple(() => {
+            Assert.That(asked, Is.EqualTo(new[] { "{\"action\":\"left_click\",\"x\":5,\"y\":5}" }));
+            Assert.That(desktop.Session.Written, Is.Empty, "denied");
+            Assert.That(ToolResults(payloads[^1])[0], Does.Contain("The session is still connecting."));
+        });
+    }
+
+    //Only the user's sessions, of the protocols they can use, and only for models that see.
+    [Test]
+    public async Task DesktopsAreTheUsersAndNeedVision() {
+        SignIn(Auth.PopulateAccessPath(["ares:write", "vnc:write"]));
+        await using Desktop desktop = await Desktop.OpenAsync(sessionId, 0, 0, 1920, 1080, 1920, 1080); //an RDP session
+        await using Desktop other = await Desktop.OpenAsync("someone-else", 0, 0, 1920, 1080, 1920, 1080);
+
+        List<JsonDocument> seeing = await ChatAsync("ollama", null, Call("ollama", new { action = "screenshot", session = desktop.Session.Id }), ANSWER);
+        List<JsonDocument> blind = await ChatAsync("ollama", null, false, ANSWER);
+
+        SignIn(Auth.PopulateAccessPath(["ares:write", "rdp:write"]));
+        List<JsonDocument> others = await ChatAsync("ollama", null, Call("ollama", new { action = "screenshot", session = other.Session.Id }), ANSWER);
+
+        Assert.Multiple(() => {
+            Assert.That(OfferedTools(seeing[0]), Is.EqualTo(new[] { "load_remote_access" }));
+            Assert.That(seeing[0].RootElement.GetProperty("tools")[0].GetProperty("function").GetProperty("description").GetString(),
+                Does.Contain("callable: remote_desktop. remote_desktop opens a device's RDP, VNC or RustDesk desktop, and sees and uses it"), "a model knows to load it for a desktop");
+            Assert.That(ToolResults(seeing[^1])[0], Does.Contain("No remote desktop is open"), "an RDP session, to a user of VNC");
+            Assert.That(OfferedTools(blind[0]), Is.Empty);
+            Assert.That(ToolResults(others[^1])[0], Does.Contain("No open remote desktop has this id").And.Contain(desktop.Session.Id).And.Not.Contain(other.Session.Id));
+            Assert.That(desktop.Requests, Is.Empty);
+            Assert.That(other.Requests, Is.Empty);
+        });
+    }
+
+    //Opening a device's desktop is put to the user first. Their A.R.E.S. window is told what to open, as the device's page would:
+    //its address, its RDP port and its saved credential, never a password, and the call gets the session of the window that names its request.
+    [Test]
+    public async Task OpenedWindowsAreTheDevicesAfterApproval() {
+        using Devices devices = new Devices();
+        devices.Add("pc1", ("name", "pc-1"), ("ip", "10.0.0.7; 10.0.1.7"), ("ports", "445; 3389"), ("credentials", "6c2f1a4e-9d3b-4f7a-8e21-3b5c7d9e1f20"));
+        devices.Add("mac1", ("name", "mac-1"), ("hostname", "mac-1.local"), ("ports", "5900"), ("vnc password", "s3cret"));
+        SignIn(Auth.PopulateAccessPath(["ares:write", "rdp:write", "vnc:write", "devices:read", "vault:read"]));
+
+        List<string> asked = new List<string>();
+        Task<bool?[]> Approve(Ares.ToolApproval[] approvals) {
+            asked.AddRange(approvals.Select(approval => approval.Arguments));
+            return Task.FromResult(approvals.Select(_ => (bool?)true).ToArray());
+        }
+
+        //the browser opens the window, which connects naming the request
+        List<string> events = new List<string>();
+        ConcurrentBag<Desktop> opened = new ConcurrentBag<Desktop>();
+        Task Notify(object value) {
+            string json = JsonSerializer.Serialize(value);
+            events.Add(json);
+            using JsonDocument doc = JsonDocument.Parse(json);
+            string request = doc.RootElement.GetProperty("request").GetString()!;
+            string file = doc.RootElement.GetProperty("file").GetString()!;
+            _ = Task.Run(async () => opened.Add(await Desktop.OpenAsync(sessionId, 0, 0, 1920, 1080, 1280, 720, file, request)));
+            return Task.CompletedTask;
+        }
+
+        try {
+            List<JsonDocument> payloads = await ChatAsync("ollama", Approve, true, Notify, Call("ollama", new { action = "open", device = "pc-1" }), Call("ollama", new { action = "open", device = "mac-1" }), ANSWER);
+            string[] results = ToolResults(payloads[^1]);
+            Desktop[] windows = opened.ToArray();
+
+            using JsonDocument rdp = JsonDocument.Parse(events[0]);
+            using JsonDocument vnc = JsonDocument.Parse(events[1]);
+            using JsonDocument first = JsonDocument.Parse(results[0]);
+
+            Assert.Multiple(() => {
+                Assert.That(asked, Is.EqualTo(new[] { "{\"action\":\"open\",\"device\":\"pc-1\"}", "{\"action\":\"open\",\"device\":\"mac-1\"}" }));
+                Assert.That(rdp.RootElement.GetProperty("type").GetString(), Is.EqualTo("desktop"));
+                Assert.That(rdp.RootElement.GetProperty("kind").GetString(), Is.EqualTo("rdp"));
+                Assert.That(rdp.RootElement.GetProperty("host").GetString(), Is.EqualTo("10.0.0.7"));
+                Assert.That(rdp.RootElement.GetProperty("port").GetInt32(), Is.EqualTo(3389));
+                Assert.That(rdp.RootElement.GetProperty("credential").GetString(), Is.EqualTo("6c2f1a4e-9d3b-4f7a-8e21-3b5c7d9e1f20"));
+                Assert.That(vnc.RootElement.GetProperty("kind").GetString(), Is.EqualTo("vnc"));
+                Assert.That(vnc.RootElement.GetProperty("host").GetString(), Is.EqualTo("mac-1.local"));
+                Assert.That(vnc.RootElement.GetProperty("passwordAttribute").GetString(), Is.EqualTo("vnc password"), "the window reads it like the device's page");
+                Assert.That(events[1], Does.Not.Contain("s3cret"));
+                Assert.That(first.RootElement.GetProperty("done").GetString(), Is.EqualTo("Opened RDP 10.0.0.7:3389"));
+                Assert.That(first.RootElement.GetProperty("screenshot").GetProperty("width").GetInt32(), Is.EqualTo(1280));
+                Assert.That(windows.Select(window => window.Session.Id), Does.Contain(first.RootElement.GetProperty("session").GetString()));
+                Assert.That(windows.Sum(window => window.Requests.Count), Is.EqualTo(2), "a screenshot each");
+            });
+        }
+        finally {
+            foreach (Desktop window in opened) await window.DisposeAsync();
+        }
+    }
+
+    //A desktop of the device that is open already is used again, without a new window.
+    [Test]
+    public async Task OpeningUsesTheDevicesOpenDesktop() {
+        using Devices devices = new Devices();
+        devices.Add("pc1", ("name", "pc-1"), ("ip", "10.0.0.7"), ("ports", "3389"));
+        SignIn(Auth.PopulateAccessPath(["ares:write", "rdp:write", "devices:read"]));
+        await using Desktop desktop = await Desktop.OpenAsync(sessionId, 0, 0, 1920, 1080, 1280, 720, "pc1");
+
+        int notified = 0;
+        List<JsonDocument> payloads = await ChatAsync("ollama", null, true, _ => { notified++; return Task.CompletedTask; }, Call("ollama", new { action = "open", device = "pc-1" }), ANSWER);
+        using JsonDocument result = JsonDocument.Parse(ToolResults(payloads[^1])[0]);
+
+        Assert.Multiple(() => {
+            Assert.That(notified, Is.Zero);
+            Assert.That(result.RootElement.GetProperty("session").GetString(), Is.EqualTo(desktop.Session.Id));
+            Assert.That(result.RootElement.GetProperty("done").GetString(), Is.EqualTo("RDP 10.0.0.7:3389 was open already"));
+        });
+    }
+
+    //What can not be opened is refused before it is put to the user.
+    [TestCase("{\"action\":\"open\",\"device\":\"both\"}", "has more than one remote desktop: rdp, vnc. Give the protocol.")]
+    [TestCase("{\"action\":\"open\",\"device\":\"none\"}", "lists no RDP, VNC or RustDesk port")]
+    [TestCase("{\"action\":\"open\",\"device\":\"no-such-device\"}", "No device in the devices database matches no-such-device")]
+    [TestCase("{\"action\":\"open\",\"device\":\"two-logins\"}", "has more than one saved credential for RDP")]
+    [TestCase("{\"action\":\"open\",\"host\":\"10.0.0.9\"}", "Give the protocol: rdp, vnc or rustdesk.")]
+    [TestCase("{\"action\":\"open\",\"host\":\"10.0.0.9\",\"protocol\":\"rustdesk\"}", "You are not authorized to use RustDesk.")]
+    [TestCase("{\"action\":\"open\"}", "Give a device, or a host.")]
+    public async Task OpeningNeedsOneDesktop(string arguments, string error) {
+        using Devices devices = new Devices();
+        devices.Add("both", ("name", "both"), ("ip", "10.0.0.8"), ("ports", "3389;5900"));
+        devices.Add("none", ("name", "none"), ("ip", "10.0.0.10"), ("ports", "22"));
+        devices.Add("two-logins", ("name", "two-logins"), ("ip", "10.0.0.11"), ("ports", "3389"), ("credentials", "6c2f1a4e-9d3b-4f7a-8e21-3b5c7d9e1f20;0b9d2c1a-3e4f-4a5b-8c7d-6e5f4a3b2c1d"));
+        SignIn(Auth.PopulateAccessPath(["ares:write", "rdp:write", "vnc:write", "devices:read", "vault:read"]));
+
+        int asked = 0, notified = 0;
+        Task<bool?[]> Approve(Ares.ToolApproval[] approvals) {
+            asked += approvals.Length;
+            return Task.FromResult(approvals.Select(_ => (bool?)true).ToArray());
+        }
+
+        string call = $"{{\"message\":{{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{{\"function\":{{\"name\":\"remote_desktop\",\"arguments\":{arguments}}}}}]}},\"done\":true}}";
+        List<JsonDocument> payloads = await ChatAsync("ollama", Approve, true, _ => { notified++; return Task.CompletedTask; }, call, ANSWER);
+
+        Assert.Multiple(() => {
+            Assert.That(ToolResults(payloads[^1])[0], Does.Contain(error));
+            Assert.That(asked, Is.Zero);
+            Assert.That(notified, Is.Zero);
+        });
+    }
+
+    //A devices database for a test, in place of the server's.
+    private sealed class Devices : IDisposable {
+        private readonly Database? previous = DatabaseInstances.devices;
+        private readonly DirectoryInfo directory = Directory.CreateTempSubdirectory("ares-desktop-devices-");
+        private readonly Database devices;
+
+        public Devices() {
+            devices = new Database("device", directory.FullName);
+            DatabaseInstances.devices = devices;
+        }
+
+        public void Add(string file, params (string name, string value)[] attributes) =>
+            devices.dictionary[file] = new Database.Entry {
+                filename   = file,
+                attributes = new ConcurrentDictionary<string, Database.Attribute>(attributes.Select(attribute => KeyValuePair.Create(attribute.name, new Database.Attribute { value = attribute.value }))),
+                mutex      = new Lock()
+            };
+
+        public void Dispose() {
+            DatabaseInstances.devices = previous;
+            directory.Delete(true);
+        }
+    }
+
+    //A session for the tests: what it writes is described, and its window answers with an image of the given size, which shows the
+    //host's screen at x, y, of width by height.
+    private sealed class Desktop : IAsyncDisposable {
+        private readonly TcpClient server, client;
+        private readonly WebSocket window;
+        private readonly CancellationTokenSource stop = new CancellationTokenSource();
+        private readonly Task answering;
+        private readonly int x, y, width, height;
+
+        public readonly FakeSession Session;
+        public readonly string Image;
+        public readonly List<string> Requests = new List<string>();
+        public volatile string? Error;
+
+        private Desktop(TcpClient server, TcpClient client, string owner, int x, int y, int width, int height, int imageWidth, int imageHeight, string? device, string? request) {
+            this.server = server;
+            this.client = client;
+            (this.x, this.y, this.width, this.height) = (x, y, width, height);
+            Image = $"data:image/png;base64,{Convert.ToBase64String(Png(imageWidth, imageHeight))}";
+
+            Session = new FakeSession(owner, WebSocket.CreateFromStream(server.GetStream(), new WebSocketCreationOptions { IsServer = true })) { Device = device, Request = request };
+            window = WebSocket.CreateFromStream(client.GetStream(), new WebSocketCreationOptions { IsServer = false });
+            RemoteDesktop.Open(Session);
+            answering = Task.Run(AnswerAsync);
+        }
+
+        public static async Task<Desktop> OpenAsync(string owner, int x, int y, int width, int height, int imageWidth, int imageHeight, string? device = null, string? request = null) {
+            using TcpListener listener = new TcpListener(IPAddress.Loopback, 0);
+            listener.Start();
+            TcpClient client = new TcpClient();
+            await client.ConnectAsync(IPAddress.Loopback, ((IPEndPoint)listener.LocalEndpoint).Port);
+            return new Desktop(await listener.AcceptTcpClientAsync(), client, owner, x, y, width, height, imageWidth, imageHeight, device, request);
+        }
+
+        //the gateway hands the window's answer to the session
+        private async Task AnswerAsync() {
+            byte[] buffer = new byte[4096];
+            try {
+                while (!stop.IsCancellationRequested) {
+                    WebSocketReceiveResult received = await window.ReceiveAsync(buffer, stop.Token);
+                    if (received.MessageType == WebSocketMessageType.Close) return;
+
+                    string text = Encoding.UTF8.GetString(buffer, 0, received.Count);
+                    lock (Requests) Requests.Add(text);
+                    int id = JsonDocument.Parse(text).RootElement.GetProperty("id").GetInt32();
+
+                    Session.OnWindowMessage(JsonSerializer.SerializeToUtf8Bytes(Error is string error
+                        ? (object)new { ares = "screenshot", id, error }
+                        : new { ares = "screenshot", id, image = Image, x, y, width, height }));
+                }
+            }
+            catch (Exception ex) when (ex is OperationCanceledException or WebSocketException) { }
+        }
+
+        public async ValueTask DisposeAsync() {
+            RemoteDesktop.Close(Session);
+            stop.Cancel();
+            await answering;
+            server.Dispose();
+            client.Dispose();
+        }
+    }
+
+    private sealed class FakeSession(string owner, WebSocket ws) : RemoteDesktop.Session("rdp", owner, "10.0.0.5:3389", ws) {
+        public readonly List<string> Written = new List<string>();
+        public int Interactions;
+        public volatile string? Refused;
+
+        protected override string? Refusal => Refused;
+
+        private static byte[][] Describe(string text) => [Encoding.UTF8.GetBytes(text)];
+
+        protected override byte[][] Move(int x, int y) => Describe($"move {x},{y}");
+        protected override byte[][] Click(int x, int y, RemoteDesktop.Button button, int count) => [.. Move(x, y), .. Describe($"{button.ToString().ToLowerInvariant()} {x},{y} x{count}")];
+        protected override byte[][] Scroll(int x, int y, int horizontal, int vertical) => Describe($"scroll {x},{y} {horizontal},{vertical}");
+        protected override byte[][] Keys(string[] combination) => Describe($"keys {String.Join("+", combination)}");
+        protected override byte[][] Text(string text) => Describe($"text {text}");
+
+        protected override Task WriteAsync(byte[][] messages, CancellationToken token) {
+            lock (Written) Written.AddRange(messages.Select(message => Encoding.UTF8.GetString(message)));
+            return Task.CompletedTask;
+        }
+
+        protected override void Interacted() => Interactions++;
+    }
+
+    //The signature and the IHDR of a PNG image.
+    private static byte[] Png(int width, int height) => [
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 13, (byte)'I', (byte)'H', (byte)'D', (byte)'R',
+        (byte)(width >> 24), (byte)(width >> 16), (byte)(width >> 8), (byte)width,
+        (byte)(height >> 24), (byte)(height >> 16), (byte)(height >> 8), (byte)height,
+        8, 2, 0, 0, 0
+    ];
+
+    //SOI, an APP0 segment, then a baseline start of frame.
+    private static byte[] Jpeg(int width, int height) => [
+        0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x04, 0x4A, 0x46,
+        0xFF, 0xC0, 0x00, 0x11, 0x08, (byte)(height >> 8), (byte)height, (byte)(width >> 8), (byte)width, 0x03
+    ];
+
+    private void SignIn(HashSet<string> accessPath) {
+        Auth.sessions[sessionId] = new Auth.Session {
+            access    = new Auth.AccessControl { username = sessionId, authorization = [], accessPath = accessPath },
+            ip        = IPAddress.Loopback,
+            sessionId = sessionId,
+            guid      = Guid.NewGuid(),
+            loginDate = DateTime.UtcNow.Ticks,
+            ttl       = TimeSpan.TicksPerHour
+        };
+    }
+
+    private Task<List<JsonDocument>> ChatAsync(string type, Func<Ares.ToolApproval[], Task<bool?[]>>? approve, params string[] replies) => ChatAsync(type, approve, true, null, replies);
+
+    private Task<List<JsonDocument>> ChatAsync(string type, Func<Ares.ToolApproval[], Task<bool?[]>>? approve, bool vision, params string[] replies) => ChatAsync(type, approve, vision, null, replies);
+
+    //Sends a chat request with the session cookie, and answers each provider request with the next reply.
+    //notify takes what the call tells the user's A.R.E.S. window.
+    private async Task<List<JsonDocument>> ChatAsync(string type, Func<Ares.ToolApproval[], Task<bool?[]>>? approve, bool vision, Func<object, Task>? notify, params string[] replies) {
+        using HttpClient browser = new HttpClient();
+        using HttpRequestMessage chat = new HttpRequestMessage(HttpMethod.Get, $"http://127.0.0.1:{port}/ares/chat");
+        chat.Headers.Add("Cookie", $"{Auth.SESSION_COOKIE}={sessionId}");
+        Task<HttpResponseMessage> response = browser.SendAsync(chat);
+        HttpListenerContext ctx = await listener.GetContextAsync();
+
+        List<JsonDocument> payloads = new List<JsonDocument>();
+        Queue<string> pending = new Queue<string>(replies);
+        using HttpClient provider = new HttpClient(new ProviderHandler(body => {
+            payloads.Add(JsonDocument.Parse(body));
+            return pending.Dequeue();
+        }));
+
+        try {
+            await Ares.FetchReplyAsync(type, "test-key", "test-model", [new("user", "Open the settings")], provider, endpoint: "http://127.0.0.1:11434", ctx: ctx, approve: approve, vision: vision, notify: notify);
+            return payloads;
+        }
+        finally {
+            ctx.Response.Close();
+            (await response).Dispose();
+        }
+    }
+
+    private static int callCount;
+
+    //A call to remote_desktop in the provider's format.
+    private static string Call(string type, object arguments) {
+        string json = JsonSerializer.Serialize(arguments);
+        string id = $"call_{Interlocked.Increment(ref callCount)}";
+        return type switch {
+            "anthropic" => $"{{\"content\":[{{\"type\":\"tool_use\",\"id\":\"{id}\",\"name\":\"remote_desktop\",\"input\":{json}}}]}}",
+            "openai"    => $"{{\"choices\":[{{\"message\":{{\"role\":\"assistant\",\"content\":null,\"tool_calls\":[{{\"id\":\"{id}\",\"type\":\"function\",\"function\":{{\"name\":\"remote_desktop\",\"arguments\":{JsonSerializer.Serialize(json)}}}}}]}}}}]}}",
+            _           => $"{{\"message\":{{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{{\"function\":{{\"name\":\"remote_desktop\",\"arguments\":{json}}}}}]}},\"done\":true}}"
+        };
+    }
+
+    private static string[] OfferedTools(JsonDocument payload) =>
+        payload.RootElement.TryGetProperty("tools", out JsonElement tools)
+            ? tools.EnumerateArray().Select(tool => tool.GetProperty("function").GetProperty("name").GetString()!).ToArray()
+            : [];
+
+    private static string ToolDescription(JsonDocument payload, string name) => payload.RootElement.GetProperty("tools").EnumerateArray()
+        .First(tool => tool.GetProperty("function").GetProperty("name").GetString() == name)
+        .GetProperty("function").GetProperty("description").GetString()!;
+
+    private static string[] ToolResults(JsonDocument payload) =>
+        payload.RootElement.GetProperty("messages").EnumerateArray()
+            .Where(message => message.GetProperty("role").GetString() == "tool")
+            .Select(message => message.GetProperty("content").GetString()!).ToArray();
+
+    private static int FreePort() {
+        using TcpListener probe = new TcpListener(IPAddress.Loopback, 0);
+        probe.Start();
+        return ((IPEndPoint)probe.LocalEndpoint).Port;
+    }
+
+    private sealed class ProviderHandler(Func<string, string> respond) : HttpMessageHandler {
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken) {
+            string body = await request.Content!.ReadAsStringAsync(cancellationToken);
+            return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(body.Length == 0 ? "" : respond(body), Encoding.UTF8) };
+        }
+    }
+}

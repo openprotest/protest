@@ -591,6 +591,7 @@ class RustDesk extends Window {
 
 		const credential = via === "host" ? this.args.credential : null; //by ID the password is typed
 		if (credential) query.set("credential", credential);
+		if (this.args.ares) query.set("ares", this.args.ares); //the A.R.E.S. call that opened this window
 
 		let socket;
 		try {
@@ -647,6 +648,7 @@ class RustDesk extends Window {
 	//what a session holds goes with it, the last frame stays on the canvas
 	EndSession() {
 		this.ReleaseKeys();
+		this.SetAresControl(false);
 		this.CloseDecoder();
 		this.CloseLoginDialog();
 
@@ -695,6 +697,11 @@ class RustDesk extends Window {
 
 		if (message.sessionRecording === true) {
 			this.sessionRecording = true;
+			return;
+		}
+
+		if (message.ares === "screenshot") {
+			this.AnswerAresScreenshot(message.id);
 			return;
 		}
 
@@ -780,6 +787,7 @@ class RustDesk extends Window {
 		this.SetTitle(`RustDesk - ${this.args.host}`);
 		this.connectButton.disabled = true;
 		if (this.sessionRecording) this.ShowToast("This session is being recorded");
+		if (this.viewOnly) Window.SendViewOnly(this.socket, true);
 		this.canvas.focus();
 
 		//a Windows host with more than one user session holds the screen back until one is picked
@@ -1533,6 +1541,8 @@ class RustDesk extends Window {
 		this.sendTextButton.disabled = this.viewOnly;
 
 		this.viewOnlyButton.style.borderBottom = this.viewOnly ? "3px solid rgb(192,192,192)" : "none";
+
+		if (this.connected) Window.SendViewOnly(this.socket, this.viewOnly);
 	}
 
 	//the host shares its clipboard only while the sync is on
@@ -2032,6 +2042,13 @@ class RustDesk extends Window {
 		};
 
 		setTimeout(()=> textInput.focus(), 200);
+	}
+
+	//the display shown, which sits at its offset on the host's desktop
+	AnswerAresScreenshot(id) {
+		const display = this.display;
+		const shown = this.hasFrame && display ? {x:0, y:0, width:this.canvas.width, height:this.canvas.height} : null;
+		this.AnswerScreenshot(this.socket, id, shown ? this.canvas : null, shown, display);
 	}
 
 	SaveScreenshot() {

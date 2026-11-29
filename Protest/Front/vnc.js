@@ -147,22 +147,25 @@ class Vnc extends Window {
 
 		const fileParam = this.args.file ? `&file=${encodeURIComponent(this.args.file)}` : "";
 		const credentialParam = this.args.credential ? `&credential=${encodeURIComponent(this.args.credential)}` : "";
-		const url = `${KEEP.isSecure ? "wss" : "ws"}://${window.location.host}/ws/vnc?target=${encodeURIComponent(target)}${fileParam}${credentialParam}`;
+		const aresParam = this.args.ares ? `&ares=${encodeURIComponent(this.args.ares)}` : ""; //the A.R.E.S. call that opened this window
+		const url = `${KEEP.isSecure ? "wss" : "ws"}://${window.location.host}/ws/vnc?target=${encodeURIComponent(target)}${fileParam}${credentialParam}${aresParam}`;
 
 		const NativeWebSocket = window.WebSocket;
 		let sessionRecording = false;
-		//noVNC owns the socket; capture the gateway's text metadata without passing it into the binary RFB stream.
+		const win = this;
+		//noVNC owns the socket; capture the gateway's text messages without passing them into the binary RFB stream:
+		//its metadata, and A.R.E.S.'s requests for the screen.
 		function CapturingWebSocket(address, protocols) {
 			const socket = protocols === undefined ? new NativeWebSocket(address) : new NativeWebSocket(address, protocols);
 			if (String(address) === url) {
+				win.gatewaySocket = socket;
 				socket.addEventListener("message", event=> {
 					if (typeof event.data !== "string") return;
+					event.stopImmediatePropagation();
 					try {
 						const message = JSON.parse(event.data);
-						if (message.sessionRecording === true) {
-							sessionRecording = true;
-							event.stopImmediatePropagation();
-						}
+						if (message.sessionRecording === true) sessionRecording = true;
+						if (message.ares === "screenshot") win.AnswerAresScreenshot(socket, message.id);
 					}
 					catch {}
 				});
@@ -207,12 +210,14 @@ class Vnc extends Window {
 			this.statusBox.style.display = "none";
 			this.connectButton.disabled = true;
 			if (sessionRecording) this.ShowToast("This session is being recorded");
+			if (this.viewOnly) Window.SendViewOnly(this.gatewaySocket, true);
 		});
 
 		this.rfb.addEventListener("disconnect", e=> {
 			if (this.rfb !== rfb) return;
 			this.rfb = null;
 			this.connectButton.disabled = false;
+			this.SetAresControl(false);
 
 			if (this._securityFailed) return;
 
@@ -695,6 +700,9 @@ class Vnc extends Window {
 
 		if (this.rfb) this.rfb.viewOnly = this.viewOnly;
 		this.viewOnlyButton.style.borderBottom = this.viewOnly ? "3px solid rgb(192,192,192)" : "none";
+
+		//before the handshake is through, the gateway would read text as RFB
+		if (this.rfb?._rfbConnectionState === "connected") Window.SendViewOnly(this.gatewaySocket, this.viewOnly);
 	}
 
 	ToggleClipboardSync() {
@@ -721,6 +729,13 @@ class Vnc extends Window {
 			this._lastClipboard = text;
 			this.rfb.clipboardPasteFrom(text);
 		}
+	}
+
+	//the selected screen, as it is shown, like a saved screenshot
+	AnswerAresScreenshot(socket, id) {
+		const backbuffer = this.rfb?._display?._backbuffer;
+		const screen = this.SelectedScreen() ?? (backbuffer ? {x:0, y:0, width:backbuffer.width, height:backbuffer.height} : null);
+		this.AnswerScreenshot(socket, id, this.rfb?._rfbConnectionState === "connected" ? backbuffer : null, screen, screen);
 	}
 
 	SaveScreenshot() {

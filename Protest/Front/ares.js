@@ -3,14 +3,13 @@ class Ares extends Window {
 	static markdown = null;
 	static speechOwner = null;
 
-	//Images in a message: screenshots of a shared screen, taken only when the user asks, or images they paste.
 	static MAX_IMAGES       = 3;
 	static IMAGE_EDGE       = 1600;             //pixels on the longer side, enough to read a screen
 	static IMAGE_QUALITY    = .85;
 	static MAX_IMAGE_FILE   = 32 * 1024 * 1024; //a pasted file, before it is scaled down
 	static SCREENSHOT_DELAY = 3;                //seconds to switch away from Pro-test, when the whole screen is shared
 
-	//The text of a message of images alone.
+	//The text of a message of images alone
 	static AttachedImagesText(count) {
 		return count === 1 ? "(see attached image)" : "(see attached images)";
 	}
@@ -168,8 +167,8 @@ class Ares extends Window {
 
 		this.input.onkeydown = event=> this.Input_onkeydown(event);
 
-		//Pasted or dropped html can carry an <img> to any url, loaded with the session the moment it lands in the message:
-		//only plain text and image files get in, the images as base64, like the team chat.
+		//pasted or dropped html can carry an <img> to any url, loaded with the session the moment it lands in the message:
+		//only plain text and image files get in, the images as base64, like the team chat
 		this.input.onpaste = event=> {
 			event.preventDefault();
 			this.InsertTransfer(event.clipboardData);
@@ -256,14 +255,14 @@ class Ares extends Window {
 		this.settingsError.hidden = true;
 		this.settingsPanel.appendChild(this.settingsError);
 
-		//Supervised asks before each tool runs, autonomous runs them without asking.
+		//supervised asks before each tool runs, autonomous runs them without asking
 		this.modeButton = doc.createElement("button");
 		this.modeButton.type = "button";
 		this.modeButton.className = "ares-mode";
 		this.modeButton.onclick = ()=> this.SetAutonomous(this.args.autonomous !== true);
 		this.UpdateModeButton();
 
-		//The shared screen stays in the browser, its video only a source for screenshots.
+		//the shared screen stays in the browser, its video only a source for screenshots
 		this.shareButton = doc.createElement("button");
 		this.shareButton.type = "button";
 		this.shareButton.className = "ares-composer-icon ares-share";
@@ -337,12 +336,10 @@ class Ares extends Window {
 		const autonomous = this.args.autonomous === true;
 		this.modeButton.textContent = autonomous ? "Autonomous" : "Supervised";
 		this.modeButton.classList.toggle("ares-mode-autonomous", autonomous);
-		this.modeButton.title = autonomous
-			? "Autonomous: in this conversation, A.R.E.S. runs tools without asking. Select to ask before each one."
-			: "Supervised: in this conversation, A.R.E.S. asks before running each tool. Select to run tools without asking.";
 	}
 
-	//Each conversation has its own mode. A new one starts supervised.
+	//each conversation has its own mode
+	//a new one starts supervised
 	SetAutonomous(autonomous) {
 		this.args.autonomous = autonomous;
 		this.UpdateModeButton();
@@ -350,8 +347,8 @@ class Ares extends Window {
 		this.SaveMode();
 	}
 
-	//The mode is saved with the conversation, and applies to the response it is giving.
-	//A conversation that is not saved yet sends it with its first message.
+	//the mode is saved with the conversation, and applies to the response it is giving
+	//a conversation that is not saved yet sends it with its first message
 	async SaveMode() {
 		const id = this.args.conversationId;
 		if (!id || !this.canUse) return;
@@ -367,7 +364,7 @@ class Ares extends Window {
 		}
 	}
 
-	//The share button, and the screenshot one beside it while sharing.
+	//the share button, and the screenshot one beside it while sharing
 	UpdateShareControls() {
 		const sharing = !!this.screenStream;
 		this.shareButton.hidden = !navigator.mediaDevices?.getDisplayMedia;
@@ -386,7 +383,6 @@ class Ares extends Window {
 
 		let stream;
 		try {
-			//a few frames a second are enough: screenshots are taken when asked for
 			stream = await navigator.mediaDevices.getDisplayMedia({
 				video: {frameRate:{ideal:5, max:15}},
 				audio: false,
@@ -402,14 +398,20 @@ class Ares extends Window {
 		}
 
 		if (this.isClosed || !this.canUse || this.screenStream) {
-			for (const track of stream.getTracks()) track.stop();
+			for (const track of stream.getTracks()) {
+				track.stop();
+			}
 			return;
 		}
 
 		this.screenStream = stream;
 		stream.getVideoTracks()[0]?.addEventListener("ended", ()=> {
-			if (this.screenStream === stream) this.StopSharing();
+			if (this.screenStream === stream) {
+				this.StopSharing();
+			}
 		});
+
+		this.shareButton.style.backgroundColor = "var(--clr-accent)";
 
 		this.screenVideo.srcObject = stream;
 		this.screenVideo.play().catch(()=> {});
@@ -419,15 +421,20 @@ class Ares extends Window {
 	StopSharing() {
 		if (!this.screenStream) return;
 
-		for (const track of this.screenStream.getTracks()) track.stop();
+		for (const track of this.screenStream.getTracks()) {
+			track.stop();
+		}
+
+		this.shareButton.style.backgroundColor = "";
+
 		this.screenStream = null;
 		this.screenVideo.pause();
 		this.screenVideo.srcObject = null;
 		this.UpdateShareControls();
 	}
 
-	//One frame of the shared screen as a JPEG data URL, at most IMAGE_EDGE pixels on its longer side.
-	//With the whole screen shared, it counts down first, for the user to bring up what they need help with.
+	//one frame of the shared screen as a JPEG data URL, at most IMAGE_EDGE pixels on its longer side
+	//with the whole screen shared, it counts down first, for the user to bring up what they need help with
 	async CaptureScreen() {
 		const stream = this.screenStream;
 		const track = stream.getVideoTracks()[0];
@@ -477,7 +484,7 @@ class Ares extends Window {
 		}
 	}
 
-	//An image as the agents read it: a JPEG data URL, at most IMAGE_EDGE pixels on its longer side, white where it was transparent.
+	//an image as the agents read it: a JPEG data URL, at most IMAGE_EDGE pixels on its longer side, white where it was transparent
 	static EncodeImage(doc, source, width, height) {
 		const scale = Math.min(1, Ares.IMAGE_EDGE / Math.max(width, height));
 		const canvas = doc.createElement("canvas");
@@ -491,14 +498,14 @@ class Ares extends Window {
 		return canvas.toDataURL("image/jpeg", Ares.IMAGE_QUALITY);
 	}
 
-	//Whether the message has room for one more image, and says so when it has not.
+	//whether the message has room for one more image, and says so when it has not
 	HasRoomForImage() {
 		if (this.input.querySelectorAll("img.ares-image").length < Ares.MAX_IMAGES) return true;
 		this.ConfirmBox(`A message can have up to ${Ares.MAX_IMAGES} images.`, true, "mono/ares.svg");
 		return false;
 	}
 
-	//Text as plain text, and image files as base64 images in the message.
+	//text as plain text, and image files as base64 images in the message
 	async InsertTransfer(data) {
 		if (!data) return;
 
@@ -539,7 +546,7 @@ class Ares extends Window {
 		}
 	}
 
-	//An image into the message, at the caret when it is there, ready to be sent with it.
+	//an image into the message, at the caret when it is there, ready to be sent with it
 	InsertImage(source) {
 		const doc = this.input.ownerDocument;
 		const image = doc.createElement("img");
@@ -564,7 +571,7 @@ class Ares extends Window {
 		this.input.focus({preventScroll:true});
 	}
 
-	//A screenshot into the message.
+	//a screenshot into the message
 	async AddScreenshot() {
 		if (!this.canUse || !this.screenStream || this.screenCountdown || !this.HasRoomForImage()) return;
 
@@ -580,18 +587,17 @@ class Ares extends Window {
 		if (!this.isClosed) this.InsertImage(screenshot);
 	}
 
-	//What a message showed: its images while this window has them, a click zooms one like in the team chat.
-	CreateImageThumbnail(source) {
+	//what a message showed: its images while this window has them, a click zooms one like in the team chat
+	CreateImageThumbnail(source, alt = "An image sent with this message") {
 		const image = this.content.ownerDocument.createElement("img");
 		image.className = "ares-image-thumbnail";
 		image.src = source;
-		image.alt = "An image sent with this message";
+		image.alt = alt;
 		image.tabIndex = 0;
 		this.AttachImagePreview(image);
 		return image;
 	}
 
-	//Images are not saved, a saved message only says how many it had.
 	static CreateImageNote(doc, count) {
 		const note = doc.createElement("div");
 		note.className = "ares-image-note";
@@ -600,7 +606,30 @@ class Ares extends Window {
 		return note;
 	}
 
-	//Autonomous also answers the calls that wait, of a response that began supervised.
+	//A.R.E.S. opens a device's desktop window once the call is approved, as the device's page does. The window names the call's
+	//request when it connects, so its session goes to the call. Without a vault credential, a device's VNC password is read like on its page.
+	async OpenDesktop(event) {
+		const DesktopWindow = {rdp:Rdp, vnc:Vnc, rustdesk:RustDesk}[event.kind];
+		if (!DesktopWindow || typeof event.host !== "string") return;
+
+		const args = {host:event.host, ares:event.request};
+		if (Number.isInteger(event.port)) args.port = event.port;
+		if (typeof event.file === "string") args.file = event.file;
+		if (typeof event.credential === "string") args.credential = event.credential;
+
+		if (event.kind === "vnc" && !args.credential && args.file && typeof event.passwordAttribute === "string") {
+			try {
+				const response = await fetch(`db/device/attribute?file=${encodeURIComponent(args.file)}&attribute=${encodeURIComponent(event.passwordAttribute)}`);
+				const password = response.status === 200 ? await response.text() : "";
+				if (password.length > 0) args.password = password;
+			}
+			catch {}
+		}
+
+		new DesktopWindow(args).SetAresControl(true);
+	}
+
+	//autonomous also answers the calls that wait, of a response that began supervised
 	ApprovePending() {
 		for (const approval of this.pendingResponse?.approvals ?? []) {
 			if (approval.allowed === null || approval.allowed === undefined) this.AnswerApproval(approval.id, true);
@@ -625,7 +654,8 @@ class Ares extends Window {
 			const result = await response.json();
 			if (result.error) throw new Error(result.error);
 
-			//Not answered when the call stopped waiting, its result follows. Either way, autonomous does not ask again.
+			//not answered when the call stopped waiting, its result follows
+			//either way, autonomous does not ask again
 			this.approvalAnswers.set(id, result.answered ? allow : undefined);
 		}
 		catch (ex) {
@@ -657,8 +687,8 @@ class Ares extends Window {
 	ConfigureReasoningLevels() {
 		const levels = [...new Set(this.connection?.reasoning ?? [])];
 
-		//Boolean thinking controls run from Off to On, regardless of discovery order.
 		if (levels.every(value=> value === "false" || value === "true")) levels.sort();
+
 		const values = ["", ...levels];
 		if (!this.reasoningLevels || values.length !== this.reasoningLevels.length || values.some((value, index)=> value !== this.reasoningLevels[index])) {
 			this.reasoningLevels = values;
@@ -744,8 +774,13 @@ class Ares extends Window {
 	}
 
 	SetSettingsError(text = "") {
-		if (this.settingsError.textContent !== text) this.settingsError.textContent = text;
-		if (this.settingsError.hidden !== !text) this.settingsError.hidden = !text;
+		if (this.settingsError.textContent !== text) {
+			this.settingsError.textContent = text;
+		}
+
+		if (this.settingsError.hidden !== !text) {
+			this.settingsError.hidden = !text;
+		}
 	}
 
 	BeginSettingsRequest(busy) {
@@ -1301,8 +1336,8 @@ class Ares extends Window {
 		this.RenderReasoning(pending.bubble, text);
 	}
 
-	//Tool results come from Pro-test, not the model, and render between the reasoning and the reply.
-	//Calls that wait for the user follow the results, each with its answer box.
+	//tool results come from Pro-test, not the model, and render between the reasoning and the reply
+	//calls that wait for the user follow the results, each with its answer box
 	RenderTools(reply, tools, approvals = []) {
 		const response = reply.closest(".ares-response");
 		let section = response.querySelector(":scope > .ares-tools");
@@ -1329,7 +1364,9 @@ class Ares extends Window {
 
 		const firstPending = section.querySelector(":scope > .ares-tool-pending");
 		for (const tool of (tools ?? []).slice(section.querySelectorAll(":scope > .ares-tool").length)) {
-			section.insertBefore(Ares.CreateToolCard(doc, tool), firstPending);
+			const card = Ares.CreateToolCard(doc, tool);
+			if (tool.image) card.querySelector(":scope > .ares-tool-body")?.prepend(this.CreateImageThumbnail(tool.image, "The remote desktop's screenshot"));
+			section.insertBefore(card, firstPending);
 		}
 
 		const waiting = new Set(approvals.map(approval=> approval.id));
@@ -1359,7 +1396,7 @@ class Ares extends Window {
 		if (this.args.autonomous === true) this.ApprovePending();
 	}
 
-	//The tool card as it will run, and a small box to allow or deny it.
+	//the tool card as it will run, and a small box to allow or deny it
 	CreateApprovalEntry(doc, approval) {
 		const entry = doc.createElement("div");
 		entry.className = "ares-tool-pending";
@@ -1390,7 +1427,7 @@ class Ares extends Window {
 		return entry;
 	}
 
-	//Once answered, only the answer stays.
+	//once answered, only the answer stays
 	UpdateApprovalEntry(entry, approval) {
 		const allowed = approval.allowed ?? this.approvalAnswers.get(approval.id) ?? null;
 		const busy = this.approvalsInFlight.has(approval.id);
@@ -1444,7 +1481,7 @@ class Ares extends Window {
 		reply.removeAttribute("role");
 
 		if (text !== null) {
-			//An interrupted turn is saved without its reasoning and tool results.
+			//an interrupted turn is saved without its reasoning and tool results
 			response.querySelector(":scope > .ares-reasoning")?.remove();
 			response.querySelector(":scope > .ares-tools")?.remove();
 			const error = reply.ownerDocument.createElement("div");
@@ -1731,7 +1768,7 @@ class Ares extends Window {
 			return;
 		}
 
-		//Preserve Markdown indentation and the editor's visual line breaks.
+		//preserve Markdown indentation and the editor's visual line breaks
 		let text = this.input.innerText.replaceAll(" ", " ").replace(/\r\n?/g, "\n").replace(/^\n+|\n+$/g, "");
 		const images = Array.from(this.input.querySelectorAll("img.ares-image"), image=> image.src);
 
@@ -1841,9 +1878,14 @@ class Ares extends Window {
 					request.approvals = [...request.approvals, {id:event.id, name:event.name, arguments:event.arguments, allowed:null}];
 					if (IsVisible() && renderFrame === null) renderFrame = requestAnimationFrame(RenderReply);
 				}
+				else if (event.type === "desktop" && request.accepted && typeof event.request === "string") {
+					this.OpenDesktop(event);
+				}
 				else if (event.type === "tool" && request.accepted && typeof event.name === "string" && typeof event.arguments === "string" && typeof event.result === "string") {
 					request.approvals = request.approvals.filter(approval=> approval.id !== event.id);
-					request.tools.push({id:event.id, name:event.name, arguments:event.arguments, result:event.result});
+					//a remote desktop's screenshot shows on its card while this window has it, the history keeps the result alone
+					const image = typeof event.image === "string" && event.image.startsWith("data:image/") ? event.image : undefined;
+					request.tools.push({id:event.id, name:event.name, arguments:event.arguments, result:event.result, image});
 					if (IsVisible() && renderFrame === null) renderFrame = requestAnimationFrame(RenderReply);
 				}
 				else if (event.type === "delta" && request.accepted && typeof event.text === "string") {
@@ -2073,6 +2115,13 @@ class Ares extends Window {
 		telnet_session   : Ares.RemoteView("Telnet session", "mono/telnet.svg", (id, args)=> new Telnet({attach:id, host:args.host ?? ""})),
 		serial_command   : Ares.RemoteView("RS-232 console", "mono/serialconsole.svg"),
 		serial_session   : Ares.RemoteView("RS-232 session", "mono/serialconsole.svg", (id, args)=> new Rs232({attach:id})),
+		remote_desktop : {
+			label  : "Remote desktop",
+			icon   : "mono/remote.svg",
+			wide   : true,
+			target : args=> Ares.DesktopTarget(args),
+			render : (doc, body, args, result)=> Ares.RenderDesktopResult(doc, body, result)
+		},
 		wmi_query : {
 			label  : "WMI client",
 			icon   : "mono/wmi.svg",
@@ -2090,7 +2139,7 @@ class Ares extends Window {
 		}
 	}
 
-	//Hosts are separated by semicolons. Like on the server, empty entries keep their place, so results line up.
+	//hosts are separated by semicolons. Like on the server, empty entries keep their place, so results line up
 	static ToolHosts(args) {
 		return String(args.query ?? "").split(";").map(host=> host.trim());
 	}
@@ -2121,7 +2170,7 @@ class Ares extends Window {
 		target.title = target.textContent;
 		header.append(icon, title, target);
 
-		//A call that waits for the user has no result yet.
+		//a call that waits for the user has no result yet
 		if (tool.result === null || tool.result === undefined) {
 			card.appendChild(header);
 			return card;
@@ -2137,7 +2186,7 @@ class Ares extends Window {
 			view?.render(doc, body, args, result);
 		}
 
-		//Unknown tools and unexpected results show the raw result.
+		//unknown tools and unexpected results show the raw result
 		if (!body.childElementCount) {
 			const raw = doc.createElement("pre");
 			raw.className = "ares-tool-raw";
@@ -2165,7 +2214,7 @@ class Ares extends Window {
 		text.className = "ares-tool-value";
 		text.textContent = value;
 
-		//Rows share one grid, so each keeps all four cells.
+		//rows share one grid, so each keeps all four cells
 		const extra = doc.createElement("span");
 		extra.className = "ares-tool-detail";
 		extra.textContent = detail ?? "";
@@ -2181,7 +2230,7 @@ class Ares extends Window {
 		return note;
 	}
 
-	//One row per host, in the order given. Status maps each result value to {color, text}, or to null to skip it.
+	//one row per host, in the order given. Status maps each result value to {color, text}, or to null to skip it
 	static RenderHostRows(doc, body, hosts, result, Status) {
 		if (!Array.isArray(result)) return;
 
@@ -2208,7 +2257,7 @@ class Ares extends Window {
 		return {color:value === "Unreachable" ? "var(--clr-error)" : "var(--clr-orange)", text:value};
 	}
 
-	//The defaults match the port scan window. A single port shows on its own.
+	//defaults match the port scan window. A single port shows on its own
 	static PortRange(args) {
 		const from = String(args.from ?? 1);
 		const to = String(args.to ?? 1023);
@@ -2225,7 +2274,7 @@ class Ares extends Window {
 				body.appendChild(Ares.CreateToolNote(doc, String(scan.host ?? ""), "ares-tool-host"));
 			}
 
-			//The port scan window keeps the service names, as "name<tab>description".
+			//the port scan window keeps the service names, as "name<tab>description"
 			for (const port of scan.open) {
 				const [name, description] = String((typeof PortScan === "undefined" ? null : PortScan.PROTOCOL[port]) ?? "").split("\t");
 				body.appendChild(Ares.CreateToolRow(doc, UI.PingColor_LightDark(0), String(port), name || "Open", description ?? null));
@@ -2269,12 +2318,12 @@ class Ares extends Window {
 		}
 	}
 
-	//The severity colors of each log's window.
+	//the severity colors of each log's window
 	static SYSLOG_COLORS = {Emergency:"rgb(208,32,168)", Alert:"var(--clr-critical)", Critical:"var(--clr-error)", Error:"var(--clr-orange)", Warning:"var(--clr-warning)", Notice:"rgb(38,186,158)", Informational:"rgb(32,148,240)", Debug:"rgb(128,148,168)"};
 	static TRAP_COLORS   = {Critical:"var(--clr-critical)", Major:"var(--clr-error)", Minor:"var(--clr-orange)", Warning:"var(--clr-warning)", Indeterminate:"rgb(32,148,240)", Cleared:"rgb(112,192,48)"};
 	static EVENT_COLORS  = {Critical:"var(--clr-critical)", Error:"var(--clr-error)", Warning:"var(--clr-warning)", Information:"rgb(32,148,240)", Verbose:"rgb(128,148,168)"};
 
-	//The defaults match the tools: all devices, the newest 20.
+	//the defaults match the tools: all devices, the newest 20
 	static LogTarget(args) {
 		return [
 			args.device || "All devices",
@@ -2291,7 +2340,7 @@ class Ares extends Window {
 		return date.toLocaleString(undefined, {month:"short", day:"numeric", hour:"2-digit", minute:"2-digit", second:"2-digit"});
 	}
 
-	//The trap, by name when the SNMP traps window knows it, and its first variables.
+	//the trap, by name when the SNMP traps window knows it, and its first variables
 	static TrapText(entry) {
 		const OidName = oid=> (typeof SnmpTraps === "undefined" ? null : SnmpTraps.KNOWN_OIDS[oid]) ?? oid;
 		const standard = ["1.3.6.1.2.1.1.3.0", "1.3.6.1.6.3.1.1.4.1.0"]; //sysUpTime.0 and snmpTrapOID.0 come with every v2c trap
@@ -2301,7 +2350,7 @@ class Ares extends Window {
 		return [OidName(entry.oid), shown.join(", ")].filter(Boolean).join(" ");
 	}
 
-	//One row per entry, newest first: the time, the first line of the text, and the device.
+	//one row per entry, newest first: the time, the first line of the text, and the device
 	static RenderLogResult(doc, body, result, colors, Text) {
 		if (!Array.isArray(result?.entries)) return;
 
@@ -2331,7 +2380,7 @@ class Ares extends Window {
 		return [attributes["first name"], attributes["last name"]].filter(Boolean).join(" ") || attributes.username || attributes["e-mail"];
 	}
 
-	//One entry shows all its attributes. More show a row each, with the attributes asked for, or the list window's default columns.
+	//one entry shows all its attributes. More show a row each, with the attributes asked for, or the list window's default columns
 	static RenderDatabaseResult(doc, body, args, result, Label, columns) {
 		if (!Array.isArray(result?.entries)) return;
 
@@ -2372,8 +2421,8 @@ class Ares extends Window {
 		}
 	}
 
-	//Remote access cards take the whole width, and show where, then what: the command, or what a session call did.
-	//TakeOver opens the window of a session's kind on it, a single command has none.
+	//remote access cards take the whole width, and show where, then what: the command, or what a session call did
+	//takeOver opens the window of a session's kind on it, a single command has none
 	static RemoteView(label, icon, TakeOver = null) {
 		return {
 			label,
@@ -2384,13 +2433,38 @@ class Ares extends Window {
 		};
 	}
 
+	//the session, then what the call did, in the screenshot's pixels
+	static DesktopTarget(args) {
+		const at = args.x !== undefined && args.y !== undefined ? ` at ${args.x}, ${args.y}` : "";
+		const what = {
+			open         : `Open ${{rdp:"RDP", vnc:"VNC", rustdesk:"RustDesk"}[String(args.protocol ?? "").toLowerCase()] ?? ""} ${args.device ?? args.host ?? ""}`,
+			move         : `Move${at}`,
+			left_click   : `Click${at}`,
+			double_click : `Double-click${at}`,
+			right_click  : `Right-click${at}`,
+			scroll       : `Scroll ${args.direction ?? ""} ${args.amount ?? ""}${at}`,
+			keys         : `Press ${args.keys ?? ""}`,
+			type         : `Type "${args.text ?? ""}"`
+		}[args.action] ?? "Screenshot";
+		return [args.session, what.replace(/\s+/g, " ").trim()].filter(Boolean).join(" \u00b7 ");
+	}
+
+	//what was done, and the screenshot's size. Its picture shows while this window has it, the history does not keep it
+	static RenderDesktopResult(doc, body, result) {
+		if (!result?.session) return;
+		const size = result.screenshot ? `Screenshot, ${result.screenshot.width} \u00d7 ${result.screenshot.height}` : null;
+		const note = Ares.CreateToolNote(doc, [result.done, size].filter(Boolean).join(" \u00b7 ") || result.session);
+		if (size) note.title = "Screenshots are not saved in the history";
+		body.appendChild(note);
+	}
+
 	static RemoteTarget(args, session) {
 		const what = !session ? `$ ${args.command ?? ""}`
 			: args.input ? `$ ${args.input}` : args.interrupt ? "Ctrl+C" : args.close ? "Close" : args.session ? "Read output" : "Open";
 		return [args.device || args.host || args.port, what].filter(Boolean).join(" \u00b7 ");
 	}
 
-	//The output as the terminal showed it. An open session can be taken over in its window, where A.R.E.S. keeps using it too, or closed.
+	//The output as the terminal showed it. An open session can be taken over in its window, where A.R.E.S. keeps using it too, or closed
 	static RenderRemoteResult(doc, body, args, result, TakeOver) {
 		const session = !!TakeOver;
 		if (typeof result?.output !== "string") return;
@@ -2433,7 +2507,7 @@ class Ares extends Window {
 			return button;
 		};
 
-		//the session stays open and shared, so it can still be closed from here. Every card of the session shows the same.
+		//the session stays open and shared, so it can still be closed from here. Every card of the session shows the same
 		AddButton("Take over", "takeover", ()=> {
 			TakeOver(result.session, args);
 			Ares.ApplySessionStateToAll(doc, result.session, "takenover");
@@ -2465,8 +2539,8 @@ class Ares extends Window {
 		}
 	}
 
-	//Once, when a conversation is shown: its session cards learn whether their sessions are still open.
-	//A closed session loses its buttons, one in a window can not be taken over again: one window at a time.
+	//once, when a conversation is shown: its session cards learn whether their sessions are still open
+	//a closed session loses its buttons, one in a window can not be taken over again: one window at a time
 	async CheckSessions() {
 		const cards = Array.from(this.chatBox.querySelectorAll(".ares-tool-actions[data-session]"));
 		const ids = [...new Set(cards.map(actions=> actions.dataset.session))];
@@ -2522,8 +2596,6 @@ class Ares extends Window {
 		}
 	}
 
-	//Like in the WMI client, more than one object shows as a table. One object reads best as a list of its properties.
-	//Properties without a value are left out.
 	static RenderWmiResult(doc, body, result) {
 		if (!Array.isArray(result?.columns) || !Array.isArray(result?.rows)) return;
 
@@ -2584,12 +2656,12 @@ class Ares extends Window {
 			body.appendChild(Ares.CreateToolNote(doc, `Resolved as ${result.replace}`));
 		}
 
-		//Answers are {type, data, ttl}, {type, name, ttl} in earlier conversations, and from DNS over HTTPS {type, name, data, TTL}, where name is the owner.
+		//answers are {type, data, ttl}, {type, name, ttl} in earlier conversations, and from DNS over HTTPS {type, name, data, TTL}, where name is the owner
 		const answers = Array.isArray(result.answer) ? result.answer : Array.isArray(result.Answer) ? result.Answer : null;
 		if (!answers) return;
 
 		for (const answer of answers) {
-			//mDNS answers also name the device that responded.
+			//mDNS answers also name the device that responded
 			const ttl = answer.ttl ?? answer.TTL;
 			const detail = [answer.remote, ttl !== undefined ? `TTL ${ttl}` : null].filter(Boolean).join(" \u00b7 ");
 			const row = Ares.CreateToolRow(doc, RecordColor(answer.type), RecordName(answer.type), String(answer.data ?? answer.name ?? ""), detail || null);
@@ -2903,7 +2975,7 @@ class Ares extends Window {
 			utterance.lang = voice.lang;
 		}
 
-		state.utterance = utterance; //Keep a reference while the browser is speaking.
+		state.utterance = utterance; //keep a reference while the browser is speaking
 		state.boundary = offset;
 		const IsCurrent = ()=> this.speech === state && state.utterance === utterance;
 		utterance.onstart = ()=> {
@@ -2978,7 +3050,7 @@ class Ares extends Window {
 		if (this.speech !== state) return;
 
 		state.offset = state.boundary;
-		state.utterance = null; //Ignore cancellation events from the old utterance.
+		state.utterance = null; //ignore cancellation events from the old utterance
 		state.synth.cancel();
 
 		if (!state.paused) {
@@ -3024,7 +3096,7 @@ class Ares extends Window {
 		element._markdownText = text;
 		element.classList.add("ares-markdown");
 
-		//Keep messages readable if either bundled dependency failed to load.
+		//keep messages readable if either bundled dependency failed to load
 		if (typeof marked === "undefined" || typeof DOMPurify === "undefined" || !DOMPurify.isSupported) {
 			element.textContent = text;
 			element.style.whiteSpace = "pre-wrap";

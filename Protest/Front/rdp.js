@@ -246,6 +246,7 @@ class Rdp extends Window {
 		const params = new URLSearchParams();
 		if (this.args.file) params.set("file", this.args.file);
 		if (serverSideAuth) params.set("credential", this.args.credential);
+		if (this.args.ares) params.set("ares", this.args.ares); //the A.R.E.S. call that opened this window
 		const query = params.toString();
 
 		const destination = host.includes(":") ? `[${host}]:${port}` : `${host}:${port}`;
@@ -313,6 +314,7 @@ class Rdp extends Window {
 
 		this.connected = false;
 		this.connectButton.disabled = false;
+		this.SetAresControl(false);
 		this.ShowStatus("mono/disconnect.svg", reason || "Connection closed");
 	}
 
@@ -528,6 +530,7 @@ class Rdp extends Window {
 
 		if (message.sessionRecording === true) this.sessionRecording = true;
 		if (message.pointer) this.SetPointer(message);
+		if (message.ares === "screenshot") this.AnswerAresScreenshot(socket, message.id);
 		if (message.certificateConfirmation) this.PromptCertificate(message.certificateConfirmation, socket, connectionId);
 	}
 
@@ -679,6 +682,7 @@ class Rdp extends Window {
 
 	Disconnect() {
 		this.connected = false;
+		this.SetAresControl(false);
 		this.closeCertificatePrompt?.();
 		this.certificateWarning = null;
 
@@ -1352,6 +1356,13 @@ class Rdp extends Window {
 			delete clipboard.read;
 			delete clipboard.readText;
 		}
+	}
+
+	//the whole desktop, as IronRDP draws it
+	AnswerAresScreenshot(socket, id) {
+		const canvas = this.connected ? this.element?.shadowRoot?.querySelector("canvas") : null;
+		const screen = canvas ? {x:0, y:0, width:canvas.width, height:canvas.height} : null;
+		this.AnswerScreenshot(socket, id, canvas, screen, screen);
 	}
 
 	SaveScreenshot() {

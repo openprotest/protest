@@ -380,7 +380,9 @@ internal static partial class Core {
                 }
             }
 
-            if (error is null && frames.Length > 0) error = await CheckVisionAsync(agent, model, generation);
+            //a model that does not see is refused the user's images, and is not offered the remote desktops
+            string blind = error is null && (frames.Length > 0 || tools.Any(tool => tool.Screen is not null && IsToolAuthorized(ctx, tool))) ? await CheckVisionAsync(agent, model, generation) : null;
+            if (frames.Length > 0) error ??= blind;
             if (error is not null) {
                 throw new InvalidOperationException(error);
             }
@@ -402,9 +404,10 @@ internal static partial class Core {
                 await SendEvent(new { type = "reasoning", text = delta }, generation);
             }, ctx, onTool: async tool => {
                 history.AppendTool(turn, tool);
-                await SendEvent(new { type = "tool", id = tool.Id, name = tool.Name, arguments = tool.Arguments, result = tool.Result }, generation);
+                string image = tool.Screenshot is null ? null : $"data:{tool.Screenshot.MediaType};base64,{Convert.ToBase64String(tool.Screenshot.Data)}";
+                await SendEvent(new { type = "tool", id = tool.Id, name = tool.Name, arguments = tool.Arguments, result = tool.Result, image }, generation);
             }, usedTools: turn.Conversation.Messages.Where(message => message.Tools is not null).SelectMany(message => message.Tools).Select(tool => tool.Name).ToArray(), approve: AskUserAsync,
-            persona: frames.Length > 0 ? GUIDANCE_PERSONA : null, frames: frames);
+            persona: frames.Length > 0 ? GUIDANCE_PERSONA : null, frames: frames, vision: blind is null, notify: value => SendEvent(value, generation));
 
             lock (mutex) {
                 current = ReadAgent(agent.Id) == agent;
@@ -499,7 +502,7 @@ internal static partial class Core {
 
     private static bool IsOpenAiCompatible(string type) => type is "openai" or "xai" or "google";
 
-    internal static async Task<string> FetchReplyAsync(string type, string key, string model, Message[] messages, HttpClient client, CancellationToken token = default, string endpoint = null, Func<string, Task> onText = null, string reasoning = null, Func<string, Task> onReasoning = null, HttpListenerContext ctx = null, Func<ToolResult, Task> onTool = null, string[] usedTools = null, Func<ToolApproval[], Task<bool?[]>> approve = null, string persona = null, Frame[] frames = null) {
+    internal static async Task<string> FetchReplyAsync(string type, string key, string model, Message[] messages, HttpClient client, CancellationToken token = default, string endpoint = null, Func<string, Task> onText = null, string reasoning = null, Func<string, Task> onReasoning = null, HttpListenerContext ctx = null, Func<ToolResult, Task> onTool = null, string[] usedTools = null, Func<ToolApproval[], Task<bool?[]>> approve = null, string persona = null, Frame[] frames = null, bool vision = true, Func<object, Task> notify = null) {
         string address = type switch {
             "openai"    => "https://api.openai.com/v1/chat/completions",
             "xai"       => "https://api.x.ai/v1/chat/completions",
@@ -526,7 +529,7 @@ internal static partial class Core {
         };
 
         //A group is offered as its loader until it is needed, then as its tools. The groups used earlier in the conversation start loaded.
-        Tool[] authorizedTools = AuthorizedTools(ctx);
+        Tool[] authorizedTools = AuthorizedTools(ctx).Where(tool => vision || tool.Screen is null).ToArray();
         HashSet<string> groups = authorizedTools.Select(tool => tool.Group).ToHashSet();
         HashSet<string> loaded = new HashSet<string>();
 
@@ -572,6 +575,9 @@ internal static partial class Core {
         else if (!String.IsNullOrEmpty(reasoning)) {
             payload["think"] = reasoning switch { "true" => (object)true, "false" => false, _ => reasoning };
         }
+
+        //The messages with the screenshots of earlier rounds, and the same messages without them.
+        List<(int index, object plain)> screenshots = new List<(int, object)>();
 
         //Separate the text of consecutive tool rounds, so it does not run together.
         bool separate = false;
@@ -647,8 +653,8 @@ internal static partial class Core {
             }
 
             //A call to a tool of a group that is not loaded yet runs directly, with the same authorization and approval.
-            ToolResult[] results = await RunToolsAsync(ctx, reply.Calls, approve);
-            AppendToolMessages(type, requestMessages, reply, results);
+            ToolResult[] results = await RunToolsAsync(ctx, reply.Calls, approve, notify);
+            AppendToolMessages(type, requestMessages, reply, results, screenshots);
 
             //The groups of the tools that ran are loaded for the next round.
             int count = loaded.Count;
@@ -694,11 +700,37 @@ internal static partial class Core {
         return new ProviderReply(text, calls, assistantContent, reasoningText);
     }
 
-    private static void AppendToolMessages(string type, List<object> messages, ProviderReply reply, ToolResult[] results) {
+    //Screenshots go with the results, in the provider's format, and only the newest round's: the screen has changed since the others,
+    //and each takes the room of a lot of text. shown holds the messages with the earlier ones, and the same messages without them.
+    private static void AppendToolMessages(string type, List<object> messages, ProviderReply reply, ToolResult[] results, List<(int index, object plain)> shown) {
+        Frame[] screenshots = results.Where(result => result.Screenshot is not null).Select(result => result.Screenshot).ToArray();
+        if (screenshots.Length > 0) {
+            foreach ((int index, object plain) in shown) messages[index] = plain;
+            shown.Clear();
+        }
+
+        //Other providers take images only in a user message, after the results.
+        void AddScreenshots() {
+            if (screenshots.Length == 0) return;
+            shown.Add((messages.Count, new Message("user", screenshots.Length == 1 ? "[An earlier screenshot, left out]" : "[Earlier screenshots, left out]")));
+            messages.Add(WithFrames(type, new Message("user", screenshots.Length == 1 ? "The screenshot from the tool call." : "The screenshots from the tool calls, in their order."), screenshots));
+        }
+
         if (type == "anthropic") {
             //Return the assistant blocks unchanged, thinking blocks must keep their signatures.
             messages.Add(new { role = "assistant", content = reply.AssistantContent });
-            messages.Add(new { role = "user", content = reply.Calls.Select((call, i) => new { type = "tool_result", tool_use_id = call.Id, content = results[i].Result }).ToArray() });
+
+            object Results(bool images) => new {
+                role = "user",
+                content = reply.Calls.Select((call, i) => new {
+                    type = "tool_result",
+                    tool_use_id = call.Id,
+                    content = images && results[i].Screenshot is Frame frame ? new object[] { new { type = "text", text = results[i].Result }, AnthropicImage(frame) } : (object)results[i].Result
+                }).ToArray()
+            };
+
+            if (screenshots.Length > 0) shown.Add((messages.Count, Results(false)));
+            messages.Add(Results(true));
         }
         else if (IsOpenAiCompatible(type)) {
             messages.Add(new {
@@ -707,6 +739,7 @@ internal static partial class Core {
                 tool_calls = reply.Calls.Select(call => new { id = call.Id, type = "function", function = new { name = call.Name, arguments = call.Arguments } }).ToArray()
             });
             messages.AddRange(reply.Calls.Select((call, i) => new { role = "tool", tool_call_id = call.Id, name = call.Name, content = results[i].Result }));
+            AddScreenshots();
         }
         else {
             Dictionary<string, object> assistant = new Dictionary<string, object> {
@@ -724,6 +757,7 @@ internal static partial class Core {
 
             messages.Add(assistant);
             messages.AddRange(reply.Calls.Select((call, i) => new { role = "tool", tool_name = call.Name, content = results[i].Result }));
+            AddScreenshots();
         }
     }
 

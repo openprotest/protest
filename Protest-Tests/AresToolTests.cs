@@ -160,6 +160,9 @@ public class AresToolTests {
     [TestCase("telnet:write", new[] { "telnet_command", "telnet_session" })]
     [TestCase("serial console:write", new[] { "serial_command", "serial_session" })]
     [TestCase("remote shell:write", new[] { "winrm_command", "winrm_session" })]
+    [TestCase("rdp:write", new[] { "remote_desktop" })]
+    [TestCase("vnc:write", new[] { "remote_desktop" })]
+    [TestCase("rustdesk:write", new[] { "remote_desktop" })]
     public async Task EachPermissionOffersItsTools(string permission, string[] tools) {
         string[] expected = tools.Where(tool => !(tool == "wmi_query" || tool.StartsWith("winrm_")) || OperatingSystem.IsWindows()).ToArray();
         SignIn(Auth.PopulateAccessPath(["ares:write", permission]));

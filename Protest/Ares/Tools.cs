@@ -3,6 +3,7 @@ using System.Net;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using System.Text.Json.Serialization;
 using System.Threading.Tasks;
 using Protest.Http;
 
@@ -15,7 +16,8 @@ internal static partial class Core {
     private static readonly TimeSpan APPROVAL_TIMEOUT = TimeSpan.FromMinutes(15);
 
     private sealed record ToolCall(string Id, string Name, string Arguments);
-    internal sealed record ToolResult(string Name, string Arguments, string Result, string Id = null);
+    //A screenshot goes to the model and the card it shows on, not to the history.
+    internal sealed record ToolResult(string Name, string Arguments, string Result, string Id = null, [property: JsonIgnore] Frame Screenshot = null);
     internal sealed record ToolApproval(string Id, string Name, string Arguments, bool? Allowed = null); //Allowed is null until the user answers
     private sealed record ProviderReply(string Text, List<ToolCall> Calls, object AssistantContent = null, string Thinking = null);
 
@@ -114,8 +116,12 @@ internal static partial class Core {
     //and returns why the call can not run, or null. Asks tells whether a supervised call waits for the user, by default every call does.
     //Session is the kind of session the tool keeps open: its calls are checked against the user's sessions, only the ones that send are asked,
     //and its description lists the user's open sessions, so a later request can reuse one.
+    //Paths, in place of Path, authorizes a tool for several routes: the user needs one of them. Screen, in place of Handler, runs a tool
+    //whose result comes with a screenshot, and which can tell the user's A.R.E.S. window something. Such a tool is offered only to models
+    //that see. Brief says what a tool does in its group's loader, when its name does not say enough for a model to load the group.
     private sealed record Tool(string Name, string Group, string Path, string Description, object Parameters, Dictionary<string, string> Defaults, Func<HttpListenerContext, Dictionary<string, string>, byte[]> Handler,
-        Func<HttpListenerContext, Dictionary<string, string>, string> Prepare = null, Func<Dictionary<string, string>, bool> Asks = null, string Session = null);
+        Func<HttpListenerContext, Dictionary<string, string>, string> Prepare = null, Func<Dictionary<string, string>, bool> Asks = null, string Session = null,
+        string[] Paths = null, Func<HttpListenerContext, Dictionary<string, string>, Func<object, Task>, (byte[] Result, Frame Screenshot)> Screen = null, string Brief = null);
 
     private static readonly Tool[] tools = [
         new Tool(
@@ -438,6 +444,21 @@ internal static partial class Core {
         ),
 
         new Tool(
+            Name        : "remote_desktop",
+            Group       : "remote",
+            Path        : null,
+            Paths       : DESKTOP_PATHS,
+            Description : DESKTOP_GUIDANCE,
+            Parameters  : DesktopParameters,
+            Defaults    : new Dictionary<string, string>(),
+            Handler     : null,
+            Screen      : UseDesktop,
+            Prepare     : DesktopCheck,
+            Asks        : DesktopSends,
+            Brief       : "opens a device's RDP, VNC or RustDesk desktop, and sees and uses it: screenshots, clicks, scrolling, keys and typing"
+        ),
+
+        new Tool(
             Name        : "serial_command",
             Group       : "remote",
             Path        : "/ws/serial",
@@ -621,21 +642,25 @@ internal static partial class Core {
     //an authenticated session, access to the route's path, and a principal to attribute it to.
     //The chat request has already passed the listener's same-origin check.
     private static bool IsToolAuthorized(HttpListenerContext ctx, Tool tool) =>
-        ctx is not null && Auth.IsAuthenticated(ctx) && Auth.IsAuthorized(ctx, tool.Path) && Auth.GetPrincipal(ctx) is not null;
+        ctx is not null && Auth.IsAuthenticated(ctx) && (tool.Paths ?? [tool.Path]).Any(path => Auth.IsAuthorized(ctx, path)) && Auth.GetPrincipal(ctx) is not null;
 
     //Only the tools the user could also use through their routes.
     private static Tool[] AuthorizedTools(HttpListenerContext ctx) => tools.Where(tool => IsToolAuthorized(ctx, tool)).ToArray();
 
     //Calling a group's loader loads its tools, and the request is sent again with them.
-    private static Tool ToolGateway(ToolGroup group, IEnumerable<Tool> authorized) => new Tool(
-        Name        : group.Gateway,
-        Group       : group.Name,
-        Path        : null,
-        Description : $"Makes Pro-test's {group.Description} tools callable: {String.Join(", ", authorized.Where(tool => tool.Group == group.Name).Select(tool => tool.Name))}. It runs nothing itself: call it first, then call the tool you need. Call it whenever the user asks for something these tools do, even if another tool could do it too.",
-        Parameters  : new { type = "object", properties = new { } },
-        Defaults    : new Dictionary<string, string>(),
-        Handler     : null
-    );
+    private static Tool ToolGateway(ToolGroup group, IEnumerable<Tool> authorized) {
+        Tool[] members = authorized.Where(tool => tool.Group == group.Name).ToArray();
+        string briefs = String.Concat(members.Where(tool => tool.Brief is not null).Select(tool => $" {tool.Name} {tool.Brief}."));
+        return new Tool(
+            Name        : group.Gateway,
+            Group       : group.Name,
+            Path        : null,
+            Description : $"Makes Pro-test's {group.Description} tools callable: {String.Join(", ", members.Select(tool => tool.Name))}.{briefs} It runs nothing itself: call it first, then call the tool you need. Call it whenever the user asks for something these tools do, even if another tool could do it too.",
+            Parameters  : new { type = "object", properties = new { } },
+            Defaults    : new Dictionary<string, string>(),
+            Handler     : null
+        );
+    }
 
     private static object[] ProviderTools(string type, IEnumerable<Tool> offered) {
         return offered.Select(tool => type == "anthropic"
@@ -658,8 +683,8 @@ internal static partial class Core {
     private sealed record PreparedTool(string Id, ToolCall Call, Tool Tool, Dictionary<string, string> Parameters, string Refusal);
 
     //When the user supervises, every call of a round is put to them before any runs, so they see them together.
-    //The allowed ones then run in order. approve is null when tools run without asking.
-    private static async Task<ToolResult[]> RunToolsAsync(HttpListenerContext ctx, IEnumerable<ToolCall> calls, Func<ToolApproval[], Task<bool?[]>> approve) {
+    //The allowed ones then run in order. approve is null when tools run without asking. notify tells the user's A.R.E.S. window something during a call.
+    private static async Task<ToolResult[]> RunToolsAsync(HttpListenerContext ctx, IEnumerable<ToolCall> calls, Func<ToolApproval[], Task<bool?[]>> approve, Func<object, Task> notify) {
         PreparedTool[] prepared = calls.Select(call => PrepareTool(ctx, call)).ToArray();
         bool?[] allowed = prepared.Select(_ => (bool?)true).ToArray();
 
@@ -673,7 +698,7 @@ internal static partial class Core {
             }
         }
 
-        return prepared.Select((tool, i) => RunTool(ctx, tool, allowed[i])).ToArray();
+        return prepared.Select((tool, i) => RunTool(ctx, tool, allowed[i], notify)).ToArray();
     }
 
     private static PreparedTool PrepareTool(HttpListenerContext ctx, ToolCall call) {
@@ -705,17 +730,21 @@ internal static partial class Core {
     }
 
     //Refusals and unanswered or denied calls are reported to the model, which can tell the user, like any other tool error.
-    private static ToolResult RunTool(HttpListenerContext ctx, PreparedTool prepared, bool? allowed) {
+    private static ToolResult RunTool(HttpListenerContext ctx, PreparedTool prepared, bool? allowed, Func<object, Task> notify) {
         //access can change while the user is asked
         if (prepared.Refusal is null && allowed == true && !IsToolAuthorized(ctx, prepared.Tool)) {
             throw new InvalidOperationException($"You are not authorized to use the {prepared.Tool.Name} tool.");
         }
 
+        (byte[] output, Frame screenshot) = prepared.Refusal is not null || allowed != true ? (null, null)
+            : prepared.Tool.Screen is not null ? prepared.Tool.Screen(ctx, prepared.Parameters, notify)
+            : (prepared.Tool.Handler(ctx, prepared.Parameters), null);
+
         string result = prepared.Refusal is not null ? JsonSerializer.Serialize(new { error = prepared.Refusal })
             : allowed is null ? JsonSerializer.Serialize(new { error = "The user did not answer, so the tool did not run.", denied = true })
             : allowed == false ? JsonSerializer.Serialize(new { error = "The user denied this tool call.", denied = true })
-            : Encoding.UTF8.GetString(prepared.Tool.Handler(ctx, prepared.Parameters) ?? Data.CODE_INVALID_ARGUMENT.Array);
+            : Encoding.UTF8.GetString(output ?? Data.CODE_INVALID_ARGUMENT.Array);
 
-        return new ToolResult(prepared.Tool.Name, prepared.Call.Arguments, result, prepared.Id);
+        return new ToolResult(prepared.Tool.Name, prepared.Call.Arguments, result, prepared.Id, screenshot);
     }
 }

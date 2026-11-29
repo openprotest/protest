@@ -61,11 +61,40 @@ internal static partial class Core {
         return frames.Any(frame => frame is null) ? $"Each image must be a JPEG or PNG of up to {MAX_FRAME_BYTES / 1024 / 1024} MB." : null;
     }
 
+    //A frame's width and height from its header: a PNG's IHDR, or a JPEG's start of frame. Null when it has none.
+    internal static (int width, int height)? ImageSize(Frame frame) {
+        byte[] data = frame.Data;
+        if (frame.MediaType == "image/png") {
+            return data.Length >= 24 ? (data[16] << 24 | data[17] << 16 | data[18] << 8 | data[19], data[20] << 24 | data[21] << 16 | data[22] << 8 | data[23]) : null;
+        }
+
+        //markers from SOI on, each with its length, up to a start of frame: C0 to CF, but DHT (C4), JPG (C8) and DAC (CC)
+        for (int i = 2; i + 9 < data.Length;) {
+            if (data[i] != 0xFF) return null;
+            byte marker = data[i + 1];
+            if (marker == 0xFF) {
+                i++;
+                continue;
+            }
+
+            if (marker is >= 0xC0 and <= 0xCF and not (0xC4 or 0xC8 or 0xCC)) {
+                int height = data[i + 5] << 8 | data[i + 6], width = data[i + 7] << 8 | data[i + 8];
+                return width > 0 && height > 0 ? (width, height) : null;
+            }
+
+            i += 2 + (data[i + 2] << 8 | data[i + 3]);
+        }
+        return null;
+    }
+
+    private static object AnthropicImage(Frame frame) =>
+        new { type = "image", source = new { type = "base64", media_type = frame.MediaType, data = Convert.ToBase64String(frame.Data) } };
+
     //The last message with its frames, in the provider's format. A message of images alone has no text part, as providers refuse an empty one.
     private static object WithFrames(string type, Message message, Frame[] frames) => type switch {
         "anthropic" => new {
             role    = message.Role,
-            content = frames.Select(frame => (object)new { type = "image", source = new { type = "base64", media_type = frame.MediaType, data = Convert.ToBase64String(frame.Data) } })
+            content = frames.Select(AnthropicImage)
                 .Concat(message.Content.Length > 0 ? [new { type = "text", text = message.Content }] : []).ToArray()
         },
         "ollama" => new {

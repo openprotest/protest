@@ -62,6 +62,8 @@ internal static partial class Core {
     //and their open sessions, as earlier requests reach the model as text, without tool results.
     //A one-off tool names the sessions of its route too: models pick it for a single command, even when the user asks for the open session.
     private static Tool DescribeRemote(Tool tool, HttpListenerContext ctx, Tool[] authorized) {
+        if (tool.Screen is not null) return DescribeDesktop(tool, ctx);
+
         Tool sessionTool = tool.Session is not null ? tool : tools.FirstOrDefault(other => other.Session is not null && other.Path == tool.Path);
         if (sessionTool is null) return tool;
 

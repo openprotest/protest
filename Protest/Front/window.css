@@ -375,6 +375,31 @@
 	background-size: cover;
 }
 
+.win-content>.win-ares-badge {
+	position: absolute;
+	z-index: 1;
+	top: 8px;
+	right: 8px;
+	display: flex;
+	align-items: center;
+	gap: 4px;
+	padding: 4px 8px 4px 4px;
+	border-radius: 4px;
+	color: light-dark(#202020, #e0e0e0);
+	background-color: light-dark(rgba(240,240,240,.88), rgba(40,40,40,.88));
+	backdrop-filter: blur(4px);
+	box-shadow: rgba(0,0,0,.4) 0 0 4px;
+	font-size: 12px;
+	font-weight: 600;
+	white-space: nowrap;
+	pointer-events: none;
+}
+
+.win-content>.win-ares-badge>img {
+	width: 22px;
+	height: 22px;
+}
+
 .win-toast {
 	position: absolute;
 	bottom: 24px;

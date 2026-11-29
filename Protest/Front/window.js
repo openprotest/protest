@@ -298,6 +298,9 @@ class Window {
 	static DRAG_SSH_KEY     = "protest/ssh-key";
 	static DRAG_FILES       = "Files";
 
+	static SCREENSHOT_EDGE    = 1280; //pixels on the longer side of a remote desktop's screenshot for A.R.E.S.
+	static SCREENSHOT_QUALITY = .8;
+
 	constructor() {
 		this.isMaximized = false;
 		this.isMinimized = false;
@@ -1474,6 +1477,64 @@ class Window {
 			if (preview) Close();
 			else Open();
 		};
+	}
+
+	//A.R.E.S. asks a remote desktop's window for its screen over the session's WebSocket. The answer is the part of source in crop,
+	//which shows the host's screen at screen, as a JPEG of at most SCREENSHOT_EDGE pixels on its longer side, or why there is none.
+	AnswerScreenshot(socket, id, source, crop, screen) {
+		if (!socket || socket.readyState !== socket.OPEN) return;
+
+		let reply;
+		if (source && crop?.width > 0 && crop?.height > 0 && screen?.width > 0 && screen?.height > 0) {
+			const scale = Math.min(1, Window.SCREENSHOT_EDGE / Math.max(crop.width, crop.height));
+			const canvas = document.createElement("canvas");
+			canvas.width = Math.max(1, Math.round(crop.width * scale));
+			canvas.height = Math.max(1, Math.round(crop.height * scale));
+
+			const context = canvas.getContext("2d");
+			context.fillStyle = "#000";
+			context.fillRect(0, 0, canvas.width, canvas.height);
+			context.drawImage(source, crop.x, crop.y, crop.width, crop.height, 0, 0, canvas.width, canvas.height);
+
+			reply = {ares:"screenshot", id, image:canvas.toDataURL("image/jpeg", Window.SCREENSHOT_QUALITY), x:screen.x, y:screen.y, width:screen.width, height:screen.height};
+		}
+		else {
+			reply = {ares:"screenshot", id, error:"The window shows no picture yet."};
+		}
+
+		socket.send(JSON.stringify(reply));
+		this.SetAresControl(true);
+	}
+
+	SetAresControl(controlled) {
+		if (!controlled) {
+			this.aresBadge?.remove();
+			this.aresBadge = null;
+			return;
+		}
+
+		if (this.aresBadge) return;
+
+		const badge = document.createElement("div");
+		badge.className = "win-ares-badge";
+
+		const icon = document.createElement("img");
+		icon.src = "mono/ares-breathing.svg";
+		icon.alt = "";
+
+		const label = document.createElement("span");
+		label.textContent = "Controlled by A.R.E.S.";
+
+		badge.append(icon, label);
+		this.content.appendChild(badge);
+		this.aresBadge = badge;
+	}
+
+	//The gateway refuses A.R.E.S.'s input while the window is in view only.
+	static SendViewOnly(socket, viewOnly) {
+		if (socket && socket.readyState === socket.OPEN) {
+			socket.send(JSON.stringify({ares:"viewOnly", viewOnly}));
+		}
 	}
 
 	ShowToast(text) {

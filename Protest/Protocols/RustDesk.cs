@@ -106,6 +106,7 @@ internal static partial class RustDesk {
         public string salt, challenge;
         public volatile bool authorized;
         public volatile SessionRecording recording;
+        public volatile string platform; //the host's, from its login response
     }
 
     public static async Task WebSocketHandler(HttpListenerContext ctx) {
@@ -165,6 +166,7 @@ internal static partial class RustDesk {
         }
 
         TcpClient tcp = null;
+        DesktopSession desktop = null;
 
         Session session = new Session {
             host = host,
@@ -322,8 +324,11 @@ internal static partial class RustDesk {
 
             using CancellationTokenSource cts = new CancellationTokenSource();
 
-            Task upstream   = PumpToHost(ctx, ws, connection, session, cts);
-            Task downstream = PumpToWs(ws, connection, session, first, deviceFile, cts);
+            //A.R.E.S. can see and use the session once it is logged in
+            desktop = new DesktopSession(ws, connection, session) { Device = deviceFile, Request = ctx.Request.QueryString["ares"] };
+
+            Task upstream   = PumpToHost(ctx, ws, desktop, connection, session, cts);
+            Task downstream = PumpToWs(ws, desktop, connection, session, first, deviceFile, cts);
 
             await Task.WhenAny(upstream, downstream);
 
@@ -347,6 +352,8 @@ internal static partial class RustDesk {
             Logger.Error(ex);
         }
         finally {
+            RemoteDesktop.Close(desktop);
+
             if (session.authorized) {
                 Logger.Action(origin, "Remote-access", $"Close RustDesk connection to {label}");
             }
@@ -415,7 +422,7 @@ internal static partial class RustDesk {
         }
     }
 
-    private static async Task PumpToWs(WebSocket ws, Connection connection, Session session, byte[] first, string deviceFile, CancellationTokenSource cts) {
+    private static async Task PumpToWs(WebSocket ws, DesktopSession desktop, Connection connection, Session session, byte[] first, string deviceFile, CancellationTokenSource cts) {
         string reason = null;
 
         try {
@@ -428,7 +435,14 @@ internal static partial class RustDesk {
                     if (GetUnionField(message) != TEST_DELAY) {
                         session.recording?.WriteVideo(message, message.Length);
                     }
-                    await ws.SendAsync(new ArraySegment<byte>(message), WebSocketMessageType.Binary, true, cts.Token);
+
+                    await desktop.SendLock.WaitAsync(cts.Token);
+                    try {
+                        await ws.SendAsync(new ArraySegment<byte>(message), WebSocketMessageType.Binary, true, cts.Token);
+                    }
+                    finally {
+                        desktop.SendLock.Release();
+                    }
                 }
                 else {
                     string error = await HandleLogin(ws, connection, session, message, cts.Token);
@@ -449,6 +463,7 @@ internal static partial class RustDesk {
                         }
 
                         await ws.SendAsync(new ArraySegment<byte>(message), WebSocketMessageType.Binary, true, cts.Token);
+                        RemoteDesktop.Open(desktop);
                     }
                 }
 
@@ -508,8 +523,16 @@ internal static partial class RustDesk {
             string error = null;
             bool peerInfo = false;
             while (response.Next()) {
-                if (response.Field == 1) error = response.String();
-                else if (response.Field == 2) peerInfo = true;
+                if (response.Field == 1) {
+                    error = response.String();
+                }
+                else if (response.Field == 2) {
+                    peerInfo = true;
+                    ProtoReader info = response.Nested();
+                    while (info.Next()) {
+                        if (info.Field == 3) session.platform = info.String();
+                    }
+                }
             }
 
             if (peerInfo) {
@@ -603,7 +626,7 @@ internal static partial class RustDesk {
         }
     }
 
-    private static async Task PumpToHost(HttpListenerContext ctx, WebSocket ws, Connection connection, Session session, CancellationTokenSource cts) {
+    private static async Task PumpToHost(HttpListenerContext ctx, WebSocket ws, DesktopSession desktop, Connection connection, Session session, CancellationTokenSource cts) {
         byte[] buffer = new byte[8192];
 
         try {
@@ -616,9 +639,13 @@ internal static partial class RustDesk {
                 //the gateway is closing, what the client sends before its reply has nowhere to go
                 if (ws.State == WebSocketState.CloseSent) continue;
 
+                //text is the login before it is through, then the window's answers for the remote desktop calls
                 if (received.Value.isText) {
                     if (!session.authorized) {
                         await HandleLoginAnswer(connection, session, Encoding.UTF8.GetString(received.Value.message), cts.Token);
+                    }
+                    else if (Auth.IsAuthenticatedAndAuthorized(ctx, "/ws/rustdesk")) {
+                        desktop.OnWindowMessage(received.Value.message);
                     }
                     continue;
                 }
@@ -1162,6 +1189,8 @@ internal static partial class RustDesk {
         }
 
         public ProtoWriter Bool(int field, bool value) => Varint(field, value ? 1UL : 0UL);
+
+        public ProtoWriter Sint32(int field, int value) => Varint(field, (uint)(value << 1 ^ value >> 31));
 
         public ProtoWriter Bytes(int field, ReadOnlySpan<byte> value) {
             if (value.Length == 0) return this;

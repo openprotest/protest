@@ -24,7 +24,7 @@ namespace Protest.Protocols;
 //the client sends its X.224 connection request wrapped in a DER encoded RDCleanPath PDU, the gateway forwards it,
 //upgrades the server connection to TLS and returns the X.224 response along with the server's certificate chain.
 //From then on the client speaks plain RDP over the WebSocket and the gateway carries it over the TLS connection.
-internal static class Rdp {
+internal static partial class Rdp {
 
     private const int DEFAULT_PORT = 3389;
     private const int HANDSHAKE_TIMEOUT = 20_000;
@@ -99,6 +99,7 @@ internal static class Rdp {
         int port = DEFAULT_PORT;
         bool established = false;
         SessionRecording recording = null;
+        DesktopSession desktop = null;
 
         //with a vault credential the gateway authenticates on the client's behalf and the password never reaches the browser
         bool serverSideAuth = !String.IsNullOrEmpty(credentialGuid);
@@ -312,10 +313,14 @@ internal static class Rdp {
                 await stream.FlushAsync();
             }
 
+            //A.R.E.S. can see and use the session from here on
+            desktop = new DesktopSession(ws, stream, origin, $"{host}:{port}", pointer, flow, recording, selectedProtocol == PROTOCOL_RDP) { Device = deviceFile, Request = ctx.Request.QueryString["ares"] };
+            RemoteDesktop.Open(desktop);
+
             using CancellationTokenSource cts = new CancellationTokenSource();
 
-            Task upstream   = PumpToServer(ctx, ws, stream, cts, recorder, flow, pointer, connectRewriter);
-            Task downstream = PumpToWs(ws, stream, cts, recorder, flow, pointer);
+            Task upstream   = PumpToServer(ctx, ws, desktop, stream, cts, recorder, flow, pointer, connectRewriter);
+            Task downstream = PumpToWs(ws, desktop, stream, cts, recorder, flow, pointer);
 
             await Task.WhenAny(upstream, downstream);
 
@@ -334,6 +339,8 @@ internal static class Rdp {
             Logger.Error(ex);
         }
         finally {
+            RemoteDesktop.Close(desktop);
+
             if (established) {
                 Logger.Action(origin, "Remote-access", $"Close RDP connection to {host}:{port}");
             }
@@ -955,7 +962,7 @@ internal static class Rdp {
         return false;
     }
 
-    private static async Task PumpToServer(HttpListenerContext ctx, WebSocket ws, Stream stream, CancellationTokenSource cts, StreamRecorder recorder, FlowControl flow, PointerTracker pointer, ConnectInitialRewriter connectRewriter = null) {
+    private static async Task PumpToServer(HttpListenerContext ctx, WebSocket ws, DesktopSession desktop, Stream stream, CancellationTokenSource cts, StreamRecorder recorder, FlowControl flow, PointerTracker pointer, ConnectInitialRewriter connectRewriter = null) {
         ClientInfoOptimizer optimizer = new ClientInfoOptimizer();
         byte[] buffer = new byte[2048]; //input events are a few bytes each, larger messages are assembled
 
@@ -967,10 +974,13 @@ internal static class Rdp {
                 //the gateway is closing, what the client sends before its reply has nowhere to go
                 if (ws.State == WebSocketState.CloseSent) continue;
 
-                //IronRDP only sends binary messages, text ones are the window's flow control acknowledgements
+                //IronRDP only sends binary messages, text ones are the window's: flow control acknowledgements, and answers for the remote desktop calls
                 if (received.Value.isText) {
                     if (long.TryParse(received.Value.message, out long processed)) {
                         flow.Acknowledge(processed);
+                    }
+                    else {
+                        desktop.OnWindowMessage(received.Value.message);
                     }
                     continue;
                 }
@@ -984,8 +994,14 @@ internal static class Rdp {
                 recorder?.ObserveClient(message);
                 pointer.ObserveClient(message);
 
-                await stream.WriteAsync(message, cts.Token);
-                await stream.FlushAsync(cts.Token);
+                await desktop.WriteLock.WaitAsync(cts.Token);
+                try {
+                    await stream.WriteAsync(message, cts.Token);
+                    await stream.FlushAsync(cts.Token);
+                }
+                finally {
+                    desktop.WriteLock.Release();
+                }
             }
         }
         catch (OperationCanceledException) { }
@@ -1015,7 +1031,7 @@ internal static class Rdp {
         return (ms.ToArray(), isText);
     }
 
-    private static async Task PumpToWs(WebSocket ws, Stream stream, CancellationTokenSource cts, StreamRecorder recorder, FlowControl flow, PointerTracker pointer) {
+    private static async Task PumpToWs(WebSocket ws, DesktopSession desktop, Stream stream, CancellationTokenSource cts, StreamRecorder recorder, FlowControl flow, PointerTracker pointer) {
         //screen updates come in bursts, larger reads mean fewer WebSocket messages for the client to handle
         byte[] buffer = new byte[65_536];
         string reason = null;
@@ -1030,14 +1046,22 @@ internal static class Rdp {
                 }
                 flow.Consume(count);
                 recorder?.ObserveServer(buffer, count);
-                await ws.SendAsync(new ArraySegment<byte>(buffer, 0, count), WebSocketMessageType.Binary, true, cts.Token);
 
                 //text messages would corrupt IronRDP's stream, they go only to a window that intercepts them
                 List<string> pointers = pointer.ObserveServer(buffer, count);
-                if (pointers is not null && flow.Enabled) {
-                    foreach (string message in pointers) {
-                        await ws.SendAsync(System.Text.Encoding.UTF8.GetBytes(message), WebSocketMessageType.Text, true, cts.Token);
+
+                await desktop.SendLock.WaitAsync(cts.Token);
+                try {
+                    await ws.SendAsync(new ArraySegment<byte>(buffer, 0, count), WebSocketMessageType.Binary, true, cts.Token);
+
+                    if (pointers is not null && flow.Enabled) {
+                        foreach (string message in pointers) {
+                            await ws.SendAsync(System.Text.Encoding.UTF8.GetBytes(message), WebSocketMessageType.Text, true, cts.Token);
+                        }
                     }
+                }
+                finally {
+                    desktop.SendLock.Release();
                 }
             }
         }
@@ -1617,6 +1641,10 @@ internal static class Rdp {
         private MemoryStream fragments;
         private int fragmentCode;
 
+        //The server sends fast-path output only once the connection sequence is over, input fits from then on.
+        private volatile bool active;
+        public bool Active => active;
+
         public void ObserveClient(byte[] message) {
             if (!started && IsSlowPath(message)) {
                 started = true;
@@ -1675,6 +1703,7 @@ internal static class Rdp {
 
         private void ParseFastPath(ref List<string> messages) {
             if ((frame[0] & 0xc0) != 0) return; //encrypted, standard RDP security
+            active = true;
 
             int p = (frame[1] & 0x80) != 0 ? 3 : 2;
 

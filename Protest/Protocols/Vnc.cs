@@ -12,10 +12,11 @@ using Protest.Http;
 
 namespace Protest.Protocols;
 
-internal static class Vnc {
+internal static partial class Vnc {
 
     private const int DEFAULT_PORT = 5900;
     private const int HANDSHAKE_TIMEOUT = 20_000;
+    private const int MAX_CLIENT_MESSAGE_LENGTH = 4 * 1024 * 1024; //a pasted clipboard, or a screenshot for A.R.E.S.
 
     private const byte SECURITY_NONE = 1;
     private const byte SECURITY_VNC_AUTH = 2;
@@ -81,6 +82,7 @@ internal static class Vnc {
 
         TcpClient tcp = new TcpClient();
         SessionRecording recording = null;
+        DesktopSession desktop = null;
         bool established = false;
 
         try {
@@ -136,10 +138,14 @@ internal static class Vnc {
                 await stream.FlushAsync();
             }
 
+            //A.R.E.S. can see and use the session from here on
+            desktop = new DesktopSession(ws, stream, origin, $"{host}:{port}", recording) { Device = deviceFile, Request = ctx.Request.QueryString["ares"] };
+            RemoteDesktop.Open(desktop);
+
             using CancellationTokenSource cts = new CancellationTokenSource();
 
-            Task upstream   = PumpToTcp(ctx, ws, stream, cts, recording);
-            Task downstream = PumpToWs(ws, stream, cts, recording);
+            Task upstream   = PumpToTcp(ctx, ws, desktop, stream, cts, recording);
+            Task downstream = PumpToWs(ws, desktop, stream, cts, recording);
 
             await Task.WhenAny(upstream, downstream);
             cts.Cancel();
@@ -154,6 +160,8 @@ internal static class Vnc {
             Logger.Error(ex);
         }
         finally {
+            RemoteDesktop.Close(desktop);
+
             if (established) {
                 Logger.Action(origin, "Remote-access", $"Close VNC connection to {host}:{port}");
             }
@@ -325,12 +333,14 @@ internal static class Vnc {
         return true;
     }
 
-    private static async Task PumpToTcp(HttpListenerContext ctx, WebSocket ws, NetworkStream stream, CancellationTokenSource cts, SessionRecording recording) {
+    private static async Task PumpToTcp(HttpListenerContext ctx, WebSocket ws, DesktopSession desktop, NetworkStream stream, CancellationTokenSource cts, SessionRecording recording) {
+        byte[] buffer = new byte[8192];
+
         try {
             while (ws.State == WebSocketState.Open && !cts.IsCancelled()) {
 
-                byte[] message = await WebSocketHelper.WsReadBinary(ws, cts.Token, 8192);
-                if (message is null) {
+                (byte[] message, bool isText)? received = await ReceiveMessage(ws, buffer, cts.Token);
+                if (received is null) {
                     return; //close frame received
                 }
 
@@ -338,24 +348,45 @@ internal static class Vnc {
                     return;
                 }
 
-                if (recording is not null && HasUserInput(message)) {
+                //text is the window's, for the remote desktop calls, never the server's
+                if (received.Value.isText) {
+                    desktop.OnWindowMessage(received.Value.message);
+                    continue;
+                }
+
+                byte[] message = received.Value.message;
+                bool complete = ReadClientMessages(message, out bool input, out bool encodings);
+
+                if (recording is not null && complete && input) {
                     recording.MarkInteracted();
                 }
 
-                await stream.WriteAsync(message, cts.Token);
-                await stream.FlushAsync(cts.Token);
+                await desktop.WriteLock.WaitAsync(cts.Token);
+                try {
+                    await stream.WriteAsync(message, cts.Token);
+                    await stream.FlushAsync(cts.Token);
+                }
+                finally {
+                    desktop.WriteLock.Release();
+                }
+
+                if (complete && encodings) desktop.Ready = true;
             }
         }
         catch (OperationCanceledException) { }
         catch (WebSocketException) { }
         catch (IOException) { }
+        catch (InvalidDataException) { } //too large a message
         finally {
             cts.Cancel();
         }
     }
 
-    private static bool HasUserInput(byte[] message) {
-        bool input = false;
+    //Whether the message is whole client messages, and whether they carry the user's input, or the encodings the client
+    //sends once the handshake is over.
+    internal static bool ReadClientMessages(byte[] message, out bool input, out bool encodings) {
+        input = false;
+        encodings = false;
         int i = 0;
 
         while (i < message.Length) {
@@ -369,6 +400,7 @@ internal static class Vnc {
             case 2: //SetEncodings
                 if (i + 4 > message.Length) return false;
                 length = 4 + 4 * (message[i + 2] << 8 | message[i + 3]);
+                encodings = true;
                 break;
 
             case 3: //FramebufferUpdateRequest
@@ -406,10 +438,10 @@ internal static class Vnc {
             i += length;
         }
 
-        return input && i == message.Length;
+        return i == message.Length;
     }
 
-    private static async Task PumpToWs(WebSocket ws, NetworkStream stream, CancellationTokenSource cts, SessionRecording recording) {
+    private static async Task PumpToWs(WebSocket ws, DesktopSession desktop, NetworkStream stream, CancellationTokenSource cts, SessionRecording recording) {
         byte[] buffer = new byte[8192];
 
         try {
@@ -417,7 +449,14 @@ internal static class Vnc {
                 int count = await stream.ReadAsync(buffer, cts.Token);
                 if (count == 0) return; //remote host closed the connection
                 recording?.WriteVideo(buffer, count);
-                await ws.SendAsync(new ArraySegment<byte>(buffer, 0, count), WebSocketMessageType.Binary, true, cts.Token);
+
+                await desktop.SendLock.WaitAsync(cts.Token);
+                try {
+                    await ws.SendAsync(new ArraySegment<byte>(buffer, 0, count), WebSocketMessageType.Binary, true, cts.Token);
+                }
+                finally {
+                    desktop.SendLock.Release();
+                }
             }
         }
         catch (OperationCanceledException) { }
@@ -426,6 +465,26 @@ internal static class Vnc {
         finally {
             cts.Cancel();
         }
+    }
+
+    private static async Task<(byte[] message, bool isText)?> ReceiveMessage(WebSocket ws, byte[] buffer, CancellationToken token) {
+        WebSocketReceiveResult result = await ws.ReceiveAsync(new ArraySegment<byte>(buffer), token);
+        if (result.MessageType == WebSocketMessageType.Close) return null;
+
+        bool isText = result.MessageType == WebSocketMessageType.Text;
+        if (result.EndOfMessage) return (buffer[..result.Count], isText);
+
+        using MemoryStream ms = new MemoryStream();
+        ms.Write(buffer, 0, result.Count);
+
+        do {
+            result = await ws.ReceiveAsync(new ArraySegment<byte>(buffer), token);
+            if (result.MessageType == WebSocketMessageType.Close) return null;
+            ms.Write(buffer, 0, result.Count);
+            if (ms.Length > MAX_CLIENT_MESSAGE_LENGTH) throw new InvalidDataException("The message is too large");
+        } while (!result.EndOfMessage);
+
+        return (ms.ToArray(), isText);
     }
 
     private static bool IsCancelled(this CancellationTokenSource cts) => cts.Token.IsCancellationRequested;

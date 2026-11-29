@@ -532,6 +532,13 @@
 	opacity: .75;
 }
 
+.ares-box .ares-tool[data-tool="remote_desktop"] .ares-image-thumbnail {
+	grid-column: 1 / -1;
+	max-width: min(360px, 100%);
+	max-height: 220px;
+	margin: 2px 0 6px 0;
+}
+
 .ares-box .ares-tool-raw {
 	grid-column: 1 / -1;
 	margin: 0;
@@ -1233,7 +1240,6 @@
 	outline-offset: 2px;
 }
 
-/*Screen sharing, on the left: subtle until sharing, then the screenshot button shows beside it.*/
 .ares-composer-icon {
 	flex: none;
 	display: grid;
@@ -1244,21 +1250,19 @@
 	height: 28px;
 	margin: 0;
 	padding: 0;
-	border-radius: 50%;
+	border-radius: 4px;
 	font-size: inherit;
-	font-weight: 600;
 	color: var(--clr-pane);
 	background-color: transparent;
 	box-shadow: none;
-	opacity: .6;
 	transition: opacity .2s, background-color .2s, color .2s;
 }
 
 .ares-composer-icon::before {
 	content: "";
-	width: 16px;
-	height: 16px;
-	background-color: currentColor;
+	width: 20px;
+	height: 20px;
+	background-color: var(--clr-contrast);
 	mask: url(mono/screenshare.svg) center / contain no-repeat;
 }
 
@@ -1273,8 +1277,8 @@
 }
 
 .ares-composer-icon:not(:disabled):hover {
-	opacity: 1;
-	background-color: rgb(128,128,128,.25);
+	background-color: rgba(0,0,0,.2);
+	box-shadow: rgba(0,0,0,.4) 0 0 0 1px !important;
 }
 
 .ares-composer-icon:focus {
@@ -1292,10 +1296,6 @@
 .ares-share.ares-sharing {
 	opacity: 1;
 	color: var(--clr-accent);
-}
-
-.ares-screenshot {
-	opacity: .9;
 }
 
 .ares-screenshot::before {
@@ -1344,8 +1344,8 @@
 
 .ares-box .ares-image-note::before {
 	content: "";
-	width: 14px;
-	height: 14px;
+	width: 16px;
+	height: 16px;
 	background-color: currentColor;
 	mask: url(mono/screenrecord.svg) center / contain no-repeat;
 }
