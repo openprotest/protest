@@ -21,7 +21,7 @@ internal static partial class Core {
             device   = new { type = "string", description = "A device in Pro-test's devices database, by name, hostname or IP address. Leave it out for all devices." },
             severity = new { type = "string", description = $"Severities to include, separated by commas: {String.Join(", ", severities).ToLowerInvariant()}. Defaults to {defaultSeverities}." },
             search   = new { type = "string", description = "Text the entries must contain, ignoring case." },
-            before   = new { type = "string", description = "A UTC time, as yyyy-MM-dd HH:mm:ss: only entries at or before it, to read further back." },
+            before   = new { type = "string", description = "A UTC time in the format yyyy-MM-dd HH:mm:ss. Only entries at or before it are returned, to read further back." },
             limit    = new { type = "integer", description = $"Number of entries, at most {MAX_TOOL_ROWS}. Defaults to {DEFAULT_LOG_ENTRIES}." }
         }
     };

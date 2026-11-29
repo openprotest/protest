@@ -103,6 +103,50 @@ public class AresToolTests {
         Assert.That(OfferedTools(payloads[0]), Is.EqualTo(NETWORK_TOOLS.Append("load_database")));
     }
 
+    //A shell can also ping, so the network checks load with the shells, whether these start loaded or load during the request.
+    [Test]
+    public async Task NetworkToolsLoadWithTheShells() {
+        SignIn(Auth.PopulateAccessPath(["ares:write", "network utilities:write", "devices:read", "terminal:write"]));
+        List<JsonDocument> earlier = await ChatAsync(null, ["terminal_session"], ANSWER);
+        List<JsonDocument> loading = await ChatAsync(ToolCall("load_remote_access", "{}"), ANSWER);
+
+        string[] expected = [.. NETWORK_TOOLS, "load_database", "terminal_command", "terminal_session"];
+        Assert.Multiple(() => {
+            Assert.That(OfferedTools(earlier[0]), Is.EqualTo(expected));
+            Assert.That(OfferedTools(loading[0]), Is.EqualTo(new[] { "load_network", "load_database", "load_remote_access" }));
+            Assert.That(OfferedTools(loading[1]), Is.EqualTo(expected));
+        });
+    }
+
+    //The shells point to the network tools that do what a command could, only to the ones the user has: a call to another tool fails the response.
+    [Test]
+    public async Task ShellsPointToTheUsersNetworkTools() {
+        SignIn(Auth.PopulateAccessPath(["ares:write", "network utilities:write", "terminal:write"]));
+        string with = ToolDescription((await ChatAsync(null, ["terminal_command"], ANSWER))[0], "terminal_command");
+
+        SignIn(Auth.PopulateAccessPath(["ares:write", "terminal:write"]));
+        string without = ToolDescription((await ChatAsync(null, ["terminal_command"], ANSWER))[0], "terminal_command");
+
+        Assert.Multiple(() => {
+            Assert.That(with, Does.Contain("For a check Pro-test has a tool for (ping, dns_lookup, traceroute, port_scan)"));
+            Assert.That(without, Does.Not.Contain("For a check Pro-test has a tool for"));
+        });
+    }
+
+    //Pro-test's resolvers put an answer's data in its name, and models read that as the owner: they get it as data.
+    //DNS over HTTPS answers name the owner and have their data already.
+    [Test]
+    public void DnsAnswersGiveTheirData() {
+        static string Shape(string json) => Encoding.UTF8.GetString(Ares.DnsAnswers(Encoding.UTF8.GetBytes(json)));
+
+        Assert.Multiple(() => {
+            Assert.That(Shape("{\"req\":[1],\"res\":[2],\"answer\":[{\"type\":\"A\",\"name\":\"192.0.2.1\",\"ttl\":\"299\"}]}"),
+                Is.EqualTo("{\"answer\":[{\"type\":\"A\",\"ttl\":\"299\",\"data\":\"192.0.2.1\"}]}"));
+            Assert.That(Shape("{\"answer\":[{\"name\":\"example.com.\",\"type\":1,\"data\":\"192.0.2.1\"}]}"),
+                Is.EqualTo("{\"answer\":[{\"name\":\"example.com.\",\"type\":1,\"data\":\"192.0.2.1\"}]}"));
+        });
+    }
+
     //WMI is a Windows API, other servers do not offer it to anyone.
     [TestCase("snmp polling:write", new[] { "snmp_get", "snmp_walk" })]
     [TestCase("wmi:write", new[] { "wmi_query" })]
@@ -598,24 +642,23 @@ public class AresToolTests {
         }
     }
 
-    //Earlier requests reach the model as text only: the session tool names the user's open sessions, so a later request can reuse one.
+    //Earlier requests reach the model as text only: the session tool and its one-off command name the user's open sessions, so a later request can reuse one.
     [Test]
     [Platform(Exclude = "Win")]
     public async Task OpenSessionsAreListedForLaterRequests() {
         SignIn(Auth.PopulateAccessPath(["ares:write", "terminal:write"]));
-        string Description(JsonDocument payload) => payload.RootElement.GetProperty("tools").EnumerateArray()
-            .First(tool => tool.GetProperty("function").GetProperty("name").GetString() == "terminal_session")
-            .GetProperty("function").GetProperty("description").GetString()!;
-
         RemoteSession.Session session = await Terminal.OpenSessionAsync(sessionId);
         try {
-            string listed = Description((await ChatAsync(null, ["terminal_session"], ANSWER))[0]);
+            JsonDocument open = (await ChatAsync(null, ["terminal_session"], ANSWER))[0];
             RemoteSession.End(session);
-            string none = Description((await ChatAsync(null, ["terminal_session"], ANSWER))[0]);
+            JsonDocument closed = (await ChatAsync(null, ["terminal_session"], ANSWER))[0];
 
+            //the one-off command names the open sessions too, and nothing when there are none
             Assert.Multiple(() => {
-                Assert.That(listed, Does.Contain(session.Id).And.Contain("reuse"));
-                Assert.That(none, Does.Contain("No session of this kind is open now").And.Not.Contain(session.Id));
+                Assert.That(ToolDescription(open, "terminal_session"), Does.Contain(session.Id).And.Contain("reuse"));
+                Assert.That(ToolDescription(open, "terminal_command"), Does.Contain(session.Id).And.Contain("reuse with terminal_session"));
+                Assert.That(ToolDescription(closed, "terminal_session"), Does.Contain("No session of this kind is open now").And.Not.Contain(session.Id));
+                Assert.That(ToolDescription(closed, "terminal_command"), Does.Not.Contain(session.Id).And.Not.Contain("Open sessions"));
             });
         }
         finally {
@@ -663,7 +706,7 @@ public class AresToolTests {
 
     [Test]
     public void TerminalActionsAreLoggedOnBehalfOfTheUser() {
-        Assert.That(RemoteSession.AresOrigin("alice"), Is.EqualTo("A.R.E.S o.b.o alice"));
+        Assert.That(RemoteSession.AresOrigin("alice"), Is.EqualTo("A.R.E.S o/b/o alice"));
     }
 
     //Supervised, a call waits for the user and only an allowed one runs. Without an answer it does not run either.
@@ -813,6 +856,10 @@ public class AresToolTests {
         payload.RootElement.TryGetProperty("tools", out JsonElement tools)
             ? tools.EnumerateArray().Select(tool => tool.GetProperty("function").GetProperty("name").GetString()!).ToArray()
             : [];
+
+    private static string ToolDescription(JsonDocument payload, string name) => payload.RootElement.GetProperty("tools").EnumerateArray()
+        .First(tool => tool.GetProperty("function").GetProperty("name").GetString() == name)
+        .GetProperty("function").GetProperty("description").GetString()!;
 
     private static string ToolCall(string name, string arguments) =>
         $"{{\"message\":{{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{{\"function\":{{\"name\":\"{name}\",\"arguments\":{arguments}}}}}]}},\"done\":true}}";

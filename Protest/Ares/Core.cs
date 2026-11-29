@@ -503,12 +503,21 @@ internal static partial class Core {
         //A group is offered as its loader until it is needed, then as its tools. The groups used earlier in the conversation start loaded.
         Tool[] authorizedTools = AuthorizedTools(ctx);
         HashSet<string> groups = authorizedTools.Select(tool => tool.Group).ToHashSet();
-        HashSet<string> loaded = authorizedTools.Where(tool => usedTools?.Contains(tool.Name) == true).Select(tool => tool.Group).ToHashSet();
+        HashSet<string> loaded = new HashSet<string>();
+
+        //A group loads with the ones it names in With, those the user has.
+        void Load(IEnumerable<string> names) {
+            foreach (string name in names) {
+                if (groups.Contains(name) && loaded.Add(name)) Load(toolGroups.First(group => group.Name == name).With ?? []);
+            }
+        }
+
+        Load(authorizedTools.Where(tool => usedTools?.Contains(tool.Name) == true).Select(tool => tool.Group));
 
         void OfferTools() {
             if (authorizedTools.Length == 0) return;
             payload["tools"] = ProviderTools(type, toolGroups.Where(group => groups.Contains(group.Name)).SelectMany(group => loaded.Contains(group.Name)
-                ? authorizedTools.Where(tool => tool.Group == group.Name).Select(tool => DescribeSessions(tool, ctx))
+                ? authorizedTools.Where(tool => tool.Group == group.Name).Select(tool => DescribeRemote(tool, ctx, authorizedTools))
                 : [ToolGateway(group, authorizedTools)]));
             if (IsOpenAiCompatible(type)) payload["tool_choice"] = "auto";
         }
@@ -595,7 +604,7 @@ internal static partial class Core {
             wanted.ExceptWith(loaded);
 
             if (wanted.Count > 0) {
-                loaded.UnionWith(wanted);
+                Load(wanted);
                 OfferTools();
                 if (!String.IsNullOrWhiteSpace(reply.Text)) separate = true;
                 continue;
@@ -618,7 +627,7 @@ internal static partial class Core {
 
             //The groups of the tools that ran are loaded for the next round.
             int count = loaded.Count;
-            loaded.UnionWith(results.Select(result => authorizedTools.First(tool => tool.Name == result.Name).Group));
+            Load(results.Select(result => authorizedTools.First(tool => tool.Name == result.Name).Group));
             if (loaded.Count != count) {
                 OfferTools();
             }

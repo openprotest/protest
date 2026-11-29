@@ -55,18 +55,36 @@ internal static partial class Core {
         return SessionRefusal(session?.Kind == kind ? session : null);
     }
 
-    //Earlier requests reach the model as text, without their tool results: the description names the user's open sessions,
-    //so a later request can find and reuse one.
-    private static Tool DescribeSessions(Tool tool, HttpListenerContext ctx) {
-        if (tool.Session is null) return tool;
+    //A shell can also ping or resolve, and models reach for a shell they already use, even on an unrelated request.
+    private static readonly string[] CHECK_TOOLS = ["ping", "dns_lookup", "traceroute", "port_scan"];
 
-        string[] open = RemoteSession.List(Auth.GetPrincipal(ctx), tool.Session)
-            .Select(session => $"{session.Id} ({session.Target}{(session.CurrentState == RemoteSession.State.TakenOver ? ", the user has it open in a window too" : String.Empty)})")
-            .ToArray();
+    //Each request, the remote tools point to what the user has now: their network tools, as a call to a tool they lack fails the response,
+    //and their open sessions, as earlier requests reach the model as text, without tool results.
+    //A one-off tool names the sessions of its route too: models pick it for a single command, even when the user asks for the open session.
+    private static Tool DescribeRemote(Tool tool, HttpListenerContext ctx, Tool[] authorized) {
+        Tool sessionTool = tool.Session is not null ? tool : tools.FirstOrDefault(other => other.Session is not null && other.Path == tool.Path);
+        if (sessionTool is null) return tool;
 
-        return tool with {
-            Description = $"{tool.Description} {(open.Length == 0 ? "No session of this kind is open now." : $"Open sessions you can reuse, by id: {String.Join("; ", open)}.")}"
-        };
+        List<string> notes = new List<string>();
+
+        string checks = String.Join(", ", CHECK_TOOLS.Where(name => authorized.Any(other => other.Name == name)));
+        if (checks.Length > 0) {
+            notes.Add(sessionTool.Session == "terminal"
+                ? $"For a check Pro-test has a tool for ({checks}), call that tool instead of a command in this shell, unless the user asks for the shell."
+                : $"For a check Pro-test has a tool for ({checks}), call that tool, unless the user asks to run the check from the remote host itself.");
+        }
+
+        string open = String.Join("; ", RemoteSession.List(Auth.GetPrincipal(ctx), sessionTool.Session)
+            .Select(session => $"{session.Id} ({session.Target}{(session.CurrentState == RemoteSession.State.TakenOver ? ", the user has it open in a window too" : String.Empty)})"));
+
+        if (tool.Session is not null) {
+            notes.Add(open.Length == 0 ? "No session of this kind is open now." : $"Open sessions to reuse, by id: {open}.");
+        }
+        else if (open.Length > 0) {
+            notes.Add($"Open sessions to reuse with {sessionTool.Name}, by id: {open}.");
+        }
+
+        return notes.Count == 0 ? tool : tool with { Description = String.Join(" ", [tool.Description, .. notes]) };
     }
 
     //A session the user took over stays A.R.E.S.'s too.
@@ -297,11 +315,11 @@ internal static partial class Core {
 
     //The parameters of the tools. Every session tool takes the same ones to use an open session.
     private static object SessionProperties => new {
-        session   = new { type = "string", description = "Id of an open session." },
-        open      = new { type = "boolean", description = "Open a new session, even when one of this kind is open." },
+        session   = new { type = "string", description = "Id of the open session to use, from an earlier result or the list of open sessions." },
+        open      = new { type = "boolean", description = "True to open a new session, even when one of this kind is open." },
         input     = new { type = "string", description = "Text to type, such as a command; Enter is pressed after it. Leave it out to only read new output." },
-        interrupt = new { type = "boolean", description = "Press Ctrl+C to stop the running command." },
-        close     = new { type = "boolean", description = "Close the session." },
+        interrupt = new { type = "boolean", description = "True to press Ctrl+C and stop the running command." },
+        close     = new { type = "boolean", description = "True to close the session." },
         wait      = new { type = "integer", description = $"Longest wait for output in seconds, at most 120. Defaults to {DEFAULT_SESSION_WAIT}." }
     };
 
@@ -321,7 +339,7 @@ internal static partial class Core {
 
     private static object LoginTarget(string protocol) => new {
         device     = new { type = "string", description = $"A device in Pro-test's devices database, by name, hostname or IP address. Its address and saved {protocol} login are used." },
-        host       = new { type = "string", description = "A hostname or IP address, with :port for a port other than the usual one, when there is no device." },
+        host       = new { type = "string", description = "A hostname or IP address, with :port for a port other than the usual one. Only for a target that is not in the devices database." },
         credential = new { type = "string", description = "A credential saved in Pro-test's vault, only when the user names one. It replaces the device's saved login." }
     };
 
@@ -332,7 +350,7 @@ internal static partial class Core {
 
     private static object WinRmTarget => new {
         device = new { type = "string", description = "A Windows device in Pro-test's devices database, by name, hostname or IP address." },
-        host   = new { type = "string", description = "A Windows hostname or IP address, when there is no device." }
+        host   = new { type = "string", description = "A Windows hostname or IP address. Only for a target that is not in the devices database." }
     };
 
     private static object SerialProperties => new {
@@ -344,10 +362,14 @@ internal static partial class Core {
         flowControl = new { type = "string", @enum = new[] { "none", "hardware" }, description = "Defaults to none." }
     };
 
-    private const string SESSION_GUIDANCE = "Open a session by giving its target, if it has one, then pass the session id from the result in later calls. A call with neither uses the only open session of this kind; set open to start another one. Each call types the input, presses Enter, and returns the new output once it pauses. Output can pause before a command ends: when running is true or the command is not done, call again without input to read more. A session stays open after you reply, until you or the user close it: on later requests, reuse an open session to the same target instead of opening one, and read its output first if you have not seen it lately. The user can take a session over in its window and type in it too: you keep your access, and the output includes what they typed. If a command asks for a password, do not answer it: ask the user to take over and type it, then read the output to continue. Close sessions you no longer need.";
+    private const string SESSION_GUIDANCE = "To keep working in a session, pass its session id from an earlier result. A call with no session id and no target uses the only open session of this kind; set open to true to open another one. Each call types the input, presses Enter, and returns the new output once it stops for a moment. If running is true, or the output does not end at a prompt, the command may still be running: call again with the session id and no input to read more. Sessions stay open after you reply, until you or the user close them. On a later request, reuse an open session to the same target instead of opening a new one, and first read its output, with no input, as the user may have typed in it. The user can take a session over in its window: you can still use it, and the output includes what they type. If the output asks for a password, never type one: ask the user to take over and type it, then read the output. Close a session, with close set to true, when you no longer need it.";
 
     //One-off tools point to a session that is already open.
-    private const string REUSE_GUIDANCE = "If a session to the same target is already open, from this request or an earlier one, use it instead.";
+    private static string Reuse(string sessionTool) =>
+        $"If a session to the same target is already open, from this request or an earlier one, send the command with {sessionTool} and its session id instead.";
+
+    //A one-off command has no one to answer it, and nothing stops it but its time limit.
+    private const string RUNS_TO_END = "The command must finish on its own and can not answer prompts: one that runs until stopped, such as tail -f, is stopped at the time limit.";
 
     //The time limit of a command, and how long a command without one waits for its output.
     private static string TIME_LIMIT => $"Time limit in seconds, at most 900, after which the command is stopped. Defaults to {DEFAULT_COMMAND_TIMEOUT}.";

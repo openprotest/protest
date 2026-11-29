@@ -65,7 +65,7 @@ internal static partial class RemoteSession {
 
     private static readonly ConcurrentDictionary<string, Session> sessions = new ConcurrentDictionary<string, Session>();
 
-    internal static string AresOrigin(string username) => $"A.R.E.S o.b.o {username}";
+    internal static string AresOrigin(string username) => $"A.R.E.S o/b/o {username}";
 
     internal static void EnsureRoom(string owner) {
         if (sessions.Values.Count(session => session.Owner == owner && session.CurrentState == State.Open) >= MAX_SESSIONS_PER_USER) {

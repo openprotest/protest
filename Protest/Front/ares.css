@@ -612,12 +612,23 @@
 	background-color: rgba(0,0,0,.2);
 }
 
-.ares-box .ares-tool-actions {
+.ares-box .ares-tool-footer {
 	grid-column: 1 / -1;
 	display: flex;
-	justify-content: flex-end;
+	align-items: center;
 	gap: 6px;
 	margin-top: 2px;
+}
+
+.ares-box .ares-tool-footer > .ares-tool-note {
+	flex: 1;
+	min-width: 0;
+}
+
+.ares-box .ares-tool-actions {
+	display: flex;
+	gap: 6px;
+	margin-left: auto;
 }
 
 .ares-box .ares-tool-actions > button {
@@ -681,9 +692,16 @@
 	border-radius: 3px;
 	font-size: 12px;
 	color: inherit;
-	background-color: var(--clr-accent);
 	box-shadow: none;
 	animation: none !important;
+}
+
+.ares-box .ares-approval > button:nth-child(1) {
+	background-color: var(--clr-accent);
+}
+
+.ares-box .ares-approval > button:nth-child(2) {
+	background-color: var(--clr-control);
 }
 
 .ares-box .ares-approval > button:focus,

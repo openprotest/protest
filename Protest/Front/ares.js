@@ -2091,14 +2091,20 @@ class Ares extends Window {
 			: result.timedOut ? "Timed out" : typeof result.exitCode === "number" ? `Exit code ${result.exitCode}` : null;
 		const note = Ares.CreateToolNote(doc, state ?? "");
 		note.hidden = !state;
-		body.appendChild(note);
 
-		if (!session || result.closed) return;
+		if (!session || result.closed) {
+			body.appendChild(note);
+			return;
+		}
 
+		//the state and the buttons share a line
+		const footer = doc.createElement("div");
+		footer.className = "ares-tool-footer";
 		const actions = doc.createElement("div");
 		actions.className = "ares-tool-actions";
 		actions.dataset.session = result.session;
-		body.appendChild(actions);
+		footer.append(note, actions);
+		body.appendChild(footer);
 
 		const AddButton = (text, action, onclick)=> {
 			const button = doc.createElement("button");
@@ -2261,7 +2267,7 @@ class Ares extends Window {
 			body.appendChild(Ares.CreateToolNote(doc, `Resolved as ${result.replace}`));
 		}
 
-		//Pro-test's resolver lists answers as {type, name, ttl}, DNS over HTTPS as {type, data, TTL}.
+		//Answers are {type, data, ttl}, {type, name, ttl} in earlier conversations, and from DNS over HTTPS {type, name, data, TTL}, where name is the owner.
 		const answers = Array.isArray(result.answer) ? result.answer : Array.isArray(result.Answer) ? result.Answer : null;
 		if (!answers) return;
 
@@ -2269,7 +2275,7 @@ class Ares extends Window {
 			//mDNS answers also name the device that responded.
 			const ttl = answer.ttl ?? answer.TTL;
 			const detail = [answer.remote, ttl !== undefined ? `TTL ${ttl}` : null].filter(Boolean).join(" \u00b7 ");
-			const row = Ares.CreateToolRow(doc, RecordColor(answer.type), RecordName(answer.type), String(answer.name ?? answer.data ?? ""), detail || null);
+			const row = Ares.CreateToolRow(doc, RecordColor(answer.type), RecordName(answer.type), String(answer.data ?? answer.name ?? ""), detail || null);
 			row.classList.add("ares-tool-record");
 			body.appendChild(row);
 		}
