@@ -258,6 +258,7 @@ class Log extends Window {
 			element.style.backgroundImage = {
 				"AAA"           : "url(mono/rbac.svg)",
 				"API"           : "url(mono/carabiner.svg)",
+				"A.R.E.S."      : "url(mono/ares.svg)",
 				"Integration"   : "url(mono/integration.svg)",
 				"Backup"        : "url(mono/backup.svg)",
 				"Certificate"   : "url(mono/certificate.svg)",
