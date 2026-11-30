@@ -47,7 +47,7 @@ public class AresMonitoringTests {
     }
 
     //The monitoring tools load as their own group, each with its route.
-    [TestCase("manage hosts:write", new[] { "device_history" })]
+    [TestCase("manage hosts:write", new[] { "device_history", "wake_device" })]
     [TestCase("watchdog:write", new[] { "watchdog" })]
     [TestCase("issues:write", new[] { "issues" })]
     [TestCase("devices:read", new[] { "search_devices", "change_history" })]

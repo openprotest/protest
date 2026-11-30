@@ -126,7 +126,7 @@ internal static partial class Core {
     //A shell can also ping, resolve or trace, and models pick a shell they have over a tool they still have to load, so the network checks load with the shells.
     private static readonly ToolGroup[] toolGroups = [
         new ToolGroup("network",  "load_network",       "network checks"),
-        new ToolGroup("database", "load_database",      "devices and users databases"),
+        new ToolGroup("database", "load_database",      OperatingSystem.IsWindows() ? "devices and users databases, and domain users' lock-outs" : "devices and users databases"),
         new ToolGroup("tools",    "load_tools",         "SNMP, WMI and stored logs (syslog, SNMP traps, Windows events)"),
         new ToolGroup("remote",   "load_remote_access", "remote access", With: ["network"],
             Note: "Given a device, they log in to it with its saved credentials on the server, so never ask the user for a username or password."),
@@ -450,6 +450,23 @@ internal static partial class Core {
         ),
 
         new Tool(
+            Name        : "wake_device",
+            Group       : "remote",
+            Path        : "/manage/device/wol",
+            Description : "Wake a device with Wake-on-LAN, as the button of its window does: Pro-test sends the magic packet for the device's MAC address to its subnet's broadcast address. Returns status ok once the packet is sent; the device takes a minute or two to start, so ping it to check. The device needs a MAC address and an IP address in Pro-test's devices database, and Wake-on-LAN enabled.",
+            Parameters  : new {
+                type = "object",
+                properties = new {
+                    device = new { type = "string", description = "A device in Pro-test's devices database, by name, hostname or IP address." }
+                },
+                required = new[] { "device" }
+            },
+            Defaults    : new Dictionary<string, string>(),
+            Handler     : WakeDevice,
+            Prepare     : PrepareWake
+        ),
+
+        new Tool(
             Name        : "terminal_command",
             Group       : "remote",
             Path        : "/ws/terminal",
@@ -574,6 +591,22 @@ internal static partial class Core {
                 Defaults    : new Dictionary<string, string>(),
                 Handler     : UseWinRmSession,
                 Session     : "winrm"
+            ),
+
+            new Tool(
+                Name        : "user_lockout",
+                Group       : "database",
+                Path        : "/ws/livestats/user",
+                Description : "Whether a user of Pro-test's users database is locked out of the domain, from Active Directory's lockoutTime attribute alone: when it was locked out, if it is. It only reads, and can not unlock: unlocking is the user's, in the user's window.",
+                Parameters  : new {
+                    type = "object",
+                    properties = new {
+                        user = new { type = "string", description = "A user in Pro-test's users database, by username, name or e-mail." }
+                    },
+                    required = new[] { "user" }
+                },
+                Defaults    : new Dictionary<string, string>(),
+                Handler     : UserLockout
             ),
 
             new Tool(

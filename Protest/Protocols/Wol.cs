@@ -7,14 +7,16 @@ using Protest.Http;
 namespace Protest.Protocols;
 
 internal static class Wol {
-    public static byte[] Wakeup(HttpListenerContext ctx) {
-        Dictionary<string, string> parameters = Listener.ParseQuery(ctx);
+    public static byte[] Wakeup(HttpListenerContext ctx) => Wakeup(Listener.ParseQuery(ctx));
 
+    //The device of the file parameter, by its MAC address on its subnet's broadcast address.
+    public static byte[] Wakeup(Dictionary<string, string> parameters) {
         if (parameters is null) {
             return Data.CODE_INVALID_ARGUMENT.Array;
         }
 
         parameters.TryGetValue("file", out string file);
+        if (file is null) return Data.CODE_INVALID_ARGUMENT.Array;
 
         string mac = String.Empty;
         string ip = String.Empty;
@@ -48,7 +50,7 @@ internal static class Wol {
             return Wakeup(mac, IPAddress.Parse(ip), IPAddress.Parse(mask));
         }
         catch (Exception ex) {
-            return Encoding.UTF8.GetBytes($"\"error\":\"{Data.EscapeJsonText(ex.Message)}\"");
+            return Encoding.UTF8.GetBytes($"{{\"error\":\"{Data.EscapeJsonText(ex.Message)}\"}}");
         }
     }
 
@@ -66,10 +68,10 @@ internal static class Wol {
             macDigits = new string[] { mac[..2], mac[2..4], mac[4..6], mac[6..8], mac[8..10], mac[10..12] };
         }
         else {
-            return "invalid mac address"u8.ToArray();
+            return "{\"error\":\"invalid mac address\"}"u8.ToArray();
         }
 
-        if (macDigits.Length != 6) return "invalid mac address"u8.ToArray();
+        if (macDigits.Length != 6) return "{\"error\":\"invalid mac address\"}"u8.ToArray();
 
         byte[] datagram = new byte[512];
 

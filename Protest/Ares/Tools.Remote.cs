@@ -301,6 +301,34 @@ internal static partial class Core {
     private static string LoginUsername(Login login) =>
         String.IsNullOrEmpty(login.Username) ? login.Methods?.FirstOrDefault()?.Username ?? String.Empty : login.Username;
 
+    //Wake-on-LAN, with the route of the device window's button, which reads the device's MAC address, address and mask from its file.
+    //The device is named as elsewhere, and its file goes to the route. Without a MAC or an IP address there is nothing to send, nothing to ask.
+    private static string PrepareWake(HttpListenerContext ctx, Dictionary<string, string> parameters) {
+        string device = parameters.GetValueOrDefault("device")?.Trim();
+        if (String.IsNullOrEmpty(device)) return "Give the device.";
+
+        string file;
+        Database.Entry entry;
+        try {
+            (file, entry) = RequireDevice(ctx, device);
+        }
+        catch (InvalidOperationException ex) {
+            return ex.Message;
+        }
+
+        if (String.IsNullOrWhiteSpace(entry.attributes.GetValueOrDefault("mac address")?.value)) return $"The device {device} has no MAC address, which Wake-on-LAN needs.";
+        if (String.IsNullOrWhiteSpace(entry.attributes.GetValueOrDefault("ip")?.value)) return $"The device {device} has no IP address: Wake-on-LAN sends to its subnet's broadcast address.";
+
+        parameters["file"] = file;
+        return null;
+    }
+
+    private static byte[] WakeDevice(HttpListenerContext ctx, Dictionary<string, string> parameters) {
+        byte[] result = Wol.Wakeup(parameters);
+        Logger.Action(RemoteSession.AresOrigin(Auth.GetPrincipal(ctx)), "Remote-access", $"Wake {DeviceName(parameters["file"])} with Wake-on-LAN");
+        return result;
+    }
+
     //Terminal
     private static byte[] RunTerminalCommand(HttpListenerContext ctx, Dictionary<string, string> parameters) => Connect(() =>
         CommandResultJson(Terminal.RunCommand(RequireCommand(parameters), TimeLimit(parameters), Auth.GetPrincipal(ctx))));

@@ -2170,6 +2170,25 @@ class Ares extends Window {
 			oneLine : result=> !!result?.session,
 			render  : (doc, body, args, result, tool)=> Ares.RenderDesktopResult(doc, body, result, !!tool.image)
 		},
+		wake_device : {
+			label  : "Wake-on-LAN",
+			icon   : "mono/wol.svg",
+			target : args=> args.device ?? "",
+			render : (doc, body, args, result)=> {
+				if (result?.status === "ok") body.appendChild(Ares.CreateToolNote(doc, "Sent the wake-up packet"));
+			}
+		},
+		user_lockout : {
+			label  : "Lock-out",
+			icon   : "mono/lock.svg",
+			target : args=> args.user ?? "",
+			render : (doc, body, args, result)=> {
+				if (!result?.user) return;
+				const color = result.lockedOut ? "var(--clr-error)" : result.domainUser ? Ares.GOOD_COLOR : "rgb(128,148,168)";
+				const state = result.lockedOut ? `Locked out at ${result.lockedOutAt}` : result.domainUser ? "Not locked out" : "Not a domain user";
+				body.appendChild(Ares.CreateToolRow(doc, color, String(result.user), state));
+			}
+		},
 		device_history : {
 			label  : "Device history",
 			wide   : true,

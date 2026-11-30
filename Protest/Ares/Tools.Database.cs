@@ -63,6 +63,37 @@ internal static partial class Core {
         return file;
     }
 
+    //Whether a domain user is locked out, from its lockoutTime attribute alone, which the user's window shows too. It only reads:
+    //unlocking is the user's, in that window.
+    private static byte[] UserLockout(HttpListenerContext ctx, Dictionary<string, string> parameters) {
+        if (!OperatingSystem.IsWindows()) return ToolError("Active Directory is read on Windows servers only.");
+
+        string user = parameters.GetValueOrDefault("user")?.Trim();
+        if (String.IsNullOrEmpty(user)) return ToolError("Give the user.");
+
+        string file = FindUserFile(ctx, user);
+        if (file is null || !DatabaseInstances.users.dictionary.TryGetValue(file, out Database.Entry entry)) return ToolError($"No user in the users database matches {user}.");
+
+        string username = entry.attributes.GetValueOrDefault("username")?.value?.Trim();
+        if (String.IsNullOrEmpty(username)) return ToolError($"{user} has no username in the users database, which the domain account is found by.");
+
+        return JsonSerializer.SerializeToUtf8Bytes(LockoutSummary(username, Protocols.Ldap.LockoutTime(username)));
+    }
+
+    //Active Directory keeps lockoutTime set until the account is unlocked or its user logs on: past the domain's lockout duration a set
+    //time no longer locks the account, which the attribute alone does not tell.
+    internal static object LockoutSummary(string username, long? lockoutTime) => lockoutTime switch {
+        null   => new { user = username, domainUser = false, message = $"The domain has no account for {username}, or it can not be reached." },
+        0      => new { user = username, domainUser = true, lockedOut = false, message = "Not locked out." },
+        long time => (object)new {
+            user        = username,
+            domainUser  = true,
+            lockedOut   = true,
+            lockedOutAt = LocalTime(DateTimeOffset.FromFileTime(time)),
+            message     = "Locked out at this time. It stays locked for the domain's lockout duration from then, or until it is unlocked, which the user can do in the user's window."
+        }
+    };
+
     //An attribute's value as the model reads it: vault credentials by name, which a remote tool takes, for a user who can read the vault,
     //like the windows' credential pickers. The vault is read once, when a credential is shown.
     private static Func<string, string, string> ShownValue(HttpListenerContext ctx) {

@@ -222,6 +222,14 @@ internal static class Ldap {
     }
 
     [SupportedOSPlatform("windows")]
+    internal static long? LockoutTime(string username) {
+        SearchResult user = GetUser(username);
+        if (user is null) return null;
+
+        return user.Properties["lockoutTime"].Count > 0 && Int64.TryParse(user.Properties["lockoutTime"][0]?.ToString(), out long time) ? time : 0;
+    }
+
+    [SupportedOSPlatform("windows")]
     public static SearchResult GetUser(string username) {
         if (String.IsNullOrEmpty(username)) return null;
 

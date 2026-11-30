@@ -147,7 +147,7 @@ public class AresToolTests {
         });
     }
 
-    //WMI is a Windows API, other servers do not offer it to anyone.
+    //WMI and Active Directory are Windows APIs, other servers do not offer them to anyone.
     [TestCase("snmp polling:write", new[] { "snmp_get", "snmp_walk" })]
     [TestCase("wmi:write", new[] { "wmi_query" })]
     [TestCase("syslog:write", new[] { "syslog" })]
@@ -163,8 +163,10 @@ public class AresToolTests {
     [TestCase("rdp:write", new[] { "remote_desktop" })]
     [TestCase("vnc:write", new[] { "remote_desktop" })]
     [TestCase("rustdesk:write", new[] { "remote_desktop" })]
+    [TestCase("manage hosts:write", new[] { "device_history", "wake_device" })]
+    [TestCase("manage users:write", new[] { "user_lockout" })]
     public async Task EachPermissionOffersItsTools(string permission, string[] tools) {
-        string[] expected = tools.Where(tool => !(tool == "wmi_query" || tool.StartsWith("winrm_")) || OperatingSystem.IsWindows()).ToArray();
+        string[] expected = tools.Where(tool => !(tool is "wmi_query" or "user_lockout" || tool.StartsWith("winrm_")) || OperatingSystem.IsWindows()).ToArray();
         SignIn(Auth.PopulateAccessPath(["ares:write", permission]));
 
         List<JsonDocument> payloads = await ChatAsync(expected.Length > 0 ? [LOAD_TOOLS, ANSWER] : [ANSWER]);
@@ -1102,6 +1104,74 @@ public class AresToolTests {
         Assert.Multiple(() => {
             Assert.That(payloads, Has.Count.EqualTo(Ares.MAX_TOOL_ROUNDS + 2));
             Assert.That(reply, Is.EqualTo($"I stopped after {Ares.MAX_TOOL_ROUNDS} rounds of tools, as you asked."));
+        });
+    }
+
+    //Wake-on-LAN runs the route of the device window's button. A device it can not wake is refused before the user is asked.
+    [TestCase("{\"device\":\"no-mac\"}", "The device no-mac has no MAC address, which Wake-on-LAN needs.")]
+    [TestCase("{\"device\":\"no-ip\"}", "The device no-ip has no IP address: Wake-on-LAN sends to its subnet's broadcast address.")]
+    [TestCase("{\"device\":\"no-such-device\"}", "No device in the devices database matches no-such-device.")]
+    [TestCase("{}", "Give the device.")]
+    public async Task DevicesWakeOnlyWithWhatWakeOnLanNeeds(string arguments, string error) {
+        Database? previous = DatabaseInstances.devices;
+        DirectoryInfo directory = Directory.CreateTempSubdirectory("ares-wake-");
+        Database devices = new Database("device", directory.FullName);
+        void Add(string file, params (string name, string value)[] attributes) =>
+            devices.dictionary[file] = new Database.Entry {
+                filename   = file,
+                attributes = new ConcurrentDictionary<string, Database.Attribute>(attributes.Select(attribute => KeyValuePair.Create(attribute.name, new Database.Attribute { value = attribute.value }))),
+                mutex      = new Lock()
+            };
+
+        Add("1", ("name", "no-mac"), ("ip", "10.0.0.2"));
+        Add("2", ("name", "no-ip"), ("hostname", "pc-2"), ("mac address", "00-00-5E-00-53-02"));
+
+        int asked = 0;
+        Task<bool?[]> Approve(Ares.ToolApproval[] approvals) {
+            asked += approvals.Length;
+            return Task.FromResult(approvals.Select(_ => (bool?)false).ToArray());
+        }
+
+        try {
+            DatabaseInstances.devices = devices;
+            SignIn(Auth.PopulateAccessPath(["ares:write", "manage hosts:write", "devices:read"]));
+
+            using JsonDocument result = JsonDocument.Parse(ToolResults((await ChatAsync(Approve, LOAD_TOOLS, ToolCall("wake_device", arguments), ANSWER))[^1]).Single());
+            Assert.Multiple(() => {
+                Assert.That(result.RootElement.GetProperty("error").GetString(), Is.EqualTo(error));
+                Assert.That(asked, Is.Zero);
+            });
+        }
+        finally {
+            DatabaseInstances.devices = previous;
+            directory.Delete(true);
+        }
+    }
+
+    //The route's errors are JSON, which the device's window reads too. None of these send a packet.
+    [Test]
+    public void WakeOnLanErrorsAreJson() {
+        static string Error(byte[] result) => JsonDocument.Parse(result).RootElement.GetProperty("error").GetString()!;
+
+        Assert.Multiple(() => {
+            Assert.That(Error(Protocols.Wol.Wakeup("00-11-22", "10.0.0.2", "255.255.255.0")), Is.EqualTo("invalid mac address"));
+            Assert.That(Error(Protocols.Wol.Wakeup("zz-zz-zz-zz-zz-zz", "10.0.0.2", "255.255.255.0")), Is.Not.Empty);
+            Assert.That(Error(Protocols.Wol.Wakeup("00-00-5E-00-53-01", "not an address", "255.255.255.0")), Is.Not.Empty);
+            Assert.That(Error(Protocols.Wol.Wakeup(new Dictionary<string, string>())), Is.EqualTo("invalid argument"));
+        });
+    }
+
+    //A domain user's lockoutTime, which Active Directory keeps until the account is unlocked or logs on.
+    [Test]
+    public void LockoutsAreReadFromTheirTime() {
+        static JsonElement Summary(long? time) => JsonDocument.Parse(JsonSerializer.Serialize(Ares.LockoutSummary("jdoe", time))).RootElement;
+        long lockedAt = new DateTimeOffset(2026, 11, 30, 9, 15, 0, TimeSpan.Zero).ToFileTime();
+
+        Assert.Multiple(() => {
+            Assert.That(Summary(null).GetProperty("domainUser").GetBoolean(), Is.False);
+            Assert.That(Summary(0).GetProperty("lockedOut").GetBoolean(), Is.False);
+            Assert.That(Summary(lockedAt).GetProperty("lockedOut").GetBoolean(), Is.True);
+            Assert.That(Summary(lockedAt).GetProperty("lockedOutAt").GetString(), Is.EqualTo(DateTimeOffset.FromFileTime(lockedAt).ToLocalTime().ToString("yyyy-MM-dd HH:mm")));
         });
     }
 
