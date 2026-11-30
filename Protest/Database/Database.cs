@@ -410,6 +410,30 @@ internal sealed class Database {
             : Data.CODE_FILE_NOT_FOUND.Array;
     }
 
+    //An entry's earlier versions, oldest first, by the time each was replaced: their attributes, without passwords.
+    internal List<(long time, Dictionary<string, Attribute> attributes)> Timeline(string file) {
+        List<(long, Dictionary<string, Attribute>)> versions = new List<(long, Dictionary<string, Attribute>)>();
+        if (!Data.IsValidFilename(file)) return versions;
+
+        DirectoryInfo timelineDir = new DirectoryInfo(Path.Join(location, $"{file}_"));
+        if (!timelineDir.Exists) return versions;
+
+        foreach (FileInfo version in timelineDir.GetFiles()) {
+            if (!long.TryParse(version.Name, out long time)) continue;
+            try {
+                byte[] plain = Cryptography.Decrypt(File.ReadAllBytes(version.FullName), Configuration.DB_KEY, Configuration.DB_KEY_IV);
+                ConcurrentDictionary<string, Attribute> attributes = JsonSerializer.Deserialize<ConcurrentDictionary<string, Attribute>>(plain, attributesSerializerOptions);
+                if (attributes is not null) versions.Add((time, new Dictionary<string, Attribute>(attributes)));
+            }
+            catch (Exception ex) {
+                Logger.Debug(ex);
+            }
+        }
+
+        versions.Sort((a, b) => a.Item1.CompareTo(b.Item1));
+        return versions;
+    }
+
     public byte[] TimelineHandler(HttpListenerContext ctx) {
         Dictionary<string, string> parameters = Listener.ParseQuery(ctx);
 

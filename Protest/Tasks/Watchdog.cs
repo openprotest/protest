@@ -494,6 +494,24 @@ internal static class Watchdog {
         }
     }
 
+    internal static Watcher[] Snapshot() => watchers.Values.ToArray();
+
+    //A watcher's results from a time on, [time in Unix milliseconds, 8 bytes][status, 2 bytes] each: the days they span, oldest first.
+    internal static byte[] LoadSince(string file, DateTime from) {
+        if (!Data.IsValidFilename(file)) return [];
+
+        using MemoryStream results = new MemoryStream();
+        for (DateTime day = from.Date; day <= DateTime.UtcNow.Date; day = day.AddDays(1)) {
+            try {
+                byte[] bytes = File.ReadAllBytes(Path.Join(Data.DIR_WATCHDOG, $"{file}_", day.ToString(Data.DATE_FORMAT_FILE)));
+                results.Write(bytes);
+            }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
+        }
+        return results.ToArray();
+    }
+
     public static byte[] List() {
         StringBuilder builder = new StringBuilder();
         builder.Append('[');

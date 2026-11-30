@@ -57,6 +57,12 @@ internal static class Issues {
         { "source", issue.source },
     });
 
+    //The issues of the latest scan, so far while it runs, or null when none ran since the server started.
+    internal static Issue[] Latest(out bool scanning) {
+        scanning = task is not null;
+        return issues?.ToArray();
+    }
+
     public static byte[] Start(string origin) {
         if (task is not null) return Data.CODE_OTHER_TASK_IN_PROGRESS.Array;
 

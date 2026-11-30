@@ -205,6 +205,28 @@ public class AresHistoryTests {
         });
     }
 
+    //Autonomous answers the calls that wait, but not whether to keep going after many rounds of tools.
+    [Test]
+    public void AutonomousDoesNotAnswerWhetherToKeepGoing() {
+        string owner = "keep-going-" + Guid.NewGuid();
+        Ares.HistoryTurn turn = Ares.history.Begin(owner, null!, 0, Guid.NewGuid().ToString(), "Fix the printer");
+        try {
+            Task<bool> call = Ares.history.RequestApproval(turn, new Ares.ToolApproval(Guid.NewGuid().ToString(), "ping", "{}"));
+            Task<bool> keepGoing = Ares.history.RequestApproval(turn, new Ares.ToolApproval(Guid.NewGuid().ToString(), Ares.KEEP_GOING, "{\"rounds\":16}"));
+
+            Assert.That(Ares.history.SetMode(owner, turn.Conversation.Id, true), Is.True);
+
+            Assert.Multiple(() => {
+                Assert.That(call.IsCompletedSuccessfully && call.Result, Is.True);
+                Assert.That(keepGoing.IsCompleted, Is.False);
+                Assert.That(Ares.history.IsWaiting(owner, turn.Conversation.Id), Is.True);
+            });
+        }
+        finally {
+            Ares.history.Release(turn);
+        }
+    }
+
     [Test, NonParallelizable]
     public void ScheduledRetentionPurgesTheRegisteredHistoryCategory() {
         string owner = "retention-" + Guid.NewGuid();

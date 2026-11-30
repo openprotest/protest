@@ -11,7 +11,11 @@ namespace Protest.Ares;
 
 internal static partial class Core {
     private const int MAX_TOOL_CALLS_PER_ROUND = 4;
-    //private const int MAX_TOOL_ROUNDS = 32; //loading a group of tools takes a round
+    internal const int MAX_TOOL_ROUNDS = 16; //rounds that run tools, after which a response asks the user to keep going; loading a group takes none
+    internal const string KEEP_GOING = "keep_going"; //the question's name, on its card and in the history
+
+    //What a call the user stopped returns, to the model and on its card.
+    private static readonly string STOPPED_RESULT = JsonSerializer.Serialize(new { error = "The user stopped the tools for this response, so this call did not run. Answer from the results you have, and say what is left to do.", stopped = true });
     private const int MAX_TOOL_ROWS = 200; //WMI rows and SNMP variables the model reads from one call
     private static readonly TimeSpan APPROVAL_TIMEOUT = TimeSpan.FromMinutes(15);
 
@@ -125,7 +129,8 @@ internal static partial class Core {
         new ToolGroup("database", "load_database",      "devices and users databases"),
         new ToolGroup("tools",    "load_tools",         "SNMP, WMI and stored logs (syslog, SNMP traps, Windows events)"),
         new ToolGroup("remote",   "load_remote_access", "remote access", With: ["network"],
-            Note: "Given a device, they log in to it with its saved credentials on the server, so never ask the user for a username or password.")
+            Note: "Given a device, they log in to it with its saved credentials on the server, so never ask the user for a username or password."),
+        new ToolGroup("monitoring", "load_monitoring",  "monitoring history (ping, CPU, memory, disks), watchdog monitors, issues and change history")
     ];
 
     //Each tool runs the code behind a Pro-test route and is authorized against that route's path.
@@ -399,6 +404,49 @@ internal static partial class Core {
                 ["limit"] = DEFAULT_DATABASE_ENTRIES.ToString()
             },
             Handler     : (ctx, parameters) => SearchDatabase(ctx, DatabaseInstances.users, parameters)
+        ),
+
+        new Tool(
+            Name        : "device_history",
+            Group       : "monitoring",
+            Path        : "/lifeline/ping/view",
+            Description : $"A device's monitoring history from Pro-test's Lifeline, which samples every {Protest.Tasks.Lifeline.intervalHours} hours: ping replies and round trip, CPU, memory, disk space and disk activity of Windows devices, and the counters of printers and switches. Returns summaries over the days asked: the latest values, averages and peaks, how fast each disk fills and the days until it is full. Use it for what happened over time, such as a slow server or a filling disk; for the state right now, use a network tool or a WMI query.",
+            Parameters  : HistoryParameters,
+            Defaults    : new Dictionary<string, string>(),
+            Handler     : DeviceHistory
+        ),
+
+        new Tool(
+            Name        : "watchdog",
+            Group       : "monitoring",
+            Path        : "/watchdog/list",
+            Description : "Pro-test's watchdog monitors, which check hosts, ports, DNS records, websites and certificates every few minutes: each one's status now, and its uptime and outages over the days asked.",
+            Parameters  : WatchdogParameters,
+            Defaults    : new Dictionary<string, string>(),
+            Handler     : WatchdogStatus
+        ),
+
+        new Tool(
+            Name        : "issues",
+            Group       : "monitoring",
+            Path        : "/ws/issues",
+            Description : $"The problems Pro-test's issues scan found in the devices and users: high CPU, memory or disk activity, full disks, ping slower than usual, weak passwords, locked or expired domain users, printer supplies, missing Windows updates and more, by severity. Lists the latest scan's issues, at most {MAX_ISSUES}; set scan to true to start a new scan, which takes a few minutes.",
+            Parameters  : IssuesParameters,
+            Defaults    : new Dictionary<string, string>(),
+            Handler     : IssuesList,
+            Asks        : IssuesScans
+        ),
+
+        new Tool(
+            Name        : "change_history",
+            Group       : "monitoring",
+            Path        : null,
+            Paths       : ["/db/device/timeline", "/db/user/timeline"],
+            Description : $"The change history of a device or a user in Pro-test's databases: which attribute changed, from what to what, when and by whom, newest first, at most {MAX_CHANGES}. Passwords are left out.",
+            Parameters  : ChangeParameters,
+            Defaults    : new Dictionary<string, string>(),
+            Handler     : ChangeHistory,
+            Prepare     : PrepareChanges
         ),
 
         new Tool(

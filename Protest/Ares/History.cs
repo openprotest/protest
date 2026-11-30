@@ -161,8 +161,8 @@ internal static partial class Core {
             }
         }
 
-        //A conversation's mode is saved with it, and applies to the response it is giving at once: autonomous answers the calls that wait.
-        //A conversation that is not saved yet takes it with its first message.
+        //A conversation's mode is saved with it, and applies to the response it is giving at once: autonomous answers the calls that wait,
+        //but not whether to keep going after many rounds of tools, which waits in either mode. A conversation that is not saved yet takes it with its first message.
         internal bool SetMode(string owner, string id, bool autonomous) {
             if (String.IsNullOrEmpty(owner) || !Guid.TryParse(id, out Guid guid)) return false;
             string conversationId = guid.ToString();
@@ -172,7 +172,7 @@ internal static partial class Core {
                 if (active.TryGetValue(Key(owner, conversationId), out HistoryTurn turn) && !turn.Saved) {
                     turn.Autonomous = autonomous;
                     if (autonomous) {
-                        foreach (ToolApproval approval in turn.Approvals.Where(approval => approval.Allowed is null).ToArray()) Answer(turn, approval.Id, true);
+                        foreach (ToolApproval approval in turn.Approvals.Where(approval => approval.Allowed is null && approval.Name != KEEP_GOING).ToArray()) Answer(turn, approval.Id, true);
                     }
                     found = true;
                 }

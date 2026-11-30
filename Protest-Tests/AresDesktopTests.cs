@@ -498,7 +498,7 @@ public class AresDesktopTests {
         _ = RemoteDesktop.Expect("alice", request);
         try {
             Assert.Multiple(() => {
-                Assert.That(RemoteDesktop.Origin("alice", request), Is.EqualTo("A.R.E.S o/b/o alice"));
+                Assert.That(RemoteDesktop.Origin("alice", request), Is.EqualTo("A.R.E.S. o/b/o alice"));
                 Assert.That(RemoteDesktop.Origin("bob", request), Is.EqualTo("bob"), "another user's request");
                 Assert.That(RemoteDesktop.Origin("alice", "no-such-request"), Is.EqualTo("alice"));
                 Assert.That(RemoteDesktop.Origin("alice", null), Is.EqualTo("alice"), "a window the user opened");
@@ -508,7 +508,7 @@ public class AresDesktopTests {
             RemoteDesktop.Forget(request);
         }
 
-        Assert.That(RemoteDesktop.Origin("alice", request), Is.EqualTo("A.R.E.S o/b/o alice"), "a reconnect, once no call waits for it");
+        Assert.That(RemoteDesktop.Origin("alice", request), Is.EqualTo("A.R.E.S. o/b/o alice"), "a reconnect, once no call waits for it");
     }
 
     //For a device without a vault credential, the VNC gateway reads its saved password itself, so the window only names the attribute.

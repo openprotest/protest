@@ -638,10 +638,12 @@ class Ares extends Window {
 		new DesktopWindow(args).SetAresControl(true);
 	}
 
-	//autonomous also answers the calls that wait, of a response that began supervised
+	//autonomous also answers the calls that wait, of a response that began supervised, but not whether to keep going, which asks in either mode
 	ApprovePending() {
 		for (const approval of this.pendingResponse?.approvals ?? []) {
-			if (approval.allowed === null || approval.allowed === undefined) this.AnswerApproval(approval.id, true);
+			if ((approval.allowed === null || approval.allowed === undefined) && approval.name !== "keep_going") {
+				this.AnswerApproval(approval.id, true);
+			}
 		}
 	}
 
@@ -651,7 +653,9 @@ class Ares extends Window {
 		if (this.isClosed || !this.canUse || !pending || this.approvalsInFlight.has(id) || this.approvalAnswers.has(id)) return;
 
 		const Render = ()=> {
-			if (!this.isClosed && this.pendingResponse === pending) this.RenderTools(pending.bubble, pending.tools ?? [], pending.approvals ?? []);
+			if (!this.isClosed && this.pendingResponse === pending) {
+				this.RenderTools(pending.bubble, pending.tools ?? [], pending.approvals ?? []);
+			}
 		};
 
 		this.approvalsInFlight.add(id);
@@ -663,8 +667,6 @@ class Ares extends Window {
 			const result = await response.json();
 			if (result.error) throw new Error(result.error);
 
-			//not answered when the call stopped waiting, its result follows
-			//either way, autonomous does not ask again
 			this.approvalAnswers.set(id, result.answered ? allow : undefined);
 		}
 		catch (ex) {
@@ -1439,7 +1441,7 @@ class Ares extends Window {
 		const box = doc.createElement("div");
 		box.className = "ares-approval";
 		box.setAttribute("role", "group");
-		box.setAttribute("aria-label", `Run ${label}?`);
+		box.setAttribute("aria-label", Ares.TOOL_VIEWS[approval.name]?.answers ? label : `Run ${label}?`);
 
 		for (const allow of [true, false]) {
 			const button = doc.createElement("button");
@@ -1465,13 +1467,15 @@ class Ares extends Window {
 		const allowed = approval.allowed ?? this.approvalAnswers.get(approval.id) ?? null;
 		const busy = this.approvalsInFlight.has(approval.id);
 		const label = Ares.ToolLabel(approval.name, Ares.ParseToolJson(approval.arguments) ?? {}, null, approval);
+		const answers = Ares.TOOL_VIEWS[approval.name]?.answers; //a question, rather than a call to allow
 
 		for (const button of entry.querySelectorAll(".ares-approval > button")) {
 			const allow = button.classList.contains("ares-approval-allow");
+			const caption = allowed === null ? (allow ? answers?.allow ?? "Allow" : answers?.deny ?? "Deny") : (allow ? answers?.allowed ?? "Allowed" : answers?.denied ?? "Denied");
 			button.hidden = allowed !== null && allow !== allowed;
 			button.setAttribute("aria-disabled", String(busy || allowed !== null || this.approvalAnswers.has(approval.id)));
-			button.lastChild.textContent = allowed === null ? (allow ? "Allow" : "Deny") : (allow ? "Allowed" : "Denied");
-			button.title = allowed === null ? `${allow ? "Allow" : "Deny"} ${label}` : "";
+			button.lastChild.textContent = caption;
+			button.title = allowed === null && !answers ? `${caption} ${label}` : "";
 		}
 
 		entry.querySelector(".ares-approval").dataset.answer = allowed === null ? "" : allowed ? "allowed" : "denied";
@@ -2166,6 +2170,43 @@ class Ares extends Window {
 			oneLine : result=> !!result?.session,
 			render  : (doc, body, args, result, tool)=> Ares.RenderDesktopResult(doc, body, result, !!tool.image)
 		},
+		device_history : {
+			label  : "Device history",
+			wide   : true,
+			icon   : "mono/lifeline.svg",
+			target : args=> [args.device, `${args.days ?? 30} days`].filter(Boolean).join(" \u00b7 "),
+			render : (doc, body, args, result)=> Ares.RenderHistoryResult(doc, body, result)
+		},
+		watchdog : {
+			label  : "Watchdog",
+			wide   : true,
+			icon   : "mono/watchdog.svg",
+			target : args=> [args.name ? `"${args.name}"` : "All monitors", `${args.days ?? 7} days`].join(" \u00b7 "),
+			render : (doc, body, args, result)=> Ares.RenderWatchdogResult(doc, body, result)
+		},
+		issues : {
+			label  : "Issues",
+			wide   : true,
+			icon   : "mono/issues.svg",
+			target : args=> args.scan === true || args.scan === "true" ? "Start a scan" : [args.name ? `"${args.name}"` : "All entries", `${args.severity ?? "warning"} and above`].join(" \u00b7 "),
+			render : (doc, body, args, result)=> Ares.RenderIssuesResult(doc, body, result)
+		},
+		change_history : {
+			label  : "Change history",
+			wide   : true,
+			icon   : "mono/timeline.svg",
+			target : args=> [args.device ?? args.user, `${args.days ?? 90} days`].filter(Boolean).join(" \u00b7 "),
+			render : (doc, body, args, result)=> Ares.RenderChangeResult(doc, body, result)
+		},
+		//after many rounds of tools a response asks whether to keep going, its answer stays as the card
+		keep_going : {
+			label   : (args, result)=> !result ? "Keep going?" : result.continued ? "Continued" : "Stopped",
+			icon    : "mono/ares.svg",
+			target  : (args, result)=> result ? `after ${args.rounds} rounds of tools` : `${args.rounds} rounds of tools so far`,
+			oneLine : result=> !!result,
+			render  : ()=> {},
+			answers : {allow:"Continue", deny:"Stop", allowed:"Continued", denied:"Stopped"}
+		},
 		wmi_query : {
 			label  : "WMI client",
 			icon   : "mono/wmi.svg",
@@ -2240,7 +2281,9 @@ class Ares extends Window {
 		body.className = "ares-tool-body";
 
 		if (result?.error) {
-			body.appendChild(Ares.CreateToolRow(doc, "var(--clr-error)", result.denied ? "Denied" : result.errorcode > 0 ? `Error code ${result.errorcode}` : "Error", result.error));
+			const row = Ares.CreateToolRow(doc, "var(--clr-error)", result.stopped ? "Stopped" : result.denied ? "Denied" : result.errorcode > 0 ? `Error code ${result.errorcode}` : "Error", result.error);
+			row.classList.add("ares-tool-error");
+			body.appendChild(row);
 		}
 		else {
 			view?.render(doc, body, args, result, tool);
@@ -2412,6 +2455,113 @@ class Ares extends Window {
 	}
 
 	//one row per entry, newest first: the time, the first line of the text, and the device
+	static GOOD_COLOR = "rgb(112,192,48)";
+
+	//green below 80%, then warning, and from 90% an error, like the issues scan's thresholds
+	static LevelColor(percent) {
+		return percent >= 90 ? "var(--clr-error)" : percent >= 80 ? "var(--clr-warning)" : Ares.GOOD_COLOR;
+	}
+
+	//one row a measure: ping per address, CPU, memory, each disk, disk activity, and a printer's or a switch's counters
+	static RenderHistoryResult(doc, body, result) {
+		if (!result || typeof result !== "object") return;
+
+		for (const ping of Array.isArray(result.ping) ? result.ping : []) {
+			const color = ping.availability >= 99 ? Ares.GOOD_COLOR : ping.availability >= 90 ? "var(--clr-warning)" : "var(--clr-error)";
+			const rtt = typeof ping.rttAverage === "number" ? ` \u00b7 ${ping.rttAverage} ms average` : "";
+			body.appendChild(Ares.CreateToolRow(doc, color, String(ping.host ?? ""), `${ping.availability}% replies${rtt}`, ping.lastReply ? `last reply ${ping.lastReply}` : null));
+		}
+
+		if (result.cpu) {
+			body.appendChild(Ares.CreateToolRow(doc, Ares.LevelColor(result.cpu.last), "CPU", `${result.cpu.last}% \u00b7 ${result.cpu.average}% average \u00b7 ${result.cpu.max}% peak`, result.cpu.lastAt ?? null));
+		}
+
+		if (result.memory) {
+			body.appendChild(Ares.CreateToolRow(doc, Ares.LevelColor(result.memory.lastPercent), "Memory", `${result.memory.lastPercent}% of ${result.memory.totalGB} GB \u00b7 ${result.memory.maxPercent}% peak`, result.memory.lastAt ?? null));
+		}
+
+		for (const disk of Array.isArray(result.disks) ? result.disks : []) {
+			const trend = typeof disk.daysUntilFull === "number" ? `full in ${disk.daysUntilFull} days`
+				: disk.gbPerDay === 0 ? "steady"
+				: typeof disk.gbPerDay === "number" ? `${disk.gbPerDay > 0 ? "+" : ""}${disk.gbPerDay} GB a day` : null;
+			body.appendChild(Ares.CreateToolRow(doc, Ares.LevelColor(disk.percent), String(disk.drive ?? ""), `${disk.percent}% of ${disk.totalGB} GB`, trend));
+		}
+
+		if (result.diskIo) {
+			body.appendChild(Ares.CreateToolRow(doc, Ares.LevelColor(result.diskIo.last), "Disk activity", `${result.diskIo.last}% \u00b7 ${result.diskIo.average}% average \u00b7 ${result.diskIo.max}% peak`, result.diskIo.lastAt ?? null));
+		}
+
+		if (result.printer) {
+			const pages = typeof result.printer.pages === "number" ? `${result.printer.pages} pages` : `counter ${result.printer.counter}`;
+			body.appendChild(Ares.CreateToolRow(doc, null, "Printed", pages, typeof result.printer.perDay === "number" ? `${result.printer.perDay} a day` : null));
+		}
+
+		if (result.network) {
+			const traffic = [typeof result.network.trafficGB === "number" ? `${result.network.trafficGB} GB` : null, typeof result.network.errors === "number" ? `${result.network.errors} errors` : null].filter(Boolean).join(" \u00b7 ");
+			body.appendChild(Ares.CreateToolRow(doc, null, "Traffic", traffic || "No change", typeof result.network.topologyChanges === "number" ? `${result.network.topologyChanges} topology changes` : null));
+		}
+
+		if (result.message) body.appendChild(Ares.CreateToolNote(doc, result.message));
+	}
+
+	static RenderWatchdogResult(doc, body, result) {
+		if (!Array.isArray(result?.monitors)) return;
+
+		for (const monitor of result.monitors) {
+			const status = String(monitor.status ?? "");
+			const color = monitor.enabled === false || status === "not checked yet" ? "rgb(128,148,168)"
+				: status.startsWith("up") || status === "valid certificate" ? Ares.GOOD_COLOR
+				: status.includes("expires") ? "var(--clr-warning)" : "var(--clr-error)";
+			const uptime = typeof monitor.uptime === "number" ? `${monitor.uptime}% up` : null;
+			const outages = monitor.outages > 0 ? `${monitor.outages} outage${monitor.outages === 1 ? "" : "s"}` : null;
+			const row = Ares.CreateToolRow(doc, color, String(monitor.name ?? ""), monitor.enabled === false ? `${status}, disabled` : status, [uptime, outages].filter(Boolean).join(" \u00b7 ") || null);
+			row.querySelector(".ares-tool-label").title = String(monitor.target ?? "");
+			body.appendChild(row);
+		}
+
+		if (result.message) {
+			body.appendChild(Ares.CreateToolNote(doc, result.message));
+		}
+		else if (result.total > result.monitors.length) {
+			body.appendChild(Ares.CreateToolNote(doc, `Showing ${result.monitors.length} of ${result.total} monitors`));
+		}
+	}
+
+	static ISSUE_COLORS = {critical:"var(--clr-critical)", error:"var(--clr-error)", warning:"var(--clr-warning)", info:"rgb(32,148,240)"};
+
+	static RenderIssuesResult(doc, body, result) {
+		if (!result || typeof result !== "object") return;
+
+		for (const issue of Array.isArray(result.issues) ? result.issues : []) {
+			const row = Ares.CreateToolRow(doc, Ares.ISSUE_COLORS[issue.severity] ?? "rgb(128,148,168)", String(issue.entry || issue.identifier || ""), String(issue.issue ?? ""), issue.category ?? null);
+			row.querySelector(".ares-tool-dot").title = issue.severity ?? "";
+			body.appendChild(row);
+		}
+
+		const note = result.message
+			?? (!result.issues?.length ? "No issues found"
+			: result.total > result.issues.length ? `Showing ${result.issues.length} of ${result.total} issues` : null);
+		if (note) body.appendChild(Ares.CreateToolNote(doc, result.scanning && !result.message ? `${note}, a scan is running` : note));
+	}
+
+	static RenderChangeResult(doc, body, result) {
+		if (!Array.isArray(result?.changes)) return;
+
+		for (const change of result.changes) {
+			const what = change.removed ? `${change.from ?? ""} (removed)`
+				: change.from === undefined || change.from === null ? `${change.to ?? ""} (added)`
+				: `${change.from} \u2192 ${change.to ?? ""}`;
+			body.appendChild(Ares.CreateToolRow(doc, null, String(change.attribute ?? ""), what, [change.at, change.by].filter(Boolean).join(" \u00b7 ") || null));
+		}
+
+		if (result.message) {
+			body.appendChild(Ares.CreateToolNote(doc, result.message));
+		}
+		else if (result.total > result.changes.length) {
+			body.appendChild(Ares.CreateToolNote(doc, `The newest ${result.changes.length} of ${result.total} changes`));
+		}
+	}
+
 	static RenderLogResult(doc, body, result, colors, Text) {
 		if (!Array.isArray(result?.entries)) return;
 

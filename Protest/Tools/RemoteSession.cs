@@ -68,7 +68,7 @@ internal static partial class RemoteSession {
 
     private static readonly ConcurrentDictionary<string, Session> sessions = new ConcurrentDictionary<string, Session>();
 
-    internal static string AresOrigin(string username) => $"A.R.E.S o/b/o {username}";
+    internal static string AresOrigin(string username) => $"A.R.E.S. o/b/o {username}";
 
     //A connection that could not be opened, and why. Its error goes on to A.R.E.S.
     internal static void LogFailure(string origin, string target, Exception ex) =>

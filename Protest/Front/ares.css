@@ -547,6 +547,28 @@
 	opacity: .75;
 }
 
+/*An error spans the card, whatever the tool's columns, and its message wraps.*/
+.ares-box .ares-tool-row.ares-tool-error {
+	display: flex;
+	grid-column: 1 / -1;
+	align-items: center;
+	gap: 8px;
+}
+
+.ares-box .ares-tool-error > :is(.ares-tool-dot, .ares-tool-label) {
+	flex: none;
+}
+
+.ares-box .ares-tool-error > .ares-tool-value {
+	min-width: 0;
+	white-space: normal;
+	overflow-wrap: anywhere;
+}
+
+.ares-box .ares-tool-error > .ares-tool-detail:empty {
+	display: none;
+}
+
 .ares-box .ares-tool[data-tool="remote_desktop"] .ares-image-thumbnail {
 	grid-column: 1 / -1;
 	max-width: min(256px, 100%);
@@ -814,8 +836,8 @@ A single entry's icon takes the place of the card's title, and its attributes ha
 }
 
 .ares-box .ares-approval-icon {
-	width: 14px;
-	height: 14px;
+	width: 16px;
+	height: 16px;
 	background-color: currentColor;
 	mask: url(mono/checked.svg) center / contain no-repeat;
 }
@@ -1296,8 +1318,8 @@ A single entry's icon takes the place of the card's title, and its attributes ha
 
 .ares-mode::before {
 	content: "";
-	width: 14px;
-	height: 14px;
+	width: 16px;
+	height: 16px;
 	background-color: currentColor;
 	mask: url(mono/permissions100.svg) center / contain no-repeat;
 }
@@ -1314,7 +1336,6 @@ A single entry's icon takes the place of the card's title, and its attributes ha
 	mask-image: url(mono/permissions0.svg);
 }
 
-/*Only keyboard focus shows, without the buttons' focus animation.*/
 .ares-mode:focus {
 	animation: none;
 	box-shadow: none;

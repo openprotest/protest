@@ -63,13 +63,9 @@ internal static partial class Core {
         return file;
     }
 
-    private static byte[] SearchDatabase(HttpListenerContext ctx, Database database, Dictionary<string, string> parameters) {
-        if (database is null) {
-            return JsonSerializer.SerializeToUtf8Bytes(new { error = "The database is not loaded." });
-        }
-
-        //vault credentials by name, which a remote tool takes, for a user who can read the vault, like the windows' credential pickers.
-        //The vault is read once, when a credential is returned.
+    //An attribute's value as the model reads it: vault credentials by name, which a remote tool takes, for a user who can read the vault,
+    //like the windows' credential pickers. The vault is read once, when a credential is shown.
+    private static Func<string, string, string> ShownValue(HttpListenerContext ctx) {
         bool vault = Vault.CanRead(ctx);
         Dictionary<Guid, string> names = null;
         string Name(string guid) {
@@ -78,9 +74,17 @@ internal static partial class Core {
             return Guid.TryParse(guid, out Guid id) && names.TryGetValue(id, out string name) ? name : guid;
         }
 
-        string Value(string name, string value) => vault && IsCredentialAttribute(name)
+        return (name, value) => vault && IsCredentialAttribute(name)
             ? String.Join("; ", value.Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).Select(Name))
             : value;
+    }
+
+    private static byte[] SearchDatabase(HttpListenerContext ctx, Database database, Dictionary<string, string> parameters) {
+        if (database is null) {
+            return JsonSerializer.SerializeToUtf8Bytes(new { error = "The database is not loaded." });
+        }
+
+        Func<string, string, string> Value = ShownValue(ctx);
 
         string[] keywords = (parameters.GetValueOrDefault("keyword") ?? String.Empty).Split(' ', StringSplitOptions.RemoveEmptyEntries);
         string type = parameters.GetValueOrDefault("type")?.Trim();

@@ -791,6 +791,23 @@ internal static partial class Lifeline {
         return deletedCount;
     }
 
+    //The records of a type, of a device file or for rtt a host, from a time on: the months they span, oldest first.
+    //A month's records may start before from, the reader skips them.
+    internal static byte[] LoadSince(string type, string name, DateTime from) {
+        if (!IsValidName(name)) return [];
+
+        using MemoryStream records = new MemoryStream();
+        for (DateTime month = new DateTime(from.Year, from.Month, 1); month <= DateTime.UtcNow; month = month.AddMonths(1)) {
+            try {
+                byte[] bytes = File.ReadAllBytes(Path.Join(Data.DIR_LIFELINE, type, name, month.ToString("yyyyMM")));
+                records.Write(bytes);
+            }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
+        }
+        return records.ToArray();
+    }
+
     public static byte[] LoadFile(string file, int upToDays, string type) {
         DateTime now = DateTime.UtcNow;
         string date = now.ToString("yyyyMM");

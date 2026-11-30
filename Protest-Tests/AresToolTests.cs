@@ -89,8 +89,8 @@ public class AresToolTests {
         List<JsonDocument> payloads = await ChatAsync(ToolCall("load_database", "{}"), ANSWER);
 
         Assert.Multiple(() => {
-            Assert.That(OfferedTools(payloads[0]), Is.EqualTo(new[] { "load_network", "load_database" }));
-            Assert.That(OfferedTools(payloads[1]), Is.EqualTo(new[] { "load_network", "search_devices" }));
+            Assert.That(OfferedTools(payloads[0]), Is.EqualTo(new[] { "load_network", "load_database", "load_monitoring" }));
+            Assert.That(OfferedTools(payloads[1]), Is.EqualTo(new[] { "load_network", "search_devices", "load_monitoring" }));
         });
     }
 
@@ -100,7 +100,7 @@ public class AresToolTests {
         SignIn(Auth.PopulateAccessPath(["ares:write", "network utilities:write", "devices:read"]));
         List<JsonDocument> payloads = await ChatAsync(null, ["ping"], ANSWER);
 
-        Assert.That(OfferedTools(payloads[0]), Is.EqualTo(NETWORK_TOOLS.Append("load_database")));
+        Assert.That(OfferedTools(payloads[0]), Is.EqualTo(NETWORK_TOOLS.Append("load_database").Append("load_monitoring")));
     }
 
     //A shell can also ping, so the network checks load with the shells, whether these start loaded or load during the request.
@@ -110,10 +110,10 @@ public class AresToolTests {
         List<JsonDocument> earlier = await ChatAsync(null, ["terminal_session"], ANSWER);
         List<JsonDocument> loading = await ChatAsync(ToolCall("load_remote_access", "{}"), ANSWER);
 
-        string[] expected = [.. NETWORK_TOOLS, "load_database", "terminal_command", "terminal_session"];
+        string[] expected = [.. NETWORK_TOOLS, "load_database", "terminal_command", "terminal_session", "load_monitoring"];
         Assert.Multiple(() => {
             Assert.That(OfferedTools(earlier[0]), Is.EqualTo(expected));
-            Assert.That(OfferedTools(loading[0]), Is.EqualTo(new[] { "load_network", "load_database", "load_remote_access" }));
+            Assert.That(OfferedTools(loading[0]), Is.EqualTo(new[] { "load_network", "load_database", "load_remote_access", "load_monitoring" }));
             Assert.That(OfferedTools(loading[1]), Is.EqualTo(expected));
         });
     }
@@ -153,8 +153,8 @@ public class AresToolTests {
     [TestCase("syslog:write", new[] { "syslog" })]
     [TestCase("snmp traps:write", new[] { "snmp_traps" })]
     [TestCase("windows events:write", new[] { "windows_events" })]
-    [TestCase("devices:read", new[] { "search_devices" })]
-    [TestCase("users:read", new[] { "search_users" })]
+    [TestCase("devices:read", new[] { "search_devices", "change_history" })]
+    [TestCase("users:read", new[] { "search_users", "change_history" })]
     [TestCase("terminal:write", new[] { "terminal_command", "terminal_session" })]
     [TestCase("secure shell:write", new[] { "ssh_command", "ssh_session" })]
     [TestCase("telnet:write", new[] { "telnet_command", "telnet_session" })]
@@ -924,7 +924,7 @@ public class AresToolTests {
 
     [Test]
     public void TerminalActionsAreLoggedOnBehalfOfTheUser() {
-        Assert.That(RemoteSession.AresOrigin("alice"), Is.EqualTo("A.R.E.S o/b/o alice"));
+        Assert.That(RemoteSession.AresOrigin("alice"), Is.EqualTo("A.R.E.S. o/b/o alice"));
     }
 
     //Supervised, a call waits for the user and only an allowed one runs. Without an answer it does not run either.
@@ -1028,6 +1028,83 @@ public class AresToolTests {
         Assert.That(error?.Message, Does.Contain("not authorized to use the port_scan tool"));
     }
 
+    //A response asks to keep going after every MAX_TOOL_ROUNDS rounds of tools, and goes on for as many more when the user agrees.
+    [Test]
+    public async Task LongResponsesAskToKeepGoing() {
+        SignIn(Auth.PopulateAccessPath(["ares:write", "network utilities:write"]));
+        List<int> asked = new List<int>();
+
+        int rounds = Ares.MAX_TOOL_ROUNDS + 2;
+        string[] replies = [.. Enumerable.Range(1, rounds).Select(n => MacLookupCall("ollama", n)), Answer("ollama", "Done.")];
+        (List<JsonDocument> payloads, string reply) = await RoundsAsync("ollama", count => { asked.Add(count); return Task.FromResult(true); }, replies);
+
+        Assert.Multiple(() => {
+            Assert.That(asked, Is.EqualTo(new[] { Ares.MAX_TOOL_ROUNDS }), "once, after the first rounds");
+            Assert.That(ToolResults(payloads[^1]), Has.Length.EqualTo(rounds), "every call ran");
+            Assert.That(ToolResults(payloads[^1]), Has.None.Contain("stopped"));
+            Assert.That(reply, Is.EqualTo("Done."));
+        });
+    }
+
+    //Stopped, or without anyone to ask, the calls that wait do not run: they say so, and the model answers once more, without tools.
+    [TestCase("ollama", true)]
+    [TestCase("ollama", false)]
+    [TestCase("anthropic", true)]
+    [TestCase("openai", true)]
+    public async Task StoppedResponsesAnswerWithoutTools(string type, bool ask) {
+        SignIn(Auth.PopulateAccessPath(["ares:write", "network utilities:write"]));
+        int asked = 0;
+
+        string[] replies = [.. Enumerable.Range(1, Ares.MAX_TOOL_ROUNDS + 1).Select(n => MacLookupCall(type, n)), Answer(type, "Found most of them.")];
+        (List<JsonDocument> payloads, string reply) = await RoundsAsync(type, ask ? _ => { asked++; return Task.FromResult(false); } : null, replies);
+
+        JsonElement last = payloads[^1].RootElement;
+        string[] results = type switch {
+            "anthropic" => last.GetProperty("messages").EnumerateArray().Where(message => message.GetProperty("content").ValueKind == JsonValueKind.Array)
+                .SelectMany(message => message.GetProperty("content").EnumerateArray()).Where(block => block.GetProperty("type").GetString() == "tool_result")
+                .Select(block => block.GetProperty("content").GetString()!).ToArray(),
+            "openai"    => last.GetProperty("input").EnumerateArray().Where(item => item.TryGetProperty("type", out JsonElement kind) && kind.GetString() == "function_call_output")
+                .Select(item => item.GetProperty("output").GetString()!).ToArray(),
+            _           => ToolResults(payloads[^1])
+        };
+
+        Assert.Multiple(() => {
+            Assert.That(asked, Is.EqualTo(ask ? 1 : 0));
+            Assert.That(payloads, Has.Count.EqualTo(Ares.MAX_TOOL_ROUNDS + 2), "the rounds, the stopped one, and the answer");
+            Assert.That(results, Has.Length.EqualTo(Ares.MAX_TOOL_ROUNDS + 1));
+            Assert.That(results.Count(result => result.Contains("\"stopped\":true")), Is.EqualTo(1), "only the last call did not run");
+            Assert.That(results[^1], Does.Contain("The user stopped the tools for this response"));
+            Assert.That(reply, Is.EqualTo("Found most of them."));
+
+            switch (type) {
+            case "ollama":
+                Assert.That(last.TryGetProperty("tools", out _), Is.False);
+                break;
+            case "anthropic":
+                Assert.That(last.GetProperty("tool_choice").GetProperty("type").GetString(), Is.EqualTo("none"));
+                Assert.That(last.TryGetProperty("tools", out _), Is.True, "Anthropic reads earlier tool calls only with their tools");
+                break;
+            default:
+                Assert.That(last.GetProperty("tool_choice").GetString(), Is.EqualTo("none"));
+                break;
+            }
+        });
+    }
+
+    //A model that calls a tool after it was stopped is not run again, and the response says it stopped.
+    [Test]
+    public async Task StoppedModelsDoNotRunAgain() {
+        SignIn(Auth.PopulateAccessPath(["ares:write", "network utilities:write"]));
+
+        string[] replies = [.. Enumerable.Range(1, Ares.MAX_TOOL_ROUNDS + 2).Select(n => MacLookupCall("ollama", n))];
+        (List<JsonDocument> payloads, string reply) = await RoundsAsync("ollama", _ => Task.FromResult(false), replies);
+
+        Assert.Multiple(() => {
+            Assert.That(payloads, Has.Count.EqualTo(Ares.MAX_TOOL_ROUNDS + 2));
+            Assert.That(reply, Is.EqualTo($"I stopped after {Ares.MAX_TOOL_ROUNDS} rounds of tools, as you asked."));
+        });
+    }
+
     private void SignIn(HashSet<string> accessPath) {
         Auth.sessions[sessionId] = new Auth.Session {
             access    = new Auth.AccessControl { username = sessionId, authorization = [], accessPath = accessPath },
@@ -1040,6 +1117,45 @@ public class AresToolTests {
     }
 
     private Task<List<JsonDocument>> ChatAsync(params string[] replies) => ChatAsync(null, null, replies);
+
+    //A chat with a provider of the type, where keepGoing answers whether to keep going after many rounds of tools. Returns the provider
+    //requests, and the reply.
+    private async Task<(List<JsonDocument> payloads, string reply)> RoundsAsync(string type, Func<int, Task<bool>>? keepGoing, params string[] replies) {
+        using HttpClient browser = new HttpClient();
+        using HttpRequestMessage chat = new HttpRequestMessage(HttpMethod.Get, $"http://127.0.0.1:{port}/ares/chat");
+        chat.Headers.Add("Cookie", $"{Auth.SESSION_COOKIE}={sessionId}");
+        Task<HttpResponseMessage> response = browser.SendAsync(chat);
+        HttpListenerContext ctx = await listener.GetContextAsync();
+
+        List<JsonDocument> payloads = new List<JsonDocument>();
+        Queue<string> pending = new Queue<string>(replies);
+        using HttpClient provider = new HttpClient(new ProviderHandler(body => {
+            payloads.Add(JsonDocument.Parse(body));
+            return pending.Dequeue();
+        }));
+
+        try {
+            string reply = await Ares.FetchReplyAsync(type, "test-key", "test-model", [new("user", "Look up these MACs")], provider, endpoint: "http://127.0.0.1:11434", ctx: ctx, usedTools: ["mac_lookup"], keepGoing: keepGoing);
+            return (payloads, reply);
+        }
+        finally {
+            ctx.Response.Close();
+            (await response).Dispose();
+        }
+    }
+
+    //A call to mac_lookup in the provider's format, and an answer.
+    private static string MacLookupCall(string type, int n) => type switch {
+        "anthropic" => $"{{\"content\":[{{\"type\":\"tool_use\",\"id\":\"call_{n}\",\"name\":\"mac_lookup\",\"input\":{{\"query\":\"00:1A:2B:3C:4D:{n:X2}\"}}}}]}}",
+        "openai"    => $"{{\"output\":[{{\"type\":\"function_call\",\"call_id\":\"call_{n}\",\"name\":\"mac_lookup\",\"arguments\":\"{{\\\"query\\\":\\\"00:1A:2B:3C:4D:{n:X2}\\\"}}\"}}]}}",
+        _           => ToolCall("mac_lookup", $"{{\"query\":\"00:1A:2B:3C:4D:{n:X2}\"}}")
+    };
+
+    private static string Answer(string type, string text) => type switch {
+        "anthropic" => $"{{\"content\":[{{\"type\":\"text\",\"text\":\"{text}\"}}]}}",
+        "openai"    => $"{{\"output\":[{{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{{\"type\":\"output_text\",\"text\":\"{text}\"}}]}}]}}",
+        _           => $"{{\"message\":{{\"role\":\"assistant\",\"content\":\"{text}\"}},\"done\":true}}"
+    };
 
     private Task<List<JsonDocument>> ChatAsync(Func<Ares.ToolApproval[], Task<bool?[]>>? approve, params string[] replies) => ChatAsync(approve, null, replies);
 
