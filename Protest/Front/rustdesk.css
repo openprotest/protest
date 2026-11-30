@@ -18,6 +18,34 @@
 	touch-action: none;
 }
 
+/*As the RTSP window's "Certificate not verified": a connection to the host that isn't encrypted.*/
+.rustdesk-encryption-warning {
+	display: none;
+	position: absolute;
+	z-index: 1;
+	right: 8px;
+	top: 8px;
+	padding: 4px 10px 4px 28px;
+	border-radius: 4px;
+	font-family: var(--global-font-family);
+	font-size: 12px;
+	font-weight: 600;
+	line-height: 16px;
+	color: var(--clr-light);
+	background-color: rgba(0,0,0,.65);
+	background-image: url(mono/warning.svg?light);
+	background-size: 16px 16px;
+	background-position: 6px 50%;
+	background-repeat: no-repeat;
+	cursor: default;
+	-webkit-user-select: none; user-select: none;
+}
+
+/*below the badge of a window A.R.E.S. controls, which takes the same corner (both are 24px high)*/
+.win-content:has(> .win-ares-badge) > .rustdesk-encryption-warning {
+	top: 36px;
+}
+
 .rustdesk-status-box {
 	display: none;
 	position: absolute;

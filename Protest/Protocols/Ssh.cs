@@ -101,6 +101,8 @@ internal static partial class Ssh {
         string host = "0.0.0.0";
         int port = 22;
         SessionRecording recording = null;
+        bool connecting = false, established = false;
+        string failure = null; //why it did not connect, for the log
 
         try {
             byte[] connectionBuffer = new byte[2048];
@@ -135,12 +137,14 @@ internal static partial class Ssh {
                 authMethods = CredentialResolver.Resolve(ctx, credentialGuid, ref username, ref password, out permissionDenied);
             }
             catch (SshException ex) { //invalid private key or wrong passphrase
+                failure = $"unable to load the SSH key: {ex.Message}";
                 await WebSocketHelper.WsWriteText(ws, $"{{\"error\":\"Unable to load the SSH key: {Data.EscapeJsonText(ex.Message)}\"}}");
                 await ws.CloseAsync(WebSocketCloseStatus.NormalClosure, String.Empty, CancellationToken.None);
                 return;
             }
 
             if (permissionDenied) {
+                failure = "access denied for this credential";
                 await WebSocketHelper.WsWriteText(ws, "{\"error\":\"Access denied for this credential\"}"u8.ToArray());
                 await ws.CloseAsync(WebSocketCloseStatus.NormalClosure, String.Empty, CancellationToken.None);
                 return;
@@ -148,6 +152,7 @@ internal static partial class Ssh {
 
             if (authMethods is null && !String.IsNullOrEmpty(file)) {
                 if (!Vault.CanRead(ctx)) {
+                    failure = "access denied for this credential";
                     await WebSocketHelper.WsWriteText(ws, "{\"error\":\"Access denied for this credential\"}"u8.ToArray());
                     await ws.CloseAsync(WebSocketCloseStatus.NormalClosure, String.Empty, CancellationToken.None);
                     return;
@@ -155,6 +160,7 @@ internal static partial class Ssh {
 
                 Database.Entry entry = DatabaseInstances.devices.GetEntry(file);
                 if (entry is null) {
+                    failure = "device not found";
                     await WebSocketHelper.WsWriteText(ws, "{\"error\":\"Device not found\"}"u8.ToArray());
                     await ws.CloseAsync(WebSocketCloseStatus.NormalClosure, String.Empty, CancellationToken.None);
                     return;
@@ -163,6 +169,7 @@ internal static partial class Ssh {
                 ConcurrentDictionary<string, Database.Attribute> attributes = entry.attributes;
                 (string deviceHost, int devicePort) = DeviceTarget(attributes);
                 if (deviceHost.Length == 0 || !String.Equals(host, deviceHost, StringComparison.OrdinalIgnoreCase) || port != devicePort) {
+                    failure = "the target does not match the saved device";
                     await WebSocketHelper.WsWriteText(ws, "{\"error\":\"SSH target does not match the saved device\"}"u8.ToArray());
                     await ws.CloseAsync(WebSocketCloseStatus.NormalClosure, String.Empty, CancellationToken.None);
                     return;
@@ -173,6 +180,7 @@ internal static partial class Ssh {
             }
 
             if (authMethods is null && (String.IsNullOrEmpty(username) || String.IsNullOrEmpty(password))) {
+                failure = "invalid username or password";
                 await WebSocketHelper.WsWriteText(ws, "{\"error\":\"Invalid username or password\"}"u8.ToArray());
                 await ws.CloseAsync(WebSocketCloseStatus.NormalClosure, String.Empty, CancellationToken.None);
                 return;
@@ -181,9 +189,11 @@ internal static partial class Ssh {
             authMethods ??= CredentialResolver.FromPassword(username, password);
 
             using SshClient ssh = new SshClient(new ConnectionInfo(host, port, username, authMethods));
+            connecting = true;
             ssh.Connect();
 
             Logger.Action(origin, "Remote-access", $"Establish SSH connection to {username}@{host}:{port}");
+            established = true;
 
             recording = SessionRecording.Start("ssh", host, port, file, origin);
             await WebSocketHelper.WsWriteText(ws, $"{{\"connected\":true,\"sessionRecording\":{(recording is not null ? "true" : "false")}}}");
@@ -215,20 +225,29 @@ internal static partial class Ssh {
             }
         }
         catch (SshAuthenticationException ex) {
+            failure = ex.Message;
             await WebSocketHelper.WsWriteText(ws, $"{{\"error\":\"{Data.EscapeJsonText(ex.Message)}\"}}");
             await ws.CloseAsync(WebSocketCloseStatus.NormalClosure, String.Empty, CancellationToken.None);
             return;
         }
         catch (SocketException ex) {
+            failure = ex.Message;
             await WebSocketHelper.WsWriteText(ws, $"{{\"error\":\"{Data.EscapeJsonText(ex.Message)}\"}}");
             await ws.CloseAsync(WebSocketCloseStatus.NormalClosure, String.Empty, CancellationToken.None);
             return;
         }
         catch (Exception ex) {
+            if (connecting) failure = ex.Message;
             Logger.Error(ex);
         }
         finally {
-            Logger.Action(origin, "Remote-access", $"Close SSH connection to {username}@{host}:{port}");
+            //a window that takes over an A.R.E.S. session connects nothing, the session logs itself
+            if (established) {
+                Logger.Action(origin, "Remote-access", $"Close SSH connection to {username}@{host}:{port}");
+            }
+            else if (failure is not null) {
+                Logger.Action(origin, "Remote-access", $"SSH connection to {(String.IsNullOrEmpty(username) ? "" : $"{username}@")}{host}:{port} failed: {failure}");
+            }
 
             recording?.Stop();
 

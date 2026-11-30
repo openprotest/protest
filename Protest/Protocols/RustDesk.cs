@@ -97,7 +97,8 @@ internal static partial class RustDesk {
         public string host;       //the address, or the ID through an ID server
         public int port;          //0 through an ID server
         public string label;      //how the logs name the host
-        public string origin;
+        public string origin;     //the user, who owns the session, and the name the host shows
+        public string logOrigin;  //how the logs and the recording name who connects: A.R.E.S. on behalf of the user for a window it opened
         public string username;   //what the host expects to be called: its address with direct IP access, else its ID
         public string password;   //null without one
         public bool serverSideAuth;
@@ -159,11 +160,13 @@ internal static partial class RustDesk {
 
         if (ws is null) return;
 
-        string origin = Auth.GetPrincipal(ctx);
-        if (origin is null) {
+        string principal = Auth.GetPrincipal(ctx);
+        if (principal is null) {
             ws.Abort();
             return;
         }
+
+        string origin = RemoteDesktop.Origin(principal, ctx.Request.QueryString["ares"]);
 
         TcpClient tcp = null;
         DesktopSession desktop = null;
@@ -172,7 +175,8 @@ internal static partial class RustDesk {
             host = host,
             port = port,
             label = label,
-            origin = origin,
+            origin = principal,
+            logOrigin = origin,
             serverSideAuth = !String.IsNullOrEmpty(credentialGuid),
             sessionId = BinaryPrimitives.ReadUInt64LittleEndian(RandomNumberGenerator.GetBytes(8)) | 1
         };
@@ -452,10 +456,10 @@ internal static partial class RustDesk {
                     }
 
                     if (session.authorized) {
-                        Logger.Action(session.origin, "Remote-access", $"Establish RustDesk connection to {session.label}{(session.serverSideAuth ? " with vault credentials" : "")}{(connection.IsEncrypted ? "" : ", unencrypted")}");
+                        Logger.Action(session.logOrigin, "Remote-access", $"Establish RustDesk connection to {session.label}{(session.serverSideAuth ? " with vault credentials" : "")}{(connection.IsEncrypted ? "" : ", unencrypted")}");
 
                         //the login response opens the recording, it holds the displays a player starts with
-                        SessionRecording recording = SessionRecording.Start("rustdesk", session.host, session.port, deviceFile, session.origin);
+                        SessionRecording recording = SessionRecording.Start("rustdesk", session.host, session.port, deviceFile, session.logOrigin);
                         recording?.WriteVideo(message, message.Length);
                         session.recording = recording;
                         if (recording is not null) {
@@ -551,7 +555,7 @@ internal static partial class RustDesk {
                     session.serverSideAuth = false; //what's typed next is the user's own
                     session.password = null;
                 }
-                Logger.Action(session.origin, "Remote-access", $"RustDesk authentication to {session.label} failed: wrong password{(vault ? " (vault credentials)" : "")}");
+                Logger.Action(session.logOrigin, "Remote-access", $"RustDesk authentication to {session.label} failed: wrong password{(vault ? " (vault credentials)" : "")}");
                 await WebSocketHelper.WsWriteText(ws, $"{{\"login\":\"password\",\"error\":\"Wrong password\"{(vault ? ",\"vault\":true" : "")}}}");
                 return null;
 
@@ -568,13 +572,13 @@ internal static partial class RustDesk {
                 return null;
 
             case LOGIN_MSG_2FA_WRONG:
-                Logger.Action(session.origin, "Remote-access", $"RustDesk authentication to {session.label} failed: wrong 2FA code");
+                Logger.Action(session.logOrigin, "Remote-access", $"RustDesk authentication to {session.label} failed: wrong 2FA code");
                 await WebSocketHelper.WsWriteText(ws, "{\"login\":\"2fa\",\"error\":\"Wrong 2FA code\"}");
                 return null;
 
             default:
                 error = String.IsNullOrEmpty(error) ? "The host refused the login" : error;
-                Logger.Action(session.origin, "Remote-access", $"RustDesk connection to {session.label} failed: {error}");
+                Logger.Action(session.logOrigin, "Remote-access", $"RustDesk connection to {session.label} failed: {error}");
                 return error;
             }
         }
@@ -584,7 +588,7 @@ internal static partial class RustDesk {
             while (misc.Next()) {
                 if (misc.Field == MISC_CLOSE_REASON) {
                     string closeReason = misc.String();
-                    Logger.Action(session.origin, "Remote-access", $"RustDesk connection to {session.label} closed by the host: {closeReason}");
+                    Logger.Action(session.logOrigin, "Remote-access", $"RustDesk connection to {session.label} closed by the host: {closeReason}");
                     return String.IsNullOrEmpty(closeReason) ? "The host closed the connection" : closeReason;
                 }
             }
@@ -615,7 +619,7 @@ internal static partial class RustDesk {
             }
 
             if (type.Contains("error", StringComparison.OrdinalIgnoreCase) && text.Length > 0) {
-                Logger.Action(session.origin, "Remote-access", $"RustDesk connection to {session.label} failed: {text}");
+                Logger.Action(session.logOrigin, "Remote-access", $"RustDesk connection to {session.label} failed: {text}");
                 return text;
             }
             return null;

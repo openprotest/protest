@@ -60,6 +60,34 @@ public class AresHistoryTests {
         });
     }
 
+    //The history list marks a conversation that waits for the user: while a call of its running answer is unanswered.
+    [Test]
+    public async Task ConversationsWaitForTheUserOnlyWhileACallIsUnanswered() {
+        Ares.HistoryTurn running = Begin();
+        string id = running.Conversation.Id;
+        bool before = store.IsWaiting("alice", id);
+
+        Task<bool> answer = store.RequestApproval(running, new Ares.ToolApproval("call", "ping", "{}"));
+        bool asked = store.IsWaiting("alice", id);
+        bool others = store.IsWaiting("bob", id);
+
+        store.Answer(running, "call", true);
+        bool allowed = await answer.WaitAsync(TimeSpan.FromSeconds(5));
+        bool answered = store.IsWaiting("alice", id);
+
+        Save(running);
+        store.Release(running);
+
+        Assert.Multiple(() => {
+            Assert.That(before, Is.False, "nothing asked yet");
+            Assert.That(asked, Is.True);
+            Assert.That(others, Is.False, "the owner's own");
+            Assert.That(allowed, Is.True);
+            Assert.That(answered, Is.False);
+            Assert.That(store.IsWaiting("alice", id), Is.False, "the answer is complete");
+        });
+    }
+
     //Each conversation has its own mode: supervised by default, saved with it, kept by its branches, and applied at once
     //to the response it is giving, where autonomous answers the calls that wait. A mode change is not a new revision.
     [Test]

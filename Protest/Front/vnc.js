@@ -15,6 +15,7 @@ class Vnc extends Window {
 
 		const isRestored = this.args.autoconnect === false;
 		delete this.args.autoconnect;
+		if (isRestored) delete this.args.ares; //the user connects a restored window
 		if (this.args.password === null) delete this.args.password;
 
 		this.password = this.args.password ?? null;
@@ -147,8 +148,11 @@ class Vnc extends Window {
 
 		const fileParam = this.args.file ? `&file=${encodeURIComponent(this.args.file)}` : "";
 		const credentialParam = this.args.credential ? `&credential=${encodeURIComponent(this.args.credential)}` : "";
+		//the device attribute that holds its password, which the server reads and authenticates with
+		const passwordAttributeParam = !this.args.credential && !this.password && this.args.file && this.args.passwordAttribute
+			? `&passwordattribute=${encodeURIComponent(this.args.passwordAttribute)}` : "";
 		const aresParam = this.args.ares ? `&ares=${encodeURIComponent(this.args.ares)}` : ""; //the A.R.E.S. call that opened this window
-		const url = `${KEEP.isSecure ? "wss" : "ws"}://${window.location.host}/ws/vnc?target=${encodeURIComponent(target)}${fileParam}${credentialParam}${aresParam}`;
+		const url = `${KEEP.isSecure ? "wss" : "ws"}://${window.location.host}/ws/vnc?target=${encodeURIComponent(target)}${fileParam}${credentialParam}${passwordAttributeParam}${aresParam}`;
 
 		const NativeWebSocket = window.WebSocket;
 		let sessionRecording = false;
@@ -206,6 +210,7 @@ class Vnc extends Window {
 
 		this.rfb.addEventListener("connect", ()=> {
 			if (this.rfb !== rfb) return;
+			if (this.args.ares) this.aresConnected = true;
 			this.SetTitle(`VNC - ${host}`);
 			this.statusBox.style.display = "none";
 			this.connectButton.disabled = true;
@@ -409,12 +414,17 @@ class Vnc extends Window {
 				this.args.credential = credentialsInput.value;
 			}
 
+			//the device's saved password stays for its target, until a password or a credential is chosen
+			if (!sameTarget || this.password !== null || this.args.credential) delete this.args.passwordAttribute;
+
 			dialog.Close();
 
 			if (credentialsRequired && sameTarget && this.rfb && !this.args.credential) {
 				this.rfb.sendCredentials({ password: this.password ?? "" });
 			}
 			else {
+				//the logs put the connections of the A.R.E.S. call that opened this window on A.R.E.S., until the user connects it again
+				if (this.aresConnected) delete this.args.ares;
 				this.Connect();
 			}
 		};

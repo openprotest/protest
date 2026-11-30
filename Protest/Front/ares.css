@@ -115,6 +115,19 @@
 	animation: spin 4s linear infinite;
 }
 
+/*A conversation that waits for the user to allow or deny a tool call shows a shield in place of the spinner.*/
+.ares-conversation-waiting > .ares-conversation-title::before {
+	width: 16px;
+	height: 16px;
+	border: none;
+	border-radius: 0;
+	margin-top: -2px;
+	background-color: currentColor;
+	-webkit-mask: url(mono/permissions100.svg) center / contain no-repeat;
+	mask: url(mono/permissions100.svg) center / contain no-repeat;
+	animation: none;
+}
+
 .ares-history-list .ares-conversation-remove {
 	box-sizing: border-box;
 	top: 2px;
@@ -460,8 +473,8 @@
 
 .ares-box .ares-tool-icon {
 	flex: none;
-	width: 16px;
-	height: 16px;
+	width: 24px;
+	height: 24px;
 	background-color: currentColor;
 	mask: url(mono/ping.svg) center / contain no-repeat;
 }
@@ -510,7 +523,9 @@
 
 .ares-box .ares-tool-value {
 	font-variant-numeric: tabular-nums;
-	overflow-wrap: break-word;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
 }
 
 .ares-box .ares-tool-detail {
@@ -534,8 +549,8 @@
 
 .ares-box .ares-tool[data-tool="remote_desktop"] .ares-image-thumbnail {
 	grid-column: 1 / -1;
-	max-width: min(360px, 100%);
-	max-height: 220px;
+	max-width: min(256px, 100%);
+	max-height: 200px;
 	margin: 2px 0 6px 0;
 }
 
@@ -576,7 +591,7 @@
 	grid-template-columns: minmax(0, auto) minmax(min-content, 1fr) auto;
 }
 
-.ares-box .ares-tool:is([data-tool="mac_lookup"], [data-tool="snmp_get"], [data-tool="snmp_walk"], [data-tool="wmi_query"], [data-tool="search_devices"], [data-tool="search_users"], [data-tool="ntp"]) .ares-tool-dot {
+.ares-box .ares-tool:is([data-tool="mac_lookup"], [data-tool="snmp_get"], [data-tool="snmp_walk"], [data-tool="wmi_query"], [data-tool="ntp"]) .ares-tool-dot {
 	display: none;
 }
 
@@ -594,8 +609,67 @@
 }
 
 /*SNMP, WMI and database rows are a name and a value, which can be long and wraps anywhere.*/
-.ares-box .ares-tool:is([data-tool="snmp_get"], [data-tool="snmp_walk"], [data-tool="wmi_query"], [data-tool="search_devices"], [data-tool="search_users"], [data-tool="ntp"]) > .ares-tool-body {
+.ares-box .ares-tool:is([data-tool="snmp_get"], [data-tool="snmp_walk"], [data-tool="wmi_query"], [data-tool="ntp"]) > .ares-tool-body {
 	grid-template-columns: minmax(0, auto) minmax(5em, 1fr) auto;
+}
+
+/*Devices and users: each entry with its type's icon, as in its list, which opens it.
+A single entry's icon takes the place of the card's title, and its attributes have no icon column.*/
+.ares-box .ares-tool:is([data-tool="search_devices"], [data-tool="search_users"]) > .ares-tool-body {
+	grid-template-columns: auto minmax(0, auto) minmax(5em, 1fr) auto;
+	row-gap: 4px;
+}
+
+.ares-box .ares-tool:is([data-tool="search_devices"], [data-tool="search_users"]) > .ares-tool-body.ares-tool-single {
+	grid-template-columns: minmax(0, 1fr);
+	row-gap: 2px;
+}
+
+.ares-box .ares-tool-single .ares-tool-dot {
+	display: none;
+}
+
+/*A single entry's name, which expands to its attributes.*/
+.ares-box .ares-tool-attributes {
+	grid-column: 1 / -1;
+	min-width: 0;
+}
+
+.ares-box .ares-tool-attributes > summary {
+	cursor: pointer;
+	user-select: none;
+}
+
+.ares-box .ares-tool-attribute-list {
+	display: grid;
+	grid-template-columns: minmax(0, auto) minmax(5em, 1fr) auto;
+	justify-content: start;
+	align-items: center;
+	column-gap: 8px;
+	row-gap: 2px;
+	margin: 4px 0 0 18px;
+}
+
+.ares-box .ares-tool-entry {
+	flex: none;
+	width: 24px;
+	height: 24px;
+	background-color: currentColor;
+	mask: center / contain no-repeat;
+}
+
+.ares-box .ares-tool-entry[role="button"] {
+	cursor: pointer;
+	transition: opacity .15s;
+}
+
+.ares-box .ares-tool-entry[role="button"]:hover {
+	opacity: .7;
+}
+
+.ares-box .ares-tool-entry[role="button"]:focus-visible {
+	outline: 2px solid var(--clr-accent);
+	outline-offset: 2px;
 }
 
 .ares-box .ares-tool:is([data-tool="snmp_get"], [data-tool="snmp_walk"], [data-tool="wmi_query"], [data-tool="search_devices"], [data-tool="search_users"], [data-tool="ntp"]) .ares-tool-value {
@@ -659,10 +733,14 @@
 	flex: 1 1 auto;
 }
 
-/*A command shows whole, so the user sees all of what they allow.*/
+/*A command shows whole, so the user sees all of what they allow. A remote desktop's target stays on its one line.*/
 .ares-box .ares-tool-wide .ares-tool-target {
 	white-space: pre-wrap;
 	overflow-wrap: anywhere;
+}
+
+.ares-box .ares-tool-wide[data-tool="remote_desktop"] .ares-tool-target {
+	white-space: nowrap;
 }
 
 /*A call that waits for the user: its card, and next to it a small box to allow or deny it.*/
@@ -1163,7 +1241,15 @@
 		grid-template-columns: minmax(0, auto) minmax(min-content, 1fr);
 	}
 
-	.ares-box .ares-tool:is([data-tool="snmp_get"], [data-tool="snmp_walk"], [data-tool="wmi_query"], [data-tool="search_devices"], [data-tool="search_users"], [data-tool="ntp"]) > .ares-tool-body {
+	.ares-box .ares-tool:is([data-tool="snmp_get"], [data-tool="snmp_walk"], [data-tool="wmi_query"], [data-tool="ntp"]) > .ares-tool-body {
+		grid-template-columns: minmax(0, auto) minmax(5em, 1fr);
+	}
+
+	.ares-box .ares-tool:is([data-tool="search_devices"], [data-tool="search_users"]) > .ares-tool-body {
+		grid-template-columns: auto minmax(0, auto) minmax(5em, 1fr);
+	}
+
+	.ares-box .ares-tool-attribute-list {
 		grid-template-columns: minmax(0, auto) minmax(5em, 1fr);
 	}
 

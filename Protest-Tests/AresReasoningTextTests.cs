@@ -15,9 +15,8 @@ public class AresReasoningTextTests {
     [TestCase("google", "reasoning", false)]
     [TestCase("google", "reasoning", true)]
     [TestCase("google", "reasoning_content", true)]
-    [TestCase("openai", "thinking", true)]
-    [TestCase("openai", "reasoning", false)]
-    [TestCase("openai", "reasoning_content", true)]
+    [TestCase("xai", "thinking", true)]
+    [TestCase("xai", "reasoning", false)]
     [TestCase("anthropic", "thinking", false)]
     [TestCase("anthropic", "thinking", true)]
     public async Task ReturnedReasoningStreamsSeparatelyFromTheAnswer(string provider, string field, bool streaming) {
@@ -79,13 +78,45 @@ public class AresReasoningTextTests {
         string wire = """data: {"choices":[{"delta":{"thinking":false,"reasoning_content":{"encrypted_content":"SECRET"},"reasoning":[{"text":"SECRET"}],"reasoning_details":[{"data":"SECRET"}],"content":"Answer"}}]}""" + "\n\ndata: [DONE]\n\n";
         using HttpClient client = new HttpClient(new Handler(wire));
         List<string> reasoning = new List<string>();
-        string answer = await Ares.FetchReplyAsync("openai", "test-key", "selected-model", [new Ares.Message("user", "Question")], client,
+        string answer = await Ares.FetchReplyAsync("xai", "test-key", "selected-model", [new Ares.Message("user", "Question")], client,
             onText: _ => Task.CompletedTask, onReasoning: text => {
                 reasoning.Add(text);
                 return Task.CompletedTask;
             });
         Assert.Multiple(() => {
             Assert.That(answer, Is.EqualTo("Answer"));
+            Assert.That(reasoning, Is.Empty);
+        });
+    }
+
+    //OpenAI's reasoning comes back encrypted, for the next tool round only.
+    [TestCase(false)]
+    [TestCase(true)]
+    public async Task OpenAiEncryptedReasoningIsNotDisplayed(bool streaming) {
+        object reasoningItem = new { type = "reasoning", id = "rs_1", summary = Array.Empty<object>(), encrypted_content = "SECRET" };
+        object message = new { type = "message", id = "msg_1", role = "assistant", content = new[] { new { type = "output_text", text = "Answer" } } };
+        string wire = streaming
+            ? "data: " + JsonSerializer.Serialize(new { type = "response.output_item.done", output_index = 0, item = reasoningItem }) + "\n\n" +
+              "data: {\"type\":\"response.content_part.added\",\"output_index\":1,\"content_index\":0,\"part\":{\"type\":\"output_text\",\"text\":\"\"}}\n\n" +
+              "data: {\"type\":\"response.output_text.delta\",\"output_index\":1,\"content_index\":0,\"delta\":\"Answer\"}\n\n" +
+              "data: " + JsonSerializer.Serialize(new { type = "response.output_item.done", output_index = 1, item = message }) + "\n\n" +
+              "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"error\":null}}\n\n"
+            : JsonSerializer.Serialize(new { status = "completed", error = (object?)null, output = new[] { reasoningItem, message } });
+
+        using HttpClient client = new HttpClient(new Handler(wire));
+        List<string> reasoning = new List<string>();
+        List<string> deltas = new List<string>();
+        string answer = await Ares.FetchReplyAsync("openai", "test-key", "gpt-6.2-astra", [new Ares.Message("user", "Question")], client,
+            onText: streaming ? text => {
+                deltas.Add(text);
+                return Task.CompletedTask;
+            } : null!, onReasoning: text => {
+                reasoning.Add(text);
+                return Task.CompletedTask;
+            });
+        Assert.Multiple(() => {
+            Assert.That(answer, Is.EqualTo("Answer"));
+            Assert.That(deltas, Is.EqualTo(streaming ? new[] { "Answer" } : Array.Empty<string>()));
             Assert.That(reasoning, Is.Empty);
         });
     }

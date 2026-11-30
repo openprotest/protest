@@ -104,7 +104,17 @@ internal static partial class Telnet {
 
     internal static async Task<RemoteSession.Session> OpenAsync(string host, int port, string owner, string device, string username, string password) {
         RemoteSession.EnsureRoom(owner);
-        (TcpClient client, NetworkStream stream) = await ConnectAsync(host, port);
+        string target = $"telnet {host}:{port}";
+
+        TcpClient client;
+        NetworkStream stream;
+        try {
+            (client, stream) = await ConnectAsync(host, port);
+        }
+        catch (Exception ex) {
+            RemoteSession.LogFailure(RemoteSession.AresOrigin(owner), target, ex);
+            throw;
+        }
 
         Lock writeLock = new Lock();
         Negotiation negotiation = new Negotiation(stream, writeLock);
@@ -128,7 +138,7 @@ internal static partial class Telnet {
             Filter = negotiation.Filter
         };
 
-        RemoteSession.Session session = RemoteSession.Open("telnet", $"telnet {host}:{port}", owner, channel,
+        RemoteSession.Session session = RemoteSession.Open("telnet", target, owner, channel,
             SessionRecording.Start("telnet", host, port, device, RemoteSession.AresOrigin(owner)));
 
         if (!String.IsNullOrEmpty(username) || !String.IsNullOrEmpty(password)) {

@@ -23,6 +23,22 @@ internal static partial class Vnc {
 
     private static readonly byte[] RFB_VERSION_38 = "RFB 003.008\n"u8.ToArray();
 
+    //A device's saved VNC password, from the attribute that holds it, read on the server as the device's page would read it.
+    //Only for the device's own address and VNC ports, so the password does not go to another host. Null when there is none.
+    internal static string DevicePassword(string file, string attribute, string host, int port) {
+        if (attribute is not ("vnc password" or "uvnc password") || String.IsNullOrEmpty(file)) return null;
+
+        Database.Entry entry = DatabaseInstances.devices?.GetEntry(file);
+        if (entry is null) return null;
+
+        (string deviceHost, int vncPort) = Ssh.DeviceTarget(entry.attributes, "vnc", DEFAULT_PORT);
+        (_, int uvncPort) = Ssh.DeviceTarget(entry.attributes, "uvnc", DEFAULT_PORT);
+        if (String.IsNullOrEmpty(deviceHost) || !String.Equals(host, deviceHost, StringComparison.OrdinalIgnoreCase) || (port != vncPort && port != uvncPort)) return null;
+
+        string password = entry.attributes.TryGetValue(attribute, out Database.Attribute value) ? value?.value : null;
+        return String.IsNullOrEmpty(password) ? null : password;
+    }
+
     public static async Task WebSocketHandler(HttpListenerContext ctx) {
         if (!Auth.IsAuthenticatedAndAuthorized(ctx, ctx.Request.Url.AbsolutePath)) {
             ctx.Response.Close();
@@ -42,6 +58,7 @@ internal static partial class Vnc {
 
         string deviceFile = ctx.Request.QueryString["file"];
         string credentialGuid = ctx.Request.QueryString["credential"];
+        string passwordAttribute = ctx.Request.QueryString["passwordattribute"];
 
         WebSocket ws;
         try {
@@ -56,28 +73,40 @@ internal static partial class Vnc {
 
         if (ws is null) return;
 
-        string origin = Auth.GetPrincipal(ctx);
-        if (origin is null) {
+        string principal = Auth.GetPrincipal(ctx);
+        if (principal is null) {
             ws.Abort();
             return;
         }
 
-        //with a vault credential, the proxy authenticates on the client's behalf and the password never reaches the browser
-        bool serverSideAuth = !String.IsNullOrEmpty(credentialGuid);
+        string origin = RemoteDesktop.Origin(principal, ctx.Request.QueryString["ares"]);
+
+        //with a vault credential, or the device's saved password, the proxy authenticates on the client's behalf and the password never reaches the browser
+        bool serverSideAuth = !String.IsNullOrEmpty(credentialGuid) || !String.IsNullOrEmpty(passwordAttribute);
         string password = null;
 
-        if (serverSideAuth) {
-            if (!Vault.CanRead(ctx)) {
-                await RejectClient(ws, "Access denied for this credential");
-                return;
-            }
+        if (serverSideAuth && !Vault.CanRead(ctx)) {
+            Logger.Action(origin, "Remote-access", $"VNC connection to {host}:{port} failed: access denied for this credential");
+            await RejectClient(ws, "Access denied for this credential");
+            return;
+        }
 
+        if (!String.IsNullOrEmpty(credentialGuid)) {
             if (!Guid.TryParse(credentialGuid, out Guid guid) || !Vault.FromGuid(guid, out Vault.CredentialEntry credential)) {
+                Logger.Action(origin, "Remote-access", $"VNC connection to {host}:{port} failed: credentials don't exist");
                 await RejectClient(ws, "Credentials don't exist");
                 return;
             }
 
             password = credential.password ?? String.Empty;
+        }
+        else if (serverSideAuth) {
+            password = DevicePassword(deviceFile, passwordAttribute, host, port);
+            if (password is null) {
+                Logger.Action(origin, "Remote-access", $"VNC connection to {host}:{port} failed: the device has no saved VNC password for this address");
+                await RejectClient(ws, "The device has no saved VNC password for this address");
+                return;
+            }
         }
 
         TcpClient tcp = new TcpClient();
@@ -119,7 +148,7 @@ internal static partial class Vnc {
                 if (clientLeftover is null) return;
             }
 
-            Logger.Action(origin, "Remote-access", $"Establish VNC connection to {host}:{port}{(serverSideAuth ? " with vault credentials" : "")}");
+            Logger.Action(origin, "Remote-access", $"Establish VNC connection to {host}:{port}{(!serverSideAuth ? "" : String.IsNullOrEmpty(credentialGuid) ? " with the device's saved password" : " with vault credentials")}");
             established = true;
 
             recording = SessionRecording.Start("vnc", host, port, deviceFile, origin);
@@ -139,7 +168,7 @@ internal static partial class Vnc {
             }
 
             //A.R.E.S. can see and use the session from here on
-            desktop = new DesktopSession(ws, stream, origin, $"{host}:{port}", recording) { Device = deviceFile, Request = ctx.Request.QueryString["ares"] };
+            desktop = new DesktopSession(ws, stream, principal, $"{host}:{port}", recording) { Device = deviceFile, Request = ctx.Request.QueryString["ares"] };
             RemoteDesktop.Open(desktop);
 
             using CancellationTokenSource cts = new CancellationTokenSource();
@@ -151,6 +180,7 @@ internal static partial class Vnc {
             cts.Cancel();
         }
         catch (SocketException ex) {
+            if (!established) Logger.Action(origin, "Remote-access", $"VNC connection to {host}:{port} failed: {ex.Message}");
             Logger.Debug(ex);
         }
         catch (OperationCanceledException) { } //timed out
@@ -274,7 +304,7 @@ internal static partial class Vnc {
         }
     }
 
-    private static byte[] EncryptChallenge(string password, byte[] challenge) {
+    internal static byte[] EncryptChallenge(string password, byte[] challenge) {
         byte[] key = new byte[8];
         for (int i = 0; i < 8 && i < password.Length; i++) {
             key[i] = ReverseBits((byte)password[i]);

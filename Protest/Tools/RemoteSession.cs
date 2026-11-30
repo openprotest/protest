@@ -18,6 +18,8 @@ namespace Protest.Tools;
 //A.R.E.S. or the user closes it, or the other end does. The user can take it over in its window and type in it too: A.R.E.S. keeps
 //its access and reads what they typed. Closing the window closes the session.
 //Credentials never pass through the model, each kind of session finds its own on the server.
+//The logs have a session's connection alone: opening it, or failing to, and closing it. What is done in it goes to its recording,
+//while session recording is on.
 internal static partial class RemoteSession {
     internal const int MAX_SESSIONS_PER_USER = 5;
     private const int MAX_REPLAY_BYTES = 256 * 1024; //what a take-over shows of the session so far
@@ -67,6 +69,10 @@ internal static partial class RemoteSession {
     private static readonly ConcurrentDictionary<string, Session> sessions = new ConcurrentDictionary<string, Session>();
 
     internal static string AresOrigin(string username) => $"A.R.E.S o/b/o {username}";
+
+    //A connection that could not be opened, and why. Its error goes on to A.R.E.S.
+    internal static void LogFailure(string origin, string target, Exception ex) =>
+        Logger.Action(origin, "Remote-access", $"Open {target} failed: {ex.Message}");
 
     internal static void EnsureRoom(string owner) {
         if (sessions.Values.Count(session => session.Owner == owner && session.CurrentState == State.Open) >= MAX_SESSIONS_PER_USER) {
@@ -175,7 +181,8 @@ internal static partial class RemoteSession {
     }
 
     //Closes the connection, once, however it ends: A.R.E.S., the user, the other end, or the taking over window closing.
-    internal static void End(Session session) {
+    //It is logged once, as the user when they close it, else as A.R.E.S.: the window that took it over logs nothing of its own.
+    internal static void End(Session session, string principal = null) {
         WebSocket attached;
         lock (session.Gate) {
             if (session.State == State.Closed) return;
@@ -194,6 +201,8 @@ internal static partial class RemoteSession {
             Logger.Debug(ex);
         }
 
+        Logger.Action(principal ?? AresOrigin(session.Owner), "Remote-access", $"Close {session.Target}");
+
         if (attached?.State == WebSocketState.Open) {
             _ = attached.CloseOutputAsync(WebSocketCloseStatus.NormalClosure, String.Empty, CancellationToken.None).ContinueWith(_ => { }, TaskScheduler.Default);
         }
@@ -202,10 +211,9 @@ internal static partial class RemoteSession {
     internal static async Task SendAsync(Session session, string input, bool interrupt) {
         string enter = session.Channel.Enter;
         await WriteAsync(session, interrupt ? [3] : Encoding.UTF8.GetBytes(input.ReplaceLineEndings(enter) + enter));
-        Logger.Action(AresOrigin(session.Owner), "Remote-access", interrupt ? $"Interrupt {session.Target}" : $"Send to {session.Target}: {input}");
     }
 
-    //Types without logging what was typed, for a login the server answers itself.
+    //Types the bytes as they are, such as a login the server answers itself.
     internal static async Task WriteAsync(Session session, byte[] bytes) {
         session.Recording?.MarkInteracted();
         await session.Channel.Write(bytes);
@@ -356,7 +364,7 @@ internal static partial class RemoteSession {
         }
         catch (Exception ex) when (ex is WebSocketException or ObjectDisposedException or IOException or OperationCanceledException or InvalidOperationException) { }
 
-        End(session);
+        End(session, principal);
         await Terminal.CloseWebSocket(ws);
     }
 
@@ -391,7 +399,7 @@ internal static partial class RemoteSession {
 
         Session session = Find(ctx.Request.QueryString["id"], principal);
         bool closed = session is not null && session.CurrentState != State.Closed && Auth.IsAuthorized(ctx, WindowPath(session.Kind));
-        if (closed) End(session);
+        if (closed) End(session, principal);
 
         return JsonSerializer.SerializeToUtf8Bytes(new { closed });
     }
@@ -413,7 +421,7 @@ internal static partial class RemoteSession {
     }
 
     //A command in a process without a terminal: its input is closed, so it can not wait for an answer.
-    //Long output keeps its start and its end. The transcript is recorded like a session.
+    //Long output keeps its start and its end. It is logged like a session that opens and closes, its transcript is recorded like one.
     internal static CommandResult RunProcess(ProcessStartInfo info, int timeout, string origin, string target, string command, string recordingKind, string recordingHost, int recordingPort = 0) {
         info.RedirectStandardInput  = true;
         info.RedirectStandardOutput = true;
@@ -423,14 +431,20 @@ internal static partial class RemoteSession {
         info.StandardOutputEncoding = Encoding.UTF8;
         info.StandardErrorEncoding  = Encoding.UTF8;
 
-        Logger.Action(origin, "Remote-access", $"Run on {target}: {command}");
-
         CappedText output = new CappedText(4_000, 12_000);
         using Process process = new Process { StartInfo = info };
         process.OutputDataReceived += (_, e) => { if (e.Data is not null) output.Append(e.Data + "\n"); };
         process.ErrorDataReceived  += (_, e) => { if (e.Data is not null) output.Append(e.Data + "\n"); };
 
-        process.Start();
+        try {
+            process.Start();
+        }
+        catch (Exception ex) {
+            LogFailure(origin, target, ex);
+            throw;
+        }
+
+        Logger.Action(origin, "Remote-access", $"Open {target}");
         process.StandardInput.Close();
         process.BeginOutputReadLine();
         process.BeginErrorReadLine();
@@ -447,6 +461,8 @@ internal static partial class RemoteSession {
                 Logger.Debug(ex);
             }
         }
+
+        Logger.Action(origin, "Remote-access", $"Close {target}");
 
         string text = output.ToString();
         RecordTranscript(recordingKind, recordingHost, recordingPort, origin, command, text);

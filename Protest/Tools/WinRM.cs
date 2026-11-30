@@ -107,8 +107,17 @@ internal static class WinRM {
     internal static async Task<RemoteSession.Session> OpenAsync(string host, string owner) {
         RemoteSession.EnsureRoom(owner);
 
-        IPtyConnection pty = await PtyProvider.SpawnAsync(SessionOptions(host), CancellationToken.None);
-        RemoteSession.Session session = RemoteSession.Open("winrm", $"remote shell to {host}", owner, RemoteSession.PtyChannel(pty),
+        string target = $"remote shell to {host}";
+        IPtyConnection pty;
+        try {
+            pty = await PtyProvider.SpawnAsync(SessionOptions(host), CancellationToken.None);
+        }
+        catch (Exception ex) {
+            RemoteSession.LogFailure(RemoteSession.AresOrigin(owner), target, ex);
+            throw;
+        }
+
+        RemoteSession.Session session = RemoteSession.Open("winrm", target, owner, RemoteSession.PtyChannel(pty),
             Protocols.SessionRecording.Start("winrm", host, 0, null, RemoteSession.AresOrigin(owner)));
 
         pty.ProcessExited += (_, _) => RemoteSession.End(session);

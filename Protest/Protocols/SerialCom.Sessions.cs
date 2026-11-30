@@ -28,11 +28,15 @@ internal static partial class SerialCom {
             WriteTimeout = 5000
         };
 
+        string settings = $"{baudRate},{dataBits}{parsedParity.ToString()[0]}{(parsedStopBits == StopBits.Two ? 2 : 1)}";
+        string target = $"serial port {portName} ({settings})";
+
         try {
             port.Open();
         }
-        catch {
+        catch (Exception ex) {
             port.Dispose();
+            RemoteSession.LogFailure(RemoteSession.AresOrigin(owner), target, ex);
             throw;
         }
 
@@ -48,8 +52,7 @@ internal static partial class SerialCom {
             }
         };
 
-        string settings = $"{baudRate},{dataBits}{parsedParity.ToString()[0]}{(parsedStopBits == StopBits.Two ? 2 : 1)}";
-        return RemoteSession.Open("serial", $"serial port {portName} ({settings})", owner, channel,
+        return RemoteSession.Open("serial", target, owner, channel,
             SessionRecording.Start("serial", portName, baudRate, null, RemoteSession.AresOrigin(owner)));
     }
 }

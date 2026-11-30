@@ -98,15 +98,16 @@ public class AresReasoningTests {
             Assert.That(root.GetProperty("model").GetString(), Is.EqualTo("selected"));
             Assert.That(root.GetProperty("stream").GetBoolean(), Is.False);
             string field = type switch {
-                "openai" => "reasoning_effort",
+                "openai" => "reasoning",
                 "anthropic" => "output_config",
                 _ => "think"
             };
+            Assert.That(root.TryGetProperty("reasoning_effort", out _), Is.False);
             if (reasoning is null)
                 Assert.That(root.TryGetProperty(field, out _), Is.False);
             else {
                 JsonElement value = root.GetProperty(field);
-                if (type == "anthropic")
+                if (type is "anthropic" or "openai")
                     Assert.That(value.GetProperty("effort").GetString(), Is.EqualTo(reasoning));
                 else if (type == "ollama" && reasoning is "true" or "false")
                     Assert.That(value.GetBoolean(), Is.EqualTo(reasoning == "true"));
@@ -114,12 +115,29 @@ public class AresReasoningTests {
                     Assert.That(value.GetString(), Is.EqualTo(reasoning));
             }
             return type switch {
-                "openai" => "{\"choices\":[{\"message\":{\"content\":\"OK\"}}]}",
+                "openai" => "{\"error\":null,\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"OK\"}]}]}",
                 "anthropic" => "{\"content\":[{\"type\":\"text\",\"text\":\"OK\"}]}",
                 _ => "{\"message\":{\"content\":\"OK\"}}"
             };
         }));
         Assert.That(await Ares.FetchReplyAsync(type, "test", "selected", [new("user", "Hello")], client, reasoning: reasoning!), Is.EqualTo("OK"));
+    }
+
+    //Unstored, the reasoning of a model that reasons comes back encrypted, to go with its tool calls. Other models refuse to include it.
+    [TestCase("gpt-6.2-astra", true)]
+    [TestCase("gpt-5-2025-08-07", true)]
+    [TestCase("gpt-4.1", false)]
+    [TestCase("ft:gpt-4o-2024-08-06:organization:custom:id", false)]
+    public async Task OpenAiReasoningModelsGetTheirReasoningEncrypted(string model, bool encrypted) {
+        using HttpClient client = new HttpClient(new Handler(request => {
+            using JsonDocument body = JsonDocument.Parse(request.Content!.ReadAsStringAsync().GetAwaiter().GetResult());
+            JsonElement root = body.RootElement;
+            Assert.That(root.TryGetProperty("include", out JsonElement include), Is.EqualTo(encrypted));
+            if (encrypted)
+                Assert.That(include.EnumerateArray().Select(value => value.GetString()), Is.EqualTo(new[] { "reasoning.encrypted_content" }));
+            return "{\"error\":null,\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"OK\"}]}]}";
+        }));
+        Assert.That(await Ares.FetchReplyAsync("openai", "test", model, [new("user", "Hello")], client), Is.EqualTo("OK"));
     }
 
     [Test]

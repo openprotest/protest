@@ -11,14 +11,14 @@ namespace Protest.Ares;
 
 internal static partial class Core {
     private const int MAX_TOOL_CALLS_PER_ROUND = 4;
-    private const int MAX_TOOL_ROUNDS = 8; //loading a group of tools takes a round
+    //private const int MAX_TOOL_ROUNDS = 32; //loading a group of tools takes a round
     private const int MAX_TOOL_ROWS = 200; //WMI rows and SNMP variables the model reads from one call
     private static readonly TimeSpan APPROVAL_TIMEOUT = TimeSpan.FromMinutes(15);
 
     private sealed record ToolCall(string Id, string Name, string Arguments);
-    //A screenshot goes to the model and the card it shows on, not to the history.
-    internal sealed record ToolResult(string Name, string Arguments, string Result, string Id = null, [property: JsonIgnore] Frame Screenshot = null);
-    internal sealed record ToolApproval(string Id, string Name, string Arguments, bool? Allowed = null); //Allowed is null until the user answers
+    //A screenshot goes to the model and the card it shows on, not to the history. Kind is what the call acted on, for its card, see Tool.
+    internal sealed record ToolResult(string Name, string Arguments, string Result, string Id = null, [property: JsonIgnore] Frame Screenshot = null, string Kind = null);
+    internal sealed record ToolApproval(string Id, string Name, string Arguments, bool? Allowed = null, string Kind = null); //Allowed is null until the user answers
     private sealed record ProviderReply(string Text, List<ToolCall> Calls, object AssistantContent = null, string Thinking = null);
 
     private sealed class ToolCallBuilder {
@@ -83,6 +83,22 @@ internal static partial class Core {
         }).ToArray();
     }
 
+    //Reads the function calls of OpenAI's Responses output items. Its call_id, not its id, is what the result answers.
+    private static IEnumerable<ToolCall> ReadResponseCalls(IEnumerable<JsonElement> items) =>
+        items.Where(item => GetString(item, "type") == "function_call").Select(item => new ToolCall(
+            GetString(item, "call_id") is string id && !String.IsNullOrWhiteSpace(id) ? id : Guid.NewGuid().ToString(),
+            GetString(item, "name"),
+            GetString(item, "arguments") is string arguments && arguments.Length > 0 ? arguments : "{}"));
+
+    //OpenAI's Responses output items as the next round's input. They are not stored, so each is sent without its id, which would refer to a stored one,
+    //and a reasoning item only with its encrypted reasoning: without it, it is nothing the provider can read.
+    private static object[] ResponseInputItems(IEnumerable<JsonElement> items) =>
+        items.Where(item => GetString(item, "type") != "reasoning" || GetString(item, "encrypted_content") is not null).Select(item => {
+            JsonObject input = JsonNode.Parse(item.GetRawText()).AsObject();
+            input.Remove("id");
+            return (object)input;
+        }).ToArray();
+
     //Some OpenAI-compatible providers omit the index of streamed tool calls.
     //A new id or function name starts a new call, other fragments continue the last one.
     private static int FindToolCallIndex(Dictionary<int, ToolCallBuilder> calls, string id, string name) {
@@ -100,14 +116,16 @@ internal static partial class Core {
 
     //Tools are offered by group, each loaded only when a request needs it, so plain chat and other requests stay light.
     //Until then a group is one small loader, named in Gateway, that lists its tools. With names the groups that load with it.
-    private sealed record ToolGroup(string Name, string Gateway, string Description, string[] With = null);
+    //Note is what a model needs to know of the group's tools before it loads them, such as that they need nothing from the user.
+    private sealed record ToolGroup(string Name, string Gateway, string Description, string[] With = null, string Note = null);
 
     //A shell can also ping, resolve or trace, and models pick a shell they have over a tool they still have to load, so the network checks load with the shells.
     private static readonly ToolGroup[] toolGroups = [
         new ToolGroup("network",  "load_network",       "network checks"),
         new ToolGroup("database", "load_database",      "devices and users databases"),
         new ToolGroup("tools",    "load_tools",         "SNMP, WMI and stored logs (syslog, SNMP traps, Windows events)"),
-        new ToolGroup("remote",   "load_remote_access", "remote access", With: ["network"])
+        new ToolGroup("remote",   "load_remote_access", "remote access", With: ["network"],
+            Note: "Given a device, they log in to it with its saved credentials on the server, so never ask the user for a username or password.")
     ];
 
     //Each tool runs the code behind a Pro-test route and is authorized against that route's path.
@@ -119,9 +137,12 @@ internal static partial class Core {
     //Paths, in place of Path, authorizes a tool for several routes: the user needs one of them. Screen, in place of Handler, runs a tool
     //whose result comes with a screenshot, and which can tell the user's A.R.E.S. window something. Such a tool is offered only to models
     //that see. Brief says what a tool does in its group's loader, when its name does not say enough for a model to load the group.
+    //Kind tells what a call acts on, such as a remote desktop's protocol, which names its card for the user, from before it is asked
+    //to after it ran. Null when it is not known.
     private sealed record Tool(string Name, string Group, string Path, string Description, object Parameters, Dictionary<string, string> Defaults, Func<HttpListenerContext, Dictionary<string, string>, byte[]> Handler,
         Func<HttpListenerContext, Dictionary<string, string>, string> Prepare = null, Func<Dictionary<string, string>, bool> Asks = null, string Session = null,
-        string[] Paths = null, Func<HttpListenerContext, Dictionary<string, string>, Func<object, Task>, (byte[] Result, Frame Screenshot)> Screen = null, string Brief = null);
+        string[] Paths = null, Func<HttpListenerContext, Dictionary<string, string>, Func<object, Task>, (byte[] Result, Frame Screenshot)> Screen = null, string Brief = null,
+        Func<HttpListenerContext, Dictionary<string, string>, string> Kind = null);
 
     private static readonly Tool[] tools = [
         new Tool(
@@ -360,12 +381,12 @@ internal static partial class Core {
             Name        : "search_devices",
             Group       : "database",
             Path        : "/db/device/list",
-            Description : $"Search Pro-test's devices database: an entry matches when every word of the keyword is in one of its attributes. Returns up to {DEFAULT_DATABASE_ENTRIES} matches unless the user asks for more, each with its file id and attributes, and the total count. Passwords are never included. Leave attributes out to read all of them.",
+            Description : $"Search Pro-test's devices database: an entry matches when every word of the keyword is in one of its attributes. Returns up to {DEFAULT_DATABASE_ENTRIES} matches unless the user asks for more, each with its file id and attributes, and the total count. Passwords are never included. {SAVED_CREDENTIALS} Leave attributes out to read all of them.",
             Parameters  : DatabaseParameters("device", "name, type, ip, hostname, mac address, serial number"),
             Defaults    : new Dictionary<string, string> {
                 ["limit"] = DEFAULT_DATABASE_ENTRIES.ToString()
             },
-            Handler     : (_, parameters) => SearchDatabase(DatabaseInstances.devices, parameters)
+            Handler     : (ctx, parameters) => SearchDatabase(ctx, DatabaseInstances.devices, parameters)
         ),
 
         new Tool(
@@ -377,7 +398,7 @@ internal static partial class Core {
             Defaults    : new Dictionary<string, string> {
                 ["limit"] = DEFAULT_DATABASE_ENTRIES.ToString()
             },
-            Handler     : (_, parameters) => SearchDatabase(DatabaseInstances.users, parameters)
+            Handler     : (ctx, parameters) => SearchDatabase(ctx, DatabaseInstances.users, parameters)
         ),
 
         new Tool(
@@ -405,20 +426,22 @@ internal static partial class Core {
             Name        : "ssh_command",
             Group       : "remote",
             Path        : "/ws/ssh",
-            Description : $"Run one command on a host over SSH with its saved login, and return its output and exit code. Use it only for a single action, such as restarting a service or the host. To troubleshoot or investigate, or for more than one command, use ssh_session. Give a device, whose saved login is used, or a host and a vault credential: never ask for or type a password. {RUNS_TO_END} Leave the timeout out unless the user asks. {Reuse("ssh_session")}",
+            Description : $"Run one command on a host over SSH with its saved credentials, and return its output and exit code. Use it only for a single action, such as restarting a service or the host. To troubleshoot or investigate, or for more than one command, use ssh_session. {LOGS_IN} {RUNS_TO_END} Leave the timeout out unless the user asks. {Reuse("ssh_session")}",
             Parameters  : RemoteParameters(LoginTarget("SSH"), CommandProperty(TIME_LIMIT), ["command"]),
             Defaults    : new Dictionary<string, string>(),
-            Handler     : RunSshCommand
+            Handler     : RunSshCommand,
+            Prepare     : LoginCheck("ssh", 22, true)
         ),
 
         new Tool(
             Name        : "ssh_session",
             Group       : "remote",
             Path        : "/ws/ssh",
-            Description : $"An interactive SSH shell on a host, with its saved login. It stays open between calls: use it to troubleshoot or investigate, or for more than one command or anything interactive, such as a network device's CLI. To open one, give a device, whose saved login is used, or a host and a vault credential: never ask for or type a password. Pagers wait for keys, so turn them off, such as with terminal length 0 on network devices. {SESSION_GUIDANCE}",
+            Description : $"An interactive SSH shell on a host, with its saved credentials. It stays open between calls: use it to troubleshoot or investigate, or for more than one command or anything interactive, such as a network device's CLI. To open one: {LOGS_IN} Pagers wait for keys, so turn them off, such as with terminal length 0 on network devices. {SESSION_GUIDANCE}",
             Parameters  : RemoteParameters(LoginTarget("SSH"), SessionProperties),
             Defaults    : new Dictionary<string, string>(),
             Handler     : UseSshSession,
+            Prepare     : LoginCheck("ssh", 22, true),
             Session     : "ssh"
         ),
 
@@ -426,20 +449,22 @@ internal static partial class Core {
             Name        : "telnet_command",
             Group       : "remote",
             Path        : "/ws/telnet",
-            Description : $"Send one command to a host over telnet and return what it printed until the output stopped, with no exit code. Give a device or a host: Pro-test answers the login prompts itself with the device's or a vault credential's login, so never ask for or type a password. Use it only for a single command. To troubleshoot, or for more than one command, use telnet_session. Leave the timeout out unless the user asks. {Reuse("telnet_session")}",
+            Description : $"Send one command to a host over telnet and return what it printed until the output stopped, with no exit code. {LOGS_IN} Pro-test answers the login prompts itself. Use it only for a single command. To troubleshoot, or for more than one command, use telnet_session. Leave the timeout out unless the user asks. {Reuse("telnet_session")}",
             Parameters  : RemoteParameters(LoginTarget("telnet"), CommandProperty(REPLY_WAIT), ["command"]),
             Defaults    : new Dictionary<string, string>(),
-            Handler     : RunTelnetCommand
+            Handler     : RunTelnetCommand,
+            Prepare     : LoginCheck("telnet", 23, false)
         ),
 
         new Tool(
             Name        : "telnet_session",
             Group       : "remote",
             Path        : "/ws/telnet",
-            Description : $"A telnet session on a host. It stays open between calls: use it to troubleshoot, or for more than one command, such as a network device's CLI. To open one, give a device or a host: Pro-test answers the login prompts itself with the device's or a vault credential's login, so never ask for or type a password. {SESSION_GUIDANCE}",
+            Description : $"A telnet session on a host. It stays open between calls: use it to troubleshoot, or for more than one command, such as a network device's CLI. To open one: {LOGS_IN} Pro-test answers the login prompts itself. {SESSION_GUIDANCE}",
             Parameters  : RemoteParameters(LoginTarget("telnet"), SessionProperties),
             Defaults    : new Dictionary<string, string>(),
             Handler     : UseTelnetSession,
+            Prepare     : LoginCheck("telnet", 23, false),
             Session     : "telnet"
         ),
 
@@ -455,7 +480,8 @@ internal static partial class Core {
             Screen      : UseDesktop,
             Prepare     : DesktopCheck,
             Asks        : DesktopSends,
-            Brief       : "opens a device's RDP, VNC or RustDesk desktop, and sees and uses it: screenshots, clicks, scrolling, keys and typing"
+            Brief       : "opens a device's RDP, VNC or RustDesk desktop, and sees and uses it: screenshots, clicks, scrolling, keys and typing",
+            Kind        : DesktopProtocol
         ),
 
         new Tool(
@@ -651,11 +677,12 @@ internal static partial class Core {
     private static Tool ToolGateway(ToolGroup group, IEnumerable<Tool> authorized) {
         Tool[] members = authorized.Where(tool => tool.Group == group.Name).ToArray();
         string briefs = String.Concat(members.Where(tool => tool.Brief is not null).Select(tool => $" {tool.Name} {tool.Brief}."));
+        string note = group.Note is null ? String.Empty : $" {group.Note}";
         return new Tool(
             Name        : group.Gateway,
             Group       : group.Name,
             Path        : null,
-            Description : $"Makes Pro-test's {group.Description} tools callable: {String.Join(", ", members.Select(tool => tool.Name))}.{briefs} It runs nothing itself: call it first, then call the tool you need. Call it whenever the user asks for something these tools do, even if another tool could do it too.",
+            Description : $"Makes Pro-test's {group.Description} tools callable: {String.Join(", ", members.Select(tool => tool.Name))}.{briefs}{note} It runs nothing itself: call it first, then call the tool you need. Call it whenever the user asks for something these tools do, even if another tool could do it too.",
             Parameters  : new { type = "object", properties = new { } },
             Defaults    : new Dictionary<string, string>(),
             Handler     : null
@@ -663,24 +690,33 @@ internal static partial class Core {
     }
 
     private static object[] ProviderTools(string type, IEnumerable<Tool> offered) {
-        return offered.Select(tool => type == "anthropic"
-            ? (object)new {
+        return offered.Select(tool => type switch {
+            "anthropic" => (object)new {
                 name         = tool.Name,
                 description  = tool.Description,
                 input_schema = tool.Parameters
-            }
-            : new {
+            },
+            //OpenAI's Responses API makes a function strict unless told otherwise, and a strict one can not have optional parameters.
+            "openai" => new {
+                type        = "function",
+                name        = tool.Name,
+                description = tool.Description,
+                parameters  = tool.Parameters,
+                strict      = false
+            },
+            _ => new {
                 type = "function",
                 function = new {
                     name        = tool.Name,
                     description = tool.Description,
                     parameters  = tool.Parameters
                 }
-            }).ToArray();
+            }
+        }).ToArray();
     }
 
-    //A call that passed its checks, with an id that follows it from its approval to its result.
-    private sealed record PreparedTool(string Id, ToolCall Call, Tool Tool, Dictionary<string, string> Parameters, string Refusal);
+    //A call that passed its checks, with an id and a kind that follow it from its approval to its result.
+    private sealed record PreparedTool(string Id, ToolCall Call, Tool Tool, Dictionary<string, string> Parameters, string Refusal, string Kind);
 
     //When the user supervises, every call of a round is put to them before any runs, so they see them together.
     //The allowed ones then run in order. approve is null when tools run without asking. notify tells the user's A.R.E.S. window something during a call.
@@ -692,7 +728,7 @@ internal static partial class Core {
         int[] asked = approve is null ? [] : Enumerable.Range(0, prepared.Length)
             .Where(i => prepared[i].Refusal is null && ((prepared[i].Tool.Asks ?? (prepared[i].Tool.Session is null ? null : SessionSends))?.Invoke(prepared[i].Parameters) ?? true)).ToArray();
         if (asked.Length > 0) {
-            bool?[] answers = await approve(asked.Select(i => new ToolApproval(prepared[i].Id, prepared[i].Tool.Name, prepared[i].Call.Arguments)).ToArray());
+            bool?[] answers = await approve(asked.Select(i => new ToolApproval(prepared[i].Id, prepared[i].Tool.Name, prepared[i].Call.Arguments, Kind: prepared[i].Kind)).ToArray());
             for (int i = 0; i < asked.Length; i++) {
                 allowed[asked[i]] = answers[i];
             }
@@ -726,7 +762,7 @@ internal static partial class Core {
         }
 
         string refusal = tool.Prepare?.Invoke(ctx, parameters) ?? (tool.Session is null ? null : SessionCheck(ctx, tool.Session, parameters));
-        return new PreparedTool(Guid.NewGuid().ToString(), call, tool, parameters, refusal);
+        return new PreparedTool(Guid.NewGuid().ToString(), call, tool, parameters, refusal, tool.Kind?.Invoke(ctx, parameters));
     }
 
     //Refusals and unanswered or denied calls are reported to the model, which can tell the user, like any other tool error.
@@ -745,6 +781,6 @@ internal static partial class Core {
             : allowed == false ? JsonSerializer.Serialize(new { error = "The user denied this tool call.", denied = true })
             : Encoding.UTF8.GetString(output ?? Data.CODE_INVALID_ARGUMENT.Array);
 
-        return new ToolResult(prepared.Tool.Name, prepared.Call.Arguments, result, prepared.Id, screenshot);
+        return new ToolResult(prepared.Tool.Name, prepared.Call.Arguments, result, prepared.Id, screenshot, prepared.Kind);
     }
 }

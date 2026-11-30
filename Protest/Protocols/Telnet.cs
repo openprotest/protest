@@ -40,6 +40,7 @@ internal static partial class Telnet {
         string host = "0.0.0.0";
         int port = 23;
         SessionRecording recording = null;
+        bool connecting = false, established = false;
 
         try {
             byte[] connectionBuffer = new byte[512];
@@ -61,6 +62,7 @@ internal static partial class Telnet {
             }
 
             TcpClient telnet;
+            connecting = true;
 
             if (IPAddress.TryParse(host, out IPAddress ip)) {
                 telnet = new TcpClient();
@@ -73,6 +75,7 @@ internal static partial class Telnet {
             NetworkStream stream = telnet.GetStream();
 
             Logger.Action(origin, "Remote-access", $"Establish telnet connection to {host}:{port}");
+            established = true;
 
             recording = SessionRecording.Start("telnet", host, port, null, origin);
             await WebSocketHelper.WsWriteText(ws, $"{{\"connected\":true,\"sessionRecording\":{(recording is not null ? "true" : "false")}}}");
@@ -103,6 +106,7 @@ internal static partial class Telnet {
             }
         }
         catch (SocketException ex) {
+            if (!established) Logger.Action(origin, "Remote-access", $"Telnet connection to {host}:{port} failed: {ex.Message}");
             if (ws.State == WebSocketState.Open) {
                 try {
                     await WebSocketHelper.WsWriteText(ws, $"{{\"error\":\"{ex.Message}\"}}");
@@ -115,10 +119,14 @@ internal static partial class Telnet {
             return;
         }
         catch (Exception ex) {
+            if (connecting && !established) Logger.Action(origin, "Remote-access", $"Telnet connection to {host}:{port} failed: {ex.Message}");
             Logger.Error(ex);
         }
         finally {
-            Logger.Action(origin, "Remote-access", $"Close telnet connection to {host}:{port}");
+            //a window that takes over an A.R.E.S. session connects nothing, the session logs itself
+            if (established) {
+                Logger.Action(origin, "Remote-access", $"Close telnet connection to {host}:{port}");
+            }
 
             recording?.Stop();
 

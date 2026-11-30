@@ -375,6 +375,7 @@
 	background-size: cover;
 }
 
+/*laid out as the RTSP window's "Certificate not verified"*/
 .win-content>.win-ares-badge {
 	position: absolute;
 	z-index: 1;
@@ -382,22 +383,23 @@
 	right: 8px;
 	display: flex;
 	align-items: center;
-	gap: 4px;
-	padding: 4px 8px 4px 4px;
+	gap: 6px;
+	padding: 4px 10px 4px 6px;
 	border-radius: 4px;
-	color: light-dark(#202020, #e0e0e0);
-	background-color: light-dark(rgba(240,240,240,.88), rgba(40,40,40,.88));
-	backdrop-filter: blur(4px);
-	box-shadow: rgba(0,0,0,.4) 0 0 4px;
+	font-family: var(--global-font-family);
 	font-size: 12px;
 	font-weight: 600;
+	line-height: 16px;
+	color: var(--clr-light);
+	background-color: rgba(0,0,0,.65);
 	white-space: nowrap;
+	-webkit-user-select: none; user-select: none;
 	pointer-events: none;
 }
 
 .win-content>.win-ares-badge>img {
-	width: 22px;
-	height: 22px;
+	width: 16px;
+	height: 16px;
 }
 
 .win-toast {

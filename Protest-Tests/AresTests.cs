@@ -103,15 +103,18 @@ public class AresTests {
             JsonElement root = body.RootElement;
             Assert.Multiple(() => {
                 Assert.That(request.Method, Is.EqualTo(HttpMethod.Post));
-                Assert.That(request.RequestUri?.AbsoluteUri, Is.EqualTo("https://api.openai.com/v1/chat/completions"));
+                Assert.That(request.RequestUri?.AbsoluteUri, Is.EqualTo("https://api.openai.com/v1/responses"));
                 Assert.That(request.Headers.Authorization?.ToString(), Is.EqualTo("Bearer test-openai-key"));
                 Assert.That(request.Content.Headers.ContentType?.MediaType, Is.EqualTo("application/json"));
                 Assert.That(root.GetProperty("model").GetString(), Is.EqualTo("ft:chosen:model"));
                 Assert.That(root.GetProperty("store").GetBoolean(), Is.False);
-                Assert.That(root.GetProperty("messages").EnumerateArray().Select(entry => entry.GetProperty("role").GetString()), Is.EqualTo(new[] { "developer", "user", "assistant", "user" }));
-                Assert.That(root.GetProperty("messages")[3].GetProperty("content").GetString(), Is.EqualTo("Follow up"));
+                Assert.That(root.GetProperty("max_output_tokens").GetInt32(), Is.EqualTo(4096));
+                Assert.That(root.TryGetProperty("messages", out _), Is.False);
+                Assert.That(root.TryGetProperty("include", out _), Is.False, "not a reasoning model");
+                Assert.That(root.GetProperty("input").EnumerateArray().Select(entry => entry.GetProperty("role").GetString()), Is.EqualTo(new[] { "developer", "user", "assistant", "user" }));
+                Assert.That(root.GetProperty("input")[3].GetProperty("content").GetString(), Is.EqualTo("Follow up"));
             });
-            return """{"choices":[{"message":{"role":"assistant","content":"Plain <b>text</b>"}}]}""";
+            return """{"id":"resp_1","object":"response","status":"completed","error":null,"output":[{"type":"message","id":"msg_1","role":"assistant","status":"completed","content":[{"type":"output_text","text":"Plain <b>text</b>","annotations":[]}]}]}""";
         }));
 
         string reply = await Ares.FetchReplyAsync("openai", "test-openai-key", "ft:chosen:model", messages, client);
@@ -138,8 +141,10 @@ public class AresTests {
         Assert.That(reply, Is.EqualTo("Hello\nWorld"));
     }
 
-    [TestCase("openai", "{\"choices\":[]}")]
-    [TestCase("openai", "{\"choices\":[{\"message\":{\"content\":null}}]}")]
+    [TestCase("openai", "{\"error\":null,\"output\":[]}")]
+    [TestCase("openai", "{\"error\":null,\"output\":[{\"type\":\"reasoning\",\"id\":\"rs_1\",\"summary\":[]}]}")]
+    [TestCase("xai", "{\"choices\":[]}")]
+    [TestCase("xai", "{\"choices\":[{\"message\":{\"content\":null}}]}")]
     [TestCase("anthropic", "{\"content\":[{\"type\":\"thinking\",\"thinking\":\"internal\"}]}")]
     public void EmptyRepliesAreRejected(string provider, string response) {
         using HttpClient client = new HttpClient(new ModelHandler(_ => response));

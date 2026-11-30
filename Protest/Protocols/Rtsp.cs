@@ -214,6 +214,7 @@ internal static partial class Rtsp {
                 }
 
                 if (!credential.found) {
+                    client.audit($"RTSP connection to {target.host}:{target.port} failed: credentials don't exist");
                     await SendError(ws, "Credentials don't exist", false);
                     return;
                 }
@@ -228,6 +229,7 @@ internal static partial class Rtsp {
             }
 
             if (!Syntax.IsCredential(username) || !Syntax.IsCredential(password)) {
+                client.audit($"RTSP connection to {target.host}:{target.port} failed: the credentials contain characters that can't be sent");
                 await SendError(ws, "The credentials contain characters that can't be sent", false);
                 return;
             }

@@ -44,7 +44,15 @@ internal static partial class Terminal {
     internal static async Task<RemoteSession.Session> OpenSessionAsync(string owner) {
         RemoteSession.EnsureRoom(owner);
 
-        IPtyConnection pty = await PtyProvider.SpawnAsync(LocalShellOptions(NO_PAGER), CancellationToken.None);
+        IPtyConnection pty;
+        try {
+            pty = await PtyProvider.SpawnAsync(LocalShellOptions(NO_PAGER), CancellationToken.None);
+        }
+        catch (Exception ex) {
+            RemoteSession.LogFailure(RemoteSession.AresOrigin(owner), Target, ex);
+            throw;
+        }
+
         RemoteSession.Session session = RemoteSession.Open("terminal", Target, owner, RemoteSession.PtyChannel(pty),
             Protocols.SessionRecording.Start("terminal", Environment.MachineName, 0, null, RemoteSession.AresOrigin(owner)));
 

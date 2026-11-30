@@ -2,6 +2,7 @@ using System.Collections.Concurrent;
 using System.Net;
 using System.Net.Sockets;
 using System.Net.WebSockets;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using Protest.Http;
@@ -16,6 +17,7 @@ using Ares = global::Protest.Ares.Core;
 [NonParallelizable]
 public class AresDesktopTests {
     private const string ANSWER = "{\"message\":{\"role\":\"assistant\",\"content\":\"Done.\"},\"done\":true}";
+    private const string OPENAI_ANSWER = "{\"status\":\"completed\",\"error\":null,\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"Done.\"}]}]}";
 
     private HttpListener listener = null!;
     private int port;
@@ -213,7 +215,7 @@ public class AresDesktopTests {
 
         Assert.Multiple(() => {
             Assert.That(results[0], Does.Contain("Take a screenshot first"));
-            Assert.That(results[1], Is.EqualTo("{\"session\":\"" + desktop.Session.Id + "\",\"done\":null,\"screenshot\":{\"width\":960,\"height\":540}}"));
+            Assert.That(results[1], Is.EqualTo("{\"session\":\"" + desktop.Session.Id + "\",\"kind\":\"rdp\",\"done\":null,\"screenshot\":{\"width\":960,\"height\":540}}"), "the protocol names the card");
             Assert.That(results.Skip(2).Select(Done), Is.EqualTo(new[] {
                 "Double-clicked at 480, 270",
                 "Scrolled down 3 at 480, 270", //the middle of the screen
@@ -233,33 +235,94 @@ public class AresDesktopTests {
         });
     }
 
-    //Anthropic takes a screenshot in its tool result, other providers in a user message after the results.
+    //Anthropic and OpenAI take a screenshot in its tool result, other providers in a user message after the results.
     [TestCase("anthropic")]
     [TestCase("openai")]
+    [TestCase("xai")]
     public async Task ScreenshotsGoWithTheResultsInEachProvidersFormat(string type) {
         SignIn(Auth.PopulateAccessPath(["ares:write", "rdp:write"]));
         await using Desktop desktop = await Desktop.OpenAsync(sessionId, 0, 0, 1920, 1080, 1280, 720);
 
-        List<JsonDocument> payloads = await ChatAsync(type, null, Call(type, new { action = "screenshot" }), type == "anthropic"
-            ? "{\"content\":[{\"type\":\"text\",\"text\":\"Done.\"}]}"
-            : "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"Done.\"}}]}");
+        List<JsonDocument> payloads = await ChatAsync(type, null, Call(type, new { action = "screenshot" }), type switch {
+            "anthropic" => "{\"content\":[{\"type\":\"text\",\"text\":\"Done.\"}]}",
+            "openai"    => OPENAI_ANSWER,
+            _           => "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"Done.\"}}]}"
+        });
 
-        JsonElement messages = payloads[1].RootElement.GetProperty("messages");
+        JsonElement messages = payloads[1].RootElement.GetProperty(type == "openai" ? "input" : "messages");
         JsonElement last = messages[messages.GetArrayLength() - 1];
         string base64 = Convert.ToBase64String(Png(1280, 720));
 
         Assert.Multiple(() => {
-            if (type == "anthropic") {
+            switch (type) {
+            case "anthropic":
                 JsonElement content = last.GetProperty("content")[0].GetProperty("content");
                 Assert.That(last.GetProperty("content")[0].GetProperty("type").GetString(), Is.EqualTo("tool_result"));
                 Assert.That(content[0].GetProperty("text").GetString(), Does.Contain("\"width\":1280"));
                 Assert.That(content[1].GetProperty("source").GetProperty("data").GetString(), Is.EqualTo(base64));
-            }
-            else {
+                break;
+
+            case "openai":
+                JsonElement output = last.GetProperty("output");
+                Assert.That(last.GetProperty("type").GetString(), Is.EqualTo("function_call_output"));
+                Assert.That(output[0].GetProperty("type").GetString(), Is.EqualTo("input_text"));
+                Assert.That(output[0].GetProperty("text").GetString(), Does.Contain("\"width\":1280"));
+                Assert.That(output[1].GetProperty("type").GetString(), Is.EqualTo("input_image"));
+                Assert.That(output[1].GetProperty("image_url").GetString(), Is.EqualTo($"data:image/png;base64,{base64}"));
+                break;
+
+            default:
                 Assert.That(messages[messages.GetArrayLength() - 2].GetProperty("role").GetString(), Is.EqualTo("tool"));
                 Assert.That(last.GetProperty("role").GetString(), Is.EqualTo("user"));
                 Assert.That(last.GetProperty("content")[1].GetProperty("image_url").GetProperty("url").GetString(), Is.EqualTo($"data:image/png;base64,{base64}"));
+                break;
             }
+        });
+    }
+
+    //OpenAI takes function tools with a reasoning level through its Responses API. Its output items go back with the results, streamed or not,
+    //without their ids, as nothing is stored, and a reasoning item only with its encrypted reasoning.
+    [TestCase(false)]
+    [TestCase(true)]
+    public async Task OpenAiCallsGoBackWithTheirReasoning(bool streaming) {
+        SignIn(Auth.PopulateAccessPath(["ares:write", "rdp:write"]));
+        await using Desktop desktop = await Desktop.OpenAsync(sessionId, 0, 0, 1920, 1080, 1280, 720);
+
+        object[] items = [
+            new { type = "reasoning", id = "rs_encrypted", summary = Array.Empty<object>(), encrypted_content = "ENCRYPTED" },
+            new { type = "reasoning", id = "rs_unreadable", summary = Array.Empty<object>() },
+            new { type = "message", id = "msg_1", role = "assistant", status = "completed", content = new[] { new { type = "output_text", text = "Taking a screenshot." } } },
+            new { type = "function_call", id = "fc_1", call_id = "call_screenshot", name = "remote_desktop", arguments = "{\"action\":\"screenshot\"}", status = "completed" }
+        ];
+
+        const string completed = "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"error\":null}}\n\n";
+        string call = streaming
+            ? String.Concat(items.Select((item, i) => "data: " + JsonSerializer.Serialize(new { type = "response.output_item.done", output_index = i, item }) + "\n\n")) + completed
+            : JsonSerializer.Serialize(new { status = "completed", error = (object?)null, output = items });
+        string answer = streaming ? "data: {\"type\":\"response.output_text.delta\",\"delta\":\"Done.\"}\n\n" + completed : OPENAI_ANSWER;
+
+        List<JsonDocument> payloads = await ChatAsync("openai", null, true, null, "high", streaming, [call, answer]);
+
+        JsonElement first = payloads[0].RootElement;
+        JsonElement tool = first.GetProperty("tools")[0];
+        JsonElement[] input = payloads[1].RootElement.GetProperty("input").EnumerateArray().Skip(2).ToArray(); //after the persona and the user's message
+
+        Assert.Multiple(() => {
+            Assert.That(first.GetProperty("reasoning").GetProperty("effort").GetString(), Is.EqualTo("high"));
+            Assert.That(first.TryGetProperty("reasoning_effort", out _), Is.False);
+            Assert.That(tool.GetProperty("type").GetString(), Is.EqualTo("function"));
+            Assert.That(tool.GetProperty("name").GetString(), Is.Not.Empty);
+            Assert.That(tool.TryGetProperty("function", out _), Is.False);
+            Assert.That(tool.GetProperty("strict").GetBoolean(), Is.False, "the tools have optional parameters");
+
+            Assert.That(input.Select(item => item.GetProperty("type").GetString()), Is.EqualTo(new[] { "reasoning", "message", "function_call", "function_call_output" }));
+            Assert.That(input.Count(item => item.TryGetProperty("id", out _)), Is.Zero);
+            Assert.That(input[0].GetProperty("encrypted_content").GetString(), Is.EqualTo("ENCRYPTED"));
+            Assert.That(input[1].GetProperty("content")[0].GetProperty("text").GetString(), Is.EqualTo("Taking a screenshot."));
+            Assert.That(input[2].GetProperty("call_id").GetString(), Is.EqualTo("call_screenshot"));
+            Assert.That(input[2].GetProperty("arguments").GetString(), Is.EqualTo("{\"action\":\"screenshot\"}"));
+            Assert.That(input[3].GetProperty("call_id").GetString(), Is.EqualTo("call_screenshot"));
+            Assert.That(payloads[1].RootElement.GetRawText(), Does.Not.Contain("rs_unreadable"));
         });
     }
 
@@ -270,8 +333,10 @@ public class AresDesktopTests {
         await using Desktop desktop = await Desktop.OpenAsync(sessionId, 0, 0, 1920, 1080, 1920, 1080);
 
         List<string> asked = new List<string>();
+        List<string?> kinds = new List<string?>();
         Task<bool?[]> Approve(Ares.ToolApproval[] approvals) {
             asked.AddRange(approvals.Select(approval => approval.Arguments));
+            kinds.AddRange(approvals.Select(approval => approval.Kind));
             return Task.FromResult(approvals.Select(_ => (bool?)false).ToArray());
         }
 
@@ -281,6 +346,7 @@ public class AresDesktopTests {
 
         Assert.Multiple(() => {
             Assert.That(asked, Is.EqualTo(new[] { "{\"action\":\"left_click\",\"x\":5,\"y\":5}" }));
+            Assert.That(kinds, Is.EqualTo(new[] { "rdp" }), "the session's protocol names the card the user is asked with");
             Assert.That(desktop.Session.Written, Is.Empty, "denied");
             Assert.That(ToolResults(payloads[^1])[0], Does.Contain("The session is still connecting."));
         });
@@ -321,8 +387,10 @@ public class AresDesktopTests {
         SignIn(Auth.PopulateAccessPath(["ares:write", "rdp:write", "vnc:write", "devices:read", "vault:read"]));
 
         List<string> asked = new List<string>();
+        List<string?> kinds = new List<string?>();
         Task<bool?[]> Approve(Ares.ToolApproval[] approvals) {
             asked.AddRange(approvals.Select(approval => approval.Arguments));
+            kinds.AddRange(approvals.Select(approval => approval.Kind));
             return Task.FromResult(approvals.Select(_ => (bool?)true).ToArray());
         }
 
@@ -350,6 +418,7 @@ public class AresDesktopTests {
 
             Assert.Multiple(() => {
                 Assert.That(asked, Is.EqualTo(new[] { "{\"action\":\"open\",\"device\":\"pc-1\"}", "{\"action\":\"open\",\"device\":\"mac-1\"}" }));
+                Assert.That(kinds, Is.EqualTo(new[] { "rdp", "vnc" }), "the approval names the protocol, though the call does not");
                 Assert.That(rdp.RootElement.GetProperty("type").GetString(), Is.EqualTo("desktop"));
                 Assert.That(rdp.RootElement.GetProperty("kind").GetString(), Is.EqualTo("rdp"));
                 Assert.That(rdp.RootElement.GetProperty("host").GetString(), Is.EqualTo("10.0.0.7"));
@@ -357,7 +426,7 @@ public class AresDesktopTests {
                 Assert.That(rdp.RootElement.GetProperty("credential").GetString(), Is.EqualTo("6c2f1a4e-9d3b-4f7a-8e21-3b5c7d9e1f20"));
                 Assert.That(vnc.RootElement.GetProperty("kind").GetString(), Is.EqualTo("vnc"));
                 Assert.That(vnc.RootElement.GetProperty("host").GetString(), Is.EqualTo("mac-1.local"));
-                Assert.That(vnc.RootElement.GetProperty("passwordAttribute").GetString(), Is.EqualTo("vnc password"), "the window reads it like the device's page");
+                Assert.That(vnc.RootElement.GetProperty("passwordAttribute").GetString(), Is.EqualTo("vnc password"), "the gateway reads it, the window names it");
                 Assert.That(events[1], Does.Not.Contain("s3cret"));
                 Assert.That(first.RootElement.GetProperty("done").GetString(), Is.EqualTo("Opened RDP 10.0.0.7:3389"));
                 Assert.That(first.RootElement.GetProperty("screenshot").GetProperty("width").GetInt32(), Is.EqualTo(1280));
@@ -418,6 +487,90 @@ public class AresDesktopTests {
             Assert.That(asked, Is.Zero);
             Assert.That(notified, Is.Zero);
         });
+    }
+
+    //The gateways log and record a window A.R.E.S. asked to open as A.R.E.S. on behalf of the user: one that names the request
+    //of a call of the user's. Also once the call no longer waits for it, as when the window reconnects by itself.
+    //A window the user opened, or connected again by hand, names none and is theirs.
+    [Test]
+    public void GatewaysLogTheWindowsAresOpensAsAres() {
+        string request = Guid.NewGuid().ToString("N");
+        _ = RemoteDesktop.Expect("alice", request);
+        try {
+            Assert.Multiple(() => {
+                Assert.That(RemoteDesktop.Origin("alice", request), Is.EqualTo("A.R.E.S o/b/o alice"));
+                Assert.That(RemoteDesktop.Origin("bob", request), Is.EqualTo("bob"), "another user's request");
+                Assert.That(RemoteDesktop.Origin("alice", "no-such-request"), Is.EqualTo("alice"));
+                Assert.That(RemoteDesktop.Origin("alice", null), Is.EqualTo("alice"), "a window the user opened");
+            });
+        }
+        finally {
+            RemoteDesktop.Forget(request);
+        }
+
+        Assert.That(RemoteDesktop.Origin("alice", request), Is.EqualTo("A.R.E.S o/b/o alice"), "a reconnect, once no call waits for it");
+    }
+
+    //For a device without a vault credential, the VNC gateway reads its saved password itself, so the window only names the attribute.
+    //Only for the device's own address and VNC ports, so the password does not go to another host.
+    [Test]
+    public void TheVncGatewayReadsTheDevicesPasswordForItsOwnAddress() {
+        using Devices devices = new Devices();
+        devices.Add("mac1", ("name", "mac-1"), ("hostname", "mac-1.local"), (".overwriteprotocol", "uvnc:5901"), ("vnc password", "s3cret"), ("uvnc password", "u-s3cret"), ("password", "other"));
+        devices.Add("mac2", ("name", "mac-2"), ("ip", "10.0.0.9"));
+
+        Assert.Multiple(() => {
+            Assert.That(Vnc.DevicePassword("mac1", "vnc password", "mac-1.local", 5900), Is.EqualTo("s3cret"));
+            Assert.That(Vnc.DevicePassword("mac1", "uvnc password", "MAC-1.local", 5901), Is.EqualTo("u-s3cret"));
+            Assert.That(Vnc.DevicePassword("mac1", "vnc password", "10.0.0.66", 5900), Is.Null, "another host");
+            Assert.That(Vnc.DevicePassword("mac1", "vnc password", "mac-1.local", 22), Is.Null, "another port");
+            Assert.That(Vnc.DevicePassword("mac1", "password", "mac-1.local", 5900), Is.Null, "only a VNC password");
+            Assert.That(Vnc.DevicePassword("mac2", "vnc password", "10.0.0.9", 5900), Is.Null, "none saved");
+            Assert.That(Vnc.DevicePassword("no-such-device", "vnc password", "mac-1.local", 5900), Is.Null);
+        });
+    }
+
+    //Through the gateway's route: it answers the VNC server's challenge with the device's saved password.
+    [Test]
+    public async Task TheVncGatewayLogsInWithTheDevicesPassword() {
+        using TcpListener server = new TcpListener(IPAddress.Loopback, 0);
+        server.Start();
+        int vncPort = ((IPEndPoint)server.LocalEndpoint).Port;
+
+        using Devices devices = new Devices();
+        devices.Add("mac1", ("name", "mac-1"), ("ip", "127.0.0.1"), (".overwriteprotocol", $"vnc:{vncPort}"), ("vnc password", "s3cret"));
+        SignIn(Auth.PopulateAccessPath(["ares:write", "vnc:write", "devices:read", "vault:read"]));
+
+        //RFB 3.8 with VNC authentication
+        byte[] challenge = RandomNumberGenerator.GetBytes(16);
+        Task<byte[]> answered = Task.Run(async () => {
+            using TcpClient client = await server.AcceptTcpClientAsync();
+            NetworkStream stream = client.GetStream();
+            await stream.WriteAsync("RFB 003.008\n"u8.ToArray());
+            await stream.ReadExactlyAsync(new byte[12]);
+            await stream.WriteAsync(new byte[] { 1, 2 });
+            await stream.ReadExactlyAsync(new byte[1]);
+            await stream.WriteAsync(challenge);
+            byte[] response = new byte[16];
+            await stream.ReadExactlyAsync(response);
+            await stream.WriteAsync(new byte[4]);
+            return response;
+        });
+
+        int appPort = FreePort();
+        Listener app = new Listener("127.0.0.1", (ushort)appPort, Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "../../../../Protest/Front")));
+        _ = app.StartAsync();
+        try {
+            using ClientWebSocket window = new ClientWebSocket();
+            window.Options.SetRequestHeader("Cookie", $"{Auth.SESSION_COOKIE}={sessionId}");
+            window.Options.SetRequestHeader("Origin", $"http://127.0.0.1:{appPort}");
+            await window.ConnectAsync(new Uri($"ws://127.0.0.1:{appPort}/ws/vnc?target=127.0.0.1:{vncPort}&file=mac1&passwordattribute=vnc%20password"), CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(10));
+
+            Assert.That(await answered.WaitAsync(TimeSpan.FromSeconds(10)), Is.EqualTo(Vnc.EncryptChallenge("s3cret", challenge)));
+        }
+        finally {
+            app.Stop();
+        }
     }
 
     //A devices database for a test, in place of the server's.
@@ -559,9 +712,12 @@ public class AresDesktopTests {
 
     private Task<List<JsonDocument>> ChatAsync(string type, Func<Ares.ToolApproval[], Task<bool?[]>>? approve, bool vision, params string[] replies) => ChatAsync(type, approve, vision, null, replies);
 
+    private Task<List<JsonDocument>> ChatAsync(string type, Func<Ares.ToolApproval[], Task<bool?[]>>? approve, bool vision, Func<object, Task>? notify, params string[] replies) =>
+        ChatAsync(type, approve, vision, notify, null, false, replies);
+
     //Sends a chat request with the session cookie, and answers each provider request with the next reply.
-    //notify takes what the call tells the user's A.R.E.S. window.
-    private async Task<List<JsonDocument>> ChatAsync(string type, Func<Ares.ToolApproval[], Task<bool?[]>>? approve, bool vision, Func<object, Task>? notify, params string[] replies) {
+    //notify takes what the call tells the user's A.R.E.S. window. streaming asks the provider to stream its replies.
+    private async Task<List<JsonDocument>> ChatAsync(string type, Func<Ares.ToolApproval[], Task<bool?[]>>? approve, bool vision, Func<object, Task>? notify, string? reasoning, bool streaming, string[] replies) {
         using HttpClient browser = new HttpClient();
         using HttpRequestMessage chat = new HttpRequestMessage(HttpMethod.Get, $"http://127.0.0.1:{port}/ares/chat");
         chat.Headers.Add("Cookie", $"{Auth.SESSION_COOKIE}={sessionId}");
@@ -576,7 +732,8 @@ public class AresDesktopTests {
         }));
 
         try {
-            await Ares.FetchReplyAsync(type, "test-key", "test-model", [new("user", "Open the settings")], provider, endpoint: "http://127.0.0.1:11434", ctx: ctx, approve: approve, vision: vision, notify: notify);
+            await Ares.FetchReplyAsync(type, "test-key", "test-model", [new("user", "Open the settings")], provider, endpoint: "http://127.0.0.1:11434", ctx: ctx, approve: approve, vision: vision, notify: notify,
+                reasoning: reasoning!, onText: streaming ? _ => Task.CompletedTask : null!);
             return payloads;
         }
         finally {
@@ -593,7 +750,8 @@ public class AresDesktopTests {
         string id = $"call_{Interlocked.Increment(ref callCount)}";
         return type switch {
             "anthropic" => $"{{\"content\":[{{\"type\":\"tool_use\",\"id\":\"{id}\",\"name\":\"remote_desktop\",\"input\":{json}}}]}}",
-            "openai"    => $"{{\"choices\":[{{\"message\":{{\"role\":\"assistant\",\"content\":null,\"tool_calls\":[{{\"id\":\"{id}\",\"type\":\"function\",\"function\":{{\"name\":\"remote_desktop\",\"arguments\":{JsonSerializer.Serialize(json)}}}}}]}}}}]}}",
+            "openai"    => JsonSerializer.Serialize(new { status = "completed", error = (object?)null, output = new[] { new { type = "function_call", id = $"fc_{id}", call_id = id, name = "remote_desktop", arguments = json } } }),
+            "xai"       => $"{{\"choices\":[{{\"message\":{{\"role\":\"assistant\",\"content\":null,\"tool_calls\":[{{\"id\":\"{id}\",\"type\":\"function\",\"function\":{{\"name\":\"remote_desktop\",\"arguments\":{JsonSerializer.Serialize(json)}}}}}]}}}}]}}",
             _           => $"{{\"message\":{{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{{\"function\":{{\"name\":\"remote_desktop\",\"arguments\":{json}}}}}]}},\"done\":true}}"
         };
     }

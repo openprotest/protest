@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.IO;
 using System.Net;
@@ -184,15 +185,52 @@ internal static partial class Core {
         return command;
     }
 
-    //Where to connect and how to log in. A device names its address and its saved login, a host needs a vault credential for one.
-    //Saved logins and vault credentials need the vault permission, like in the windows, and finding a device by name needs the devices one.
+    //Where to connect and how to log in. A device names its address and its saved credentials, a host needs a vault credential for one.
+    //Saved credentials and vault credentials need the vault permission, like in the windows, and finding a device by name needs the devices one.
+    //The server logs in with them: the username and the password reach neither the model nor the user's browser.
     private sealed record Login(string Host, int Port, string Device, string Username, string Password, AuthenticationMethod[] Methods);
+
+    //The device attributes that name a protocol's vault credentials, the first one set is used, like on the device's page.
+    private static string[] LoginCredentials(string protocol) => protocol switch {
+        "ssh" => ["ssh key", "ssh credentials", "credentials"],
+        _     => [$"{protocol} credentials", "credentials"]
+    };
+
+    //The vault credential a device names for a protocol: the value of the first of the attributes that is set, one or more ids
+    //separated by semicolons. With more than one, the user picks, like on the device's page: the model asks them, unless their request
+    //names one, and the call names it. Null when there is none.
+    private static string DeviceCredential(ConcurrentDictionary<string, Database.Attribute> attributes, string deviceName, string[] names, string label) {
+        string[] guids = names.Select(name => attributes.GetValueOrDefault(name)?.value)
+            .FirstOrDefault(value => !String.IsNullOrWhiteSpace(value))?.Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries) ?? [];
+
+        if (guids.Length > 1) {
+            throw new InvalidOperationException($"The device {deviceName} has more than one saved credential for {label}: {String.Join(", ", guids.Select(CredentialName))}. " +
+                "Do not pick one yourself: unless the user's request names one of them, ask the user which to use, then call again with it as the credential.");
+        }
+        return guids.FirstOrDefault();
+    }
+
+    //A vault credential's or SSH key's name, by its id, or the id when it has none. Names are what the model reads and gives back.
+    private static string CredentialName(string guid) =>
+        !Guid.TryParse(guid, out Guid id) ? guid
+        : Vault.FromGuid(id, out Vault.CredentialEntry credential) && !String.IsNullOrEmpty(credential.name) ? credential.name
+        : VaultSshKeys.FromGuid(id, out VaultSshKeys.SshKeyEntry key) && !String.IsNullOrEmpty(key.name) ? key.name
+        : guid;
+
+    //The id of the vault credential a call names, by its name or its id, and with sshKeys, of an SSH key too. Null when the vault has none.
+    private static string NamedCredential(string credential, bool sshKeys) {
+        if (Guid.TryParse(credential, out Guid id) && (Vault.FromGuid(id, out _) || (sshKeys && VaultSshKeys.FromGuid(id, out _)))) return id.ToString();
+
+        return (Vault.Load().FirstOrDefault(entry => String.Equals(entry.name, credential, StringComparison.OrdinalIgnoreCase))?.guid
+            ?? (sshKeys ? VaultSshKeys.Load().FirstOrDefault(entry => String.Equals(entry.name, credential, StringComparison.OrdinalIgnoreCase))?.guid : null))?.ToString();
+    }
 
     private static Login ResolveLogin(HttpListenerContext ctx, Dictionary<string, string> parameters, string protocol, int defaultPort, bool sshKeys) {
         string deviceName = parameters.GetValueOrDefault("device")?.Trim();
         string host = parameters.GetValueOrDefault("host")?.Trim();
-        string credential = parameters.GetValueOrDefault("credential")?.Trim();
-        string username = String.Empty, password = String.Empty, file = null;
+        string credentialName = parameters.GetValueOrDefault("credential")?.Trim();
+        string username = String.Empty, password = String.Empty, file = null, credential = null;
+        string label = protocol == "ssh" ? "SSH" : "Telnet";
         AuthenticationMethod[] methods = null;
         int port = defaultPort;
 
@@ -201,9 +239,11 @@ internal static partial class Core {
             (host, port) = Ssh.DeviceTarget(entry.attributes, protocol, defaultPort);
             if (String.IsNullOrEmpty(host)) throw new InvalidOperationException($"The device {deviceName} has no address.");
 
-            if (String.IsNullOrEmpty(credential)) {
+            //its vault credential, else its saved username and password
+            if (String.IsNullOrEmpty(credentialName)) {
                 if (!Vault.CanRead(ctx)) throw new InvalidOperationException("You are not authorized to use the devices' saved logins.");
-                (username, password) = Ssh.DeviceLogin(entry.attributes, protocol);
+                credential = DeviceCredential(entry.attributes, deviceName, LoginCredentials(protocol), label);
+                if (credential is null) (username, password) = Ssh.DeviceLogin(entry.attributes, protocol);
             }
         }
         else if (!String.IsNullOrEmpty(host)) {
@@ -213,23 +253,42 @@ internal static partial class Core {
             throw new InvalidOperationException("Give a device, or a host.");
         }
 
-        if (!String.IsNullOrEmpty(credential)) {
+        if (!String.IsNullOrEmpty(credentialName)) {
             if (!Vault.CanRead(ctx)) throw new InvalidOperationException("You are not authorized to use the vault's credentials.");
+            credential = NamedCredential(credentialName, sshKeys) ?? throw new InvalidOperationException($"No credential in the vault is named {credentialName}.");
+        }
 
-            Guid? guid = Vault.Load().FirstOrDefault(entry => String.Equals(entry.name, credential, StringComparison.OrdinalIgnoreCase))?.guid
-                ?? (sshKeys ? VaultSshKeys.Load().FirstOrDefault(entry => String.Equals(entry.name, credential, StringComparison.OrdinalIgnoreCase))?.guid : null);
-            if (guid is null) throw new InvalidOperationException($"No credential in the vault is named {credential}.");
-
+        if (credential is not null) {
             if (sshKeys) {
-                methods = CredentialResolver.Resolve(ctx, guid.ToString(), ref username, ref password, out _);
+                methods = CredentialResolver.Resolve(ctx, credential, ref username, ref password, out _);
             }
-            else if (Vault.FromGuid(guid.Value, out Vault.CredentialEntry entry)) {
+            else if (Guid.TryParse(credential, out Guid guid) && Vault.FromGuid(guid, out Vault.CredentialEntry entry)) {
                 (username, password) = (entry.username, entry.password);
+            }
+
+            //a device's attribute may name a credential that was removed from the vault since
+            if (methods is null && String.IsNullOrEmpty(username) && String.IsNullOrEmpty(password)) {
+                throw new InvalidOperationException($"The saved credential {credential} is not {(sshKeys ? "in the vault" : "a username and password in the vault")}.");
             }
         }
 
         return new Login(host, port, file, username, password, methods);
     }
+
+    //A call that opens a connection to a device is refused before it is put to the user when its login can not be resolved,
+    //such as when the device has more than one saved credential and the call names none: the model asks the user which,
+    //and the user approves the call that names it. A call to an open session, or with no device, opens nothing to check.
+    private static Func<HttpListenerContext, Dictionary<string, string>, string> LoginCheck(string protocol, int defaultPort, bool sshKeys) => (ctx, parameters) => {
+        if (!String.IsNullOrWhiteSpace(parameters.GetValueOrDefault("session")) || String.IsNullOrWhiteSpace(parameters.GetValueOrDefault("device"))) return null;
+
+        try {
+            ResolveLogin(ctx, parameters, protocol, defaultPort, sshKeys);
+            return null;
+        }
+        catch (Exception ex) when (IsConnectionFailure(ex)) {
+            return ex.Message;
+        }
+    };
 
     private static AuthenticationMethod[] SshMethods(Login login) {
         if (login.Methods is not null) return login.Methods;
@@ -344,9 +403,9 @@ internal static partial class Core {
     }
 
     private static object LoginTarget(string protocol) => new {
-        device     = new { type = "string", description = $"A device in Pro-test's devices database, by name, hostname or IP address. Its address and saved {protocol} login are used." },
+        device     = new { type = "string", description = $"A device in Pro-test's devices database, by name, hostname or IP address. Its address and saved credentials for {protocol} are used: the server logs in with them, you never see them." },
         host       = new { type = "string", description = "A hostname or IP address, with :port for a port other than the usual one. Only for a target that is not in the devices database." },
-        credential = new { type = "string", description = "A credential saved in Pro-test's vault, only when the user names one. It replaces the device's saved login." }
+        credential = new { type = "string", description = CREDENTIAL_CHOICE + " It replaces the device's saved credentials." }
     };
 
     private static object CommandProperty(string timeout) => new {
@@ -369,6 +428,12 @@ internal static partial class Core {
     };
 
     private const string SESSION_GUIDANCE = "To keep working in a session, pass its session id from an earlier result. A call with no session id and no target uses the only open session of this kind; set open to true to open another one. Each call types the input, presses Enter, and returns the new output once it stops for a moment. If running is true, the output did not end at a prompt yet: the command may still be running or wait for input, so call again with the session id and no input to read more. Sessions stay open after you reply, until you or the user close them. On a later request, reuse an open session to the same target instead of opening a new one, and first read its output, with no input, as the user may have typed in it. The user can take a session over in its window: you can still use it, and the output includes what they type. If the output asks for a password, never type one: ask the user to take over and type it, then read the output. Close a session, with close set to true, when you no longer need it.";
+
+    //When a call names a vault credential: the user chooses it, the model never picks one of a device's credentials itself.
+    private const string CREDENTIAL_CHOICE = "A credential saved in Pro-test's vault, by name. Only one the user names, such as the one they chose when the device has more than one: then ask the user which to use, never pick one yourself.";
+
+    //How the SSH and telnet tools log in: the server uses the saved credentials, the model never sees them.
+    private const string LOGS_IN = "Give a device: the server logs in with its saved credentials, the vault credential the device names or its saved username and password, and you never see them. Only for a host that is not in the devices database, give a vault credential with it. Never ask the user for a username or password, and never type one.";
 
     //One-off tools point to a session that is already open.
     private static string Reuse(string sessionTool) =>

@@ -43,6 +43,7 @@ public class AresScreenshotTests {
     //The frames go with the last message, in the provider's format, under the guidance persona. Earlier turns stay text.
     [TestCase("ollama")]
     [TestCase("openai")]
+    [TestCase("xai")]
     [TestCase("anthropic")]
     public async Task FramesGoWithTheMessageInEachProvidersFormat(string type) {
         string base64 = Convert.ToBase64String(JPEG);
@@ -53,6 +54,7 @@ public class AresScreenshotTests {
             return type switch {
                 "ollama"    => """{"message":{"role":"assistant","content":"Click Start."},"done":true}""",
                 "anthropic" => """{"content":[{"type":"text","text":"Click Start."}]}""",
+                "openai"    => """{"error":null,"output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Click Start."}]}]}""",
                 _           => """{"choices":[{"message":{"role":"assistant","content":"Click Start."}}]}"""
             };
         }));
@@ -61,7 +63,7 @@ public class AresScreenshotTests {
         string reply = await Ares.FetchReplyAsync(type, "test-key", "vision-model", messages, client, endpoint: "http://127.0.0.1:11434",
             persona: Ares.GUIDANCE_PERSONA, frames: [new Ares.Frame("image/jpeg", JPEG)]);
 
-        JsonElement chat = sent.GetProperty("messages");
+        JsonElement chat = sent.GetProperty(type == "openai" ? "input" : "messages");
         JsonElement last = chat[chat.GetArrayLength() - 1];
 
         Assert.Multiple(() => {
@@ -83,6 +85,13 @@ public class AresScreenshotTests {
                 Assert.That(last.GetProperty("content")[1].GetProperty("text").GetString(), Is.EqualTo("What now?"));
                 break;
 
+            case "openai":
+                Assert.That(last.GetProperty("content")[0].GetProperty("type").GetString(), Is.EqualTo("input_text"));
+                Assert.That(last.GetProperty("content")[0].GetProperty("text").GetString(), Is.EqualTo("What now?"));
+                Assert.That(last.GetProperty("content")[1].GetProperty("type").GetString(), Is.EqualTo("input_image"));
+                Assert.That(last.GetProperty("content")[1].GetProperty("image_url").GetString(), Is.EqualTo($"data:image/jpeg;base64,{base64}"));
+                break;
+
             default:
                 Assert.That(last.GetProperty("content")[0].GetProperty("text").GetString(), Is.EqualTo("What now?"));
                 Assert.That(last.GetProperty("content")[1].GetProperty("image_url").GetProperty("url").GetString(), Is.EqualTo($"data:image/jpeg;base64,{base64}"));
@@ -93,21 +102,26 @@ public class AresScreenshotTests {
 
     //A message of images alone has no text part: providers refuse an empty one.
     [TestCase("openai")]
+    [TestCase("xai")]
     [TestCase("anthropic")]
     public async Task ImagesAloneHaveNoTextPart(string type) {
         JsonElement sent = default;
         using HttpClient client = new HttpClient(new ProviderHandler(body => {
             sent = JsonDocument.Parse(body).RootElement.Clone();
-            return type == "anthropic" ? """{"content":[{"type":"text","text":"An error."}]}""" : """{"choices":[{"message":{"role":"assistant","content":"An error."}}]}""";
+            return type switch {
+                "anthropic" => """{"content":[{"type":"text","text":"An error."}]}""",
+                "openai"    => """{"error":null,"output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"An error."}]}]}""",
+                _           => """{"choices":[{"message":{"role":"assistant","content":"An error."}}]}"""
+            };
         }));
 
         await Ares.FetchReplyAsync(type, "test-key", "vision-model", [new("user", "")], client, persona: Ares.GUIDANCE_PERSONA, frames: [new Ares.Frame("image/png", PNG)]);
 
-        JsonElement chat = sent.GetProperty("messages");
+        JsonElement chat = sent.GetProperty(type == "openai" ? "input" : "messages");
         JsonElement content = chat[chat.GetArrayLength() - 1].GetProperty("content");
         Assert.Multiple(() => {
             Assert.That(content.GetArrayLength(), Is.EqualTo(1));
-            Assert.That(content[0].GetProperty("type").GetString(), Is.EqualTo(type == "anthropic" ? "image" : "image_url"));
+            Assert.That(content[0].GetProperty("type").GetString(), Is.EqualTo(type switch { "anthropic" => "image", "openai" => "input_image", _ => "image_url" }));
         });
     }
 

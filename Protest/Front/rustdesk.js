@@ -394,6 +394,7 @@ class RustDesk extends Window {
 
 		const isRestored = this.args.autoconnect === false;
 		delete this.args.autoconnect;
+		if (isRestored) delete this.args.ares; //the user connects a restored window
 		if (this.args.password === null) delete this.args.password;
 
 		this.password = this.args.password ?? null;
@@ -480,6 +481,13 @@ class RustDesk extends Window {
 		this.statusBox = document.createElement("div");
 		this.statusBox.className = "rustdesk-status-box";
 		this.statusBox.textContent = "Connecting...";
+
+		//like an RTSP stream whose certificate didn't validate, for a few seconds after connecting
+		this.encryptionWarning = document.createElement("div");
+		this.encryptionWarning.className = "rustdesk-encryption-warning";
+		this.encryptionWarning.textContent = "Connection not encrypted";
+		this.encryptionWarning.title = "The connection between the Pro-test server and the host isn't encrypted, so what the session shows and what you type can be read on the network in between.";
+		this.content.appendChild(this.encryptionWarning);
 
 		this.fitButton.onclick        = ()=> this.ToggleScaling();
 		this.fullScreenButton.onclick = ()=> this.canvasBox.requestFullscreen();
@@ -657,9 +665,17 @@ class RustDesk extends Window {
 		this.displays = [];
 		this.display = null;
 		this.hasFrame = false;
+		this.ShowEncryptionWarning(false);
 		this.cursorCache.clear();
 		this.canvas.style.cursor = "";
 		this.UpdateDisplayMenu();
+	}
+
+	//"Connection not encrypted" goes away by itself after 5 seconds
+	ShowEncryptionWarning(show) {
+		clearTimeout(this.encryptionWarningTimeout);
+		this.encryptionWarning.style.display = show ? "block" : "none";
+		if (show) this.encryptionWarningTimeout = setTimeout(()=> this.encryptionWarning.style.display = "none", 5000);
 	}
 
 	OnClosed(reason) {
@@ -708,6 +724,7 @@ class RustDesk extends Window {
 		if ("encrypted" in message) {
 			this.sessionRetries = 0; //the host answers again
 			this.encrypted = message.encrypted === true;
+			this.ShowEncryptionWarning(!this.encrypted && !this.args.isRecording);
 			this.ShowStatus("mono/connect.svg", "Logging in...");
 			return;
 		}
@@ -777,6 +794,7 @@ class RustDesk extends Window {
 		if (!peerInfo) return; //the gateway answers the login errors itself
 
 		this.connected = true;
+		if (this.args.ares) this.aresConnected = true;
 		this.CloseLoginDialog();
 		this.OnPeerInfo(peerInfo);
 
@@ -1073,9 +1091,6 @@ class RustDesk extends Window {
 			this.hasFrame = true;
 			this.sessionRetries = 0; //the host stayed in its session, a close from here on is no switch
 			this.HideStatus();
-			if (this.encrypted === false && !this.args.isRecording) {
-				this.ShowNotice("mono/warning.svg", "The connection to the host is not encrypted");
-			}
 		}
 	}
 
@@ -1776,6 +1791,10 @@ class RustDesk extends Window {
 			this.sessionRetries = 0;
 			clearTimeout(this.sessionRetryTimeout);
 
+			//the logs put the connections of the A.R.E.S. call that opened this window on A.R.E.S., its own reconnects too,
+			//until the user connects it again
+			if (this.aresConnected) delete this.args.ares;
+
 			dialog.Close();
 			this.SetTitle(`RustDesk - ${this.args.host}`);
 			this.Connect();
@@ -2079,6 +2098,7 @@ class RustDesk extends Window {
 
 		this.resizeObserver.disconnect();
 		clearTimeout(this.noticeTimeout);
+		clearTimeout(this.encryptionWarningTimeout);
 		this.sessionRetries = 0;
 		clearTimeout(this.sessionRetryTimeout);
 		if (this.moveFrame !== null) cancelAnimationFrame(this.moveFrame);

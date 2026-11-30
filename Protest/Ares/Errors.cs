@@ -7,7 +7,9 @@ namespace Protest.Ares;
 internal static partial class Core {
     private const int MAX_PROVIDER_ERROR_LENGTH = 4096;
 
-    private static bool IsProviderError(JsonElement root) => root.TryGetProperty("error", out _) || GetString(root, "type") == "error";
+    //An OpenAI response always has an error, null when there is none.
+    private static bool IsProviderError(JsonElement root) =>
+        (root.TryGetProperty("error", out JsonElement error) && error.ValueKind != JsonValueKind.Null) || GetString(root, "type") == "error";
 
     private static string ReadProviderError(string type, HttpStatusCode status, string body, string key) {
         try {

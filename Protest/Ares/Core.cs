@@ -349,7 +349,7 @@ internal static partial class Core {
             Task<bool>[] answers = new Task<bool>[approvals.Length];
             for (int i = 0; i < approvals.Length; i++) {
                 answers[i] = history.RequestApproval(turn, approvals[i]);
-                await SendEvent(new { type = "approval", id = approvals[i].Id, name = approvals[i].Name, arguments = approvals[i].Arguments }, generation);
+                await SendEvent(new { type = "approval", id = approvals[i].Id, name = approvals[i].Name, arguments = approvals[i].Arguments, kind = approvals[i].Kind }, generation);
             }
 
             return await Task.WhenAll(approvals.Select(async (approval, i) => {
@@ -405,7 +405,7 @@ internal static partial class Core {
             }, ctx, onTool: async tool => {
                 history.AppendTool(turn, tool);
                 string image = tool.Screenshot is null ? null : $"data:{tool.Screenshot.MediaType};base64,{Convert.ToBase64String(tool.Screenshot.Data)}";
-                await SendEvent(new { type = "tool", id = tool.Id, name = tool.Name, arguments = tool.Arguments, result = tool.Result, image }, generation);
+                await SendEvent(new { type = "tool", id = tool.Id, name = tool.Name, arguments = tool.Arguments, result = tool.Result, image, kind = tool.Kind }, generation);
             }, usedTools: turn.Conversation.Messages.Where(message => message.Tools is not null).SelectMany(message => message.Tools).Select(tool => tool.Name).ToArray(), approve: AskUserAsync,
             persona: frames.Length > 0 ? GUIDANCE_PERSONA : null, frames: frames, vision: blind is null, notify: value => SendEvent(value, generation));
 
@@ -500,11 +500,13 @@ internal static partial class Core {
         return messages.ToArray();
     }
 
-    private static bool IsOpenAiCompatible(string type) => type is "openai" or "xai" or "google";
+    //Providers that take OpenAI's Chat Completions format. OpenAI itself is sent through its Responses API:
+    //Chat Completions refuses function tools with a reasoning level for its newer models.
+    private static bool IsOpenAiCompatible(string type) => type is "xai" or "google";
 
     internal static async Task<string> FetchReplyAsync(string type, string key, string model, Message[] messages, HttpClient client, CancellationToken token = default, string endpoint = null, Func<string, Task> onText = null, string reasoning = null, Func<string, Task> onReasoning = null, HttpListenerContext ctx = null, Func<ToolResult, Task> onTool = null, string[] usedTools = null, Func<ToolApproval[], Task<bool?[]>> approve = null, string persona = null, Frame[] frames = null, bool vision = true, Func<object, Task> notify = null) {
         string address = type switch {
-            "openai"    => "https://api.openai.com/v1/chat/completions",
+            "openai"    => "https://api.openai.com/v1/responses",
             "xai"       => "https://api.x.ai/v1/chat/completions",
             "google"    => "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
             "anthropic" => "https://api.anthropic.com/v1/messages",
@@ -525,7 +527,7 @@ internal static partial class Core {
         }
 
         Dictionary<string, object> payload = new Dictionary<string, object> {
-            ["model"] = model, ["messages"] = requestMessages, ["stream"] = onText is not null
+            ["model"] = model, [type == "openai" ? "input" : "messages"] = requestMessages, ["stream"] = onText is not null
         };
 
         //A group is offered as its loader until it is needed, then as its tools. The groups used earlier in the conversation start loaded.
@@ -547,16 +549,22 @@ internal static partial class Core {
             payload["tools"] = ProviderTools(type, toolGroups.Where(group => groups.Contains(group.Name)).SelectMany(group => loaded.Contains(group.Name)
                 ? authorizedTools.Where(tool => tool.Group == group.Name).Select(tool => DescribeRemote(tool, ctx, authorizedTools))
                 : [ToolGateway(group, authorizedTools)]));
-            if (IsOpenAiCompatible(type)) payload["tool_choice"] = "auto";
+            if (type == "openai" || IsOpenAiCompatible(type)) payload["tool_choice"] = "auto";
         }
 
         OfferTools();
 
         if (type == "openai") {
             payload["store"] = false;
-            payload["max_completion_tokens"] = 4096;
+            payload["max_output_tokens"] = 4096;
             if (!String.IsNullOrEmpty(reasoning)) {
-                payload["reasoning_effort"] = reasoning;
+                payload["reasoning"] = new Dictionary<string, string> { ["effort"] = reasoning };
+            }
+
+            //Unstored, a reasoning model's reasoning comes back encrypted, to go with its tool calls to the next round.
+            //Models that do not reason refuse to include it.
+            if (FallbackReasoningOptions(type, model).Length > 0) {
+                payload["include"] = new[] { "reasoning.encrypted_content" };
             }
         }
         else if (type is "xai" or "google") {
@@ -647,7 +655,7 @@ internal static partial class Core {
             }
 
             if (authorizedTools.Length == 0) throw new InvalidOperationException("The model requested a tool that is not available.");
-            if (round == MAX_TOOL_ROUNDS) throw new InvalidOperationException("The model exceeded the maximum number of tool rounds for one response.");
+            //if (round == MAX_TOOL_ROUNDS) throw new InvalidOperationException("The model exceeded the maximum number of tool rounds for one response.");
             if (reply.Calls.Count > MAX_TOOL_CALLS_PER_ROUND) {
                 throw new InvalidOperationException($"The model requested more than {MAX_TOOL_CALLS_PER_ROUND} tools in one response.");
             }
@@ -685,6 +693,16 @@ internal static partial class Core {
             reasoningText = ReadReasoningText(message);
             calls.AddRange(ReadToolCalls(message));
         }
+        else if (type == "openai" && root.TryGetProperty("output", out JsonElement output) && output.ValueKind == JsonValueKind.Array) {
+            JsonElement[] items = output.EnumerateArray().Where(item => item.ValueKind == JsonValueKind.Object).ToArray();
+            assistantContent = ResponseInputItems(items);
+            text = String.Join("\n", items
+                .Where(item => GetString(item, "type") == "message" && item.TryGetProperty("content", out JsonElement parts) && parts.ValueKind == JsonValueKind.Array)
+                .SelectMany(item => item.GetProperty("content").EnumerateArray())
+                .Select(part => GetString(part, "text") ?? GetString(part, "refusal"))
+                .Where(part => part is not null));
+            calls.AddRange(ReadResponseCalls(items));
+        }
         else if (type == "anthropic" && root.TryGetProperty("content", out JsonElement content) && content.ValueKind == JsonValueKind.Array) {
             assistantContent = content.Clone();
             text = String.Join("\n", content.EnumerateArray().Where(block => GetString(block, "type") == "text").Select(block => GetString(block, "text")));
@@ -709,7 +727,7 @@ internal static partial class Core {
             shown.Clear();
         }
 
-        //Other providers take images only in a user message, after the results.
+        //Other providers but OpenAI take images only in a user message, after the results.
         void AddScreenshots() {
             if (screenshots.Length == 0) return;
             shown.Add((messages.Count, new Message("user", screenshots.Length == 1 ? "[An earlier screenshot, left out]" : "[Earlier screenshots, left out]")));
@@ -731,6 +749,21 @@ internal static partial class Core {
 
             if (screenshots.Length > 0) shown.Add((messages.Count, Results(false)));
             messages.Add(Results(true));
+        }
+        else if (type == "openai") {
+            //Return the output items, the reasoning that led to the calls goes with them.
+            messages.AddRange((object[])reply.AssistantContent);
+
+            object Output(int i, bool images) => new {
+                type    = "function_call_output",
+                call_id = reply.Calls[i].Id,
+                output  = images && results[i].Screenshot is Frame frame ? new object[] { new { type = "input_text", text = results[i].Result }, OpenAiImage(frame) } : (object)results[i].Result
+            };
+
+            for (int i = 0; i < reply.Calls.Count; i++) {
+                if (results[i].Screenshot is not null) shown.Add((messages.Count, Output(i, false)));
+                messages.Add(Output(i, true));
+            }
         }
         else if (IsOpenAiCompatible(type)) {
             messages.Add(new {
@@ -776,6 +809,7 @@ internal static partial class Core {
         StringBuilder eventData = new StringBuilder();
         Dictionary<int, ToolCallBuilder> openAiCalls = new Dictionary<int, ToolCallBuilder>();
         Dictionary<int, AnthropicBlock> anthropicBlocks = new Dictionary<int, AnthropicBlock>();
+        Dictionary<int, JsonElement> responseItems = new Dictionary<int, JsonElement>(); //OpenAI's output items, by their index
         List<ToolCall> calls = new List<ToolCall>();
 
         bool completed = false;
@@ -904,6 +938,39 @@ internal static partial class Core {
 
                 completed = eventType == "message_stop";
             }
+            else if (type == "openai") {
+                switch (GetString(root, "type")) {
+                    case "response.content_part.added":
+                        //Separate the text of the reply's parts, as the text blocks of Anthropic's.
+                        if (root.TryGetProperty("part", out JsonElement part) && part.ValueKind == JsonValueKind.Object && GetString(part, "type") is "output_text" or "refusal") {
+                            if (hasTextBlock) delta = "\n";
+                            hasTextBlock = true;
+                        }
+                        break;
+
+                    case "response.output_text.delta":
+                    case "response.refusal.delta":
+                        delta = GetString(root, "delta");
+                        break;
+
+                    case "response.output_item.done":
+                        if (root.TryGetProperty("item", out JsonElement item) && item.ValueKind == JsonValueKind.Object) {
+                            int index = root.TryGetProperty("output_index", out JsonElement indexValue) && indexValue.TryGetInt32(out int parsedIndex)
+                                ? parsedIndex
+                                : responseItems.Count == 0 ? 0 : responseItems.Keys.Max() + 1;
+                            responseItems[index] = item.Clone();
+                        }
+                        break;
+
+                    case "response.completed":
+                    case "response.incomplete": //stopped at the token limit, what it wrote is the reply
+                        completed = true;
+                        break;
+
+                    case "response.failed":
+                        throw new InvalidOperationException(ReadProviderError(type, null, root.TryGetProperty("response", out JsonElement failed) ? failed : root, key));
+                }
+            }
             else if (type == "ollama") {
                 if (root.TryGetProperty("message", out JsonElement message) && message.ValueKind == JsonValueKind.Object) {
                     delta = GetString(message, "content");
@@ -934,9 +1001,14 @@ internal static partial class Core {
             throw new JsonException("The provider returned an incomplete text response");
         }
 
-        object assistantContent = type == "anthropic"
-            ? anthropicBlocks.OrderBy(entry => entry.Key).Select(entry => entry.Value.Build()).ToArray()
-            : null;
+        JsonElement[] items = responseItems.OrderBy(entry => entry.Key).Select(entry => entry.Value).ToArray();
+        calls.AddRange(ReadResponseCalls(items));
+
+        object assistantContent = type switch {
+            "anthropic" => anthropicBlocks.OrderBy(entry => entry.Key).Select(entry => entry.Value.Build()).ToArray(),
+            "openai"    => ResponseInputItems(items),
+            _ => null
+        };
 
         return new ProviderReply(text.ToString(), calls, assistantContent, thinking.ToString());
     }

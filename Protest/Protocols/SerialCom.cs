@@ -54,6 +54,8 @@ internal static partial class SerialCom {
         string portName = String.Empty;
         int baudRate = 9600;
         SerialPort port = null;
+        bool opening = false, opened = false;
+        string failure = null; //why it did not open, for the log
 
         try {
             byte[] handshakeBuf = new byte[512];
@@ -88,6 +90,7 @@ internal static partial class SerialCom {
                 return;
             }
 
+            opening = true;
             port = new SerialPort(portName, baudRate, parity, dataBits, stopBits) {
                 Handshake = flowControl,
                 WriteTimeout = 5000
@@ -96,6 +99,7 @@ internal static partial class SerialCom {
             port.Open();
 
             Logger.Action(origin, "Remote-access", $"Open serial port {portName} ({baudRate},{dataBits}{parity.ToString()[0]}{(stopBits == StopBits.Two ? 2 : 1)})");
+            opened = true;
 
             SessionRecording recording = SessionRecording.Start("serial", portName, baudRate, null, origin);
             await WebSocketHelper.WsWriteText(ws, $"{{\"connected\":true,\"sessionRecording\":{(recording is not null ? "true" : "false")}}}");
@@ -127,19 +131,29 @@ internal static partial class SerialCom {
             catch (UnauthorizedAccessException) { }
         }
         catch (UnauthorizedAccessException ex) { //port already open elsewhere, or access denied
+            failure = ex.Message;
             await WebSocketHelper.WsWriteText(ws, $"{{\"error\":\"{Protest.Data.EscapeJsonText(ex.Message)}\"}}");
         }
         catch (IOException ex) { //port does not exist / device removed
+            failure = ex.Message;
             await WebSocketHelper.WsWriteText(ws, $"{{\"error\":\"{Protest.Data.EscapeJsonText(ex.Message)}\"}}");
         }
         catch (ArgumentException ex) { //invalid port name or settings
+            failure = ex.Message;
             await WebSocketHelper.WsWriteText(ws, $"{{\"error\":\"{Protest.Data.EscapeJsonText(ex.Message)}\"}}");
         }
         catch (Exception ex) {
+            failure = ex.Message;
             Logger.Error(ex);
         }
         finally {
-            Logger.Action(origin, "Remote-access", $"Close serial port {portName}");
+            //a window that takes over an A.R.E.S. session opens nothing, the session logs itself
+            if (opened) {
+                Logger.Action(origin, "Remote-access", $"Close serial port {portName}");
+            }
+            else if (opening) {
+                Logger.Action(origin, "Remote-access", $"Open serial port {portName} failed: {failure}");
+            }
 
             if (port is not null) {
                 try {

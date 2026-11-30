@@ -60,6 +60,8 @@ internal class Sftp {
         string username = String.Empty;
         string host = "0.0.0.0";
         int port = 22;
+        bool connecting = false, established = false;
+        string failure = null; //why it did not connect, for the log
 
         try {
             string connectionString = await WebSocketHelper.WsReadText(ws, CancellationToken.None, 2048);
@@ -85,18 +87,21 @@ internal class Sftp {
                 authMethods = CredentialResolver.Resolve(ctx, credentialGuid, ref username, ref password, out permissionDenied);
             }
             catch (SshException ex) { //invalid private key or wrong passphrase
+                failure = $"unable to load the SSH key: {ex.Message}";
                 await WebSocketHelper.WsWriteText(ws, $"{{\"error\":\"Unable to load the SSH key: {Data.EscapeJsonText(ex.Message)}\"}}");
                 await ws.CloseAsync(WebSocketCloseStatus.NormalClosure, String.Empty, CancellationToken.None);
                 return;
             }
 
             if (permissionDenied) {
+                failure = "access denied for this credential";
                 await WebSocketHelper.WsWriteText(ws, "{\"error\":\"Access denied for this credential\"}"u8.ToArray());
                 await ws.CloseAsync(WebSocketCloseStatus.NormalClosure, String.Empty, CancellationToken.None);
                 return;
             }
 
             if (authMethods is null && (String.IsNullOrEmpty(username) || String.IsNullOrEmpty(password))) {
+                failure = "invalid username or password";
                 await WebSocketHelper.WsWriteText(ws, "{\"error\":\"Invalid username or password\"}"u8.ToArray());
                 await ws.CloseAsync(WebSocketCloseStatus.NormalClosure, String.Empty, CancellationToken.None);
                 return;
@@ -105,6 +110,7 @@ internal class Sftp {
             authMethods ??= CredentialResolver.FromPassword(username, password);
 
             using SftpClient sftp = new SftpClient(new ConnectionInfo(host, port, username, authMethods));
+            connecting = true;
             sftp.Connect();
 
             //the control connection is authenticated now - drop the resolved secret rather than holding it in
@@ -115,6 +121,7 @@ internal class Sftp {
             }
 
             Logger.Action(origin, "Remote-access", $"Establish SFTP connection to {username}@{host}:{port}");
+            established = true;
 
             await WebSocketHelper.WsWriteText(ws, "{\"connected\":true}"u8.ToArray());
 
@@ -152,20 +159,28 @@ internal class Sftp {
             sftp.Disconnect();
         }
         catch (SshAuthenticationException ex) {
+            failure = ex.Message;
             await WebSocketHelper.WsWriteText(ws, $"{{\"error\":\"{Data.EscapeJsonText(ex.Message)}\"}}");
             await ws.CloseAsync(WebSocketCloseStatus.NormalClosure, String.Empty, CancellationToken.None);
             return;
         }
         catch (SocketException ex) {
+            failure = ex.Message;
             await WebSocketHelper.WsWriteText(ws, $"{{\"error\":\"{Data.EscapeJsonText(ex.Message)}\"}}");
             await ws.CloseAsync(WebSocketCloseStatus.NormalClosure, String.Empty, CancellationToken.None);
             return;
         }
         catch (Exception ex) {
+            if (connecting) failure = ex.Message;
             Logger.Error(ex);
         }
         finally {
-            Logger.Action(origin, "Remote-access", $"Close SFTP connection to {username}@{host}:{port}");
+            if (established) {
+                Logger.Action(origin, "Remote-access", $"Close SFTP connection to {username}@{host}:{port}");
+            }
+            else if (failure is not null) {
+                Logger.Action(origin, "Remote-access", $"SFTP connection to {(String.IsNullOrEmpty(username) ? "" : $"{username}@")}{host}:{port} failed: {failure}");
+            }
 
             if (ws.State == WebSocketState.Open) {
                 try {

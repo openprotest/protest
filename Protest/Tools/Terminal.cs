@@ -123,6 +123,7 @@ internal static partial class Terminal {
             pty = await PtyProvider.SpawnAsync(options, CancellationToken.None);
         }
         catch (Exception ex) {
+            Logger.Action(origin, "Remote-access", $"{logMessage} failed: {ex.Message}");
             await WebSocketHelper.WsWriteText(ws, $"{{\"error\":\"{Protest.Data.EscapeJsonText(ex.Message)}\"}}");
             await CloseWebSocket(ws);
             return;

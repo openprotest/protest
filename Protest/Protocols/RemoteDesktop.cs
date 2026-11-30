@@ -5,6 +5,7 @@ using System.Text;
 using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
+using Protest.Tools;
 
 namespace Protest.Protocols;
 
@@ -15,6 +16,7 @@ namespace Protest.Protocols;
 internal static class RemoteDesktop {
     internal const int SCREENSHOT_TIMEOUT = 10_000;
     internal const int MAX_SCROLL = 20; //wheel notches of one call
+    private const long ARES_WINDOW_MEMORY = 24 * 60 * 60 * 1000; //ms an A.R.E.S. window is remembered once it has no session open
 
     internal enum Button : byte { Left, Right, Middle }
 
@@ -237,14 +239,33 @@ internal static class RemoteDesktop {
         }
     }
 
+    //The windows A.R.E.S. asked to open, by request, with their user and when they were asked for. A window names its request
+    //each time it connects, also when it reconnects by itself, such as a RustDesk host that restarts in another user session.
+    //A window the user connects again by hand names none.
+    private static readonly ConcurrentDictionary<string, (string owner, long asked)> aresWindows = new ConcurrentDictionary<string, (string, long)>();
+
     //Before a window is asked to open: the session it opens, once it connects naming the request.
     internal static Task<Session> Expect(string owner, string request) {
+        long now = Environment.TickCount64;
+        foreach (KeyValuePair<string, (string owner, long asked)> window in aresWindows) {
+            if (now - window.Value.asked > ARES_WINDOW_MEMORY && !sessions.Values.Any(session => session.Request == window.Key)) {
+                aresWindows.TryRemove(window.Key, out _);
+            }
+        }
+        aresWindows[request] = (owner, now);
+
         TaskCompletionSource<Session> opened = new TaskCompletionSource<Session>(TaskCreationOptions.RunContinuationsAsynchronously);
         expected[request] = (owner, opened);
         return opened.Task;
     }
 
+    //the call stops waiting for the window, which may still connect, or connect again
     internal static void Forget(string request) => expected.TryRemove(request, out _);
+
+    //How a gateway's logs and its recording name who connects: A.R.E.S. on behalf of the user for a window it asked to open,
+    //which names its request, else the user.
+    internal static string Origin(string owner, string request) =>
+        request is not null && aresWindows.TryGetValue(request, out (string owner, long asked) window) && window.owner == owner ? RemoteSession.AresOrigin(owner) : owner;
 
     internal static void Close(Session session) {
         if (session is null) return;

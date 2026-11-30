@@ -616,6 +616,174 @@ public class AresToolTests {
         }
     }
 
+    //A device that names a vault credential logs in with it, before its saved username and password, like its page. With more than one,
+    //the model is told their names and names the one to use. A credential that left the vault is reported. The login never reaches the model.
+    [Test]
+    public async Task TelnetLogsInWithTheDevicesVaultCredential() {
+        using FakeTelnetServer server = new FakeTelnetServer();
+        Vault.CredentialEntry login = new Vault.CredentialEntry { guid = Guid.NewGuid(), name = "Switch login", username = "admin", password = "s3cret" };
+        Vault.CredentialEntry old = new Vault.CredentialEntry { guid = Guid.NewGuid(), name = "Old login", username = "old-admin", password = "old-secret" };
+        using SavedVault vault = new SavedVault(login, old);
+        using Devices devices = new Devices();
+
+        (string, string)[] Switch(string name, string credentials) => [
+            ("name", name), ("ip", "127.0.0.1"), (".overwriteprotocol", $"telnet:{server.Port}"),
+            ("username", "plain-admin"), ("password", "plain-secret"), ("credentials", credentials)
+        ];
+        devices.Add("switch1", Switch("core-sw1", login.guid.ToString()));
+        devices.Add("switch2", Switch("core-sw2", $"{old.guid}; {login.guid}"));
+        devices.Add("switch3", Switch("core-sw3", Guid.NewGuid().ToString()));
+
+        SignIn(Auth.PopulateAccessPath(["ares:write", "telnet:write", "devices:read", "vault:read"]));
+        async Task<string> Call(object arguments) =>
+            ToolResults((await ChatAsync(LOAD_TOOLS, ToolCall("telnet_command", JsonSerializer.Serialize(arguments)), ANSWER))[^1]).Single();
+
+        string vaulted = await Call(new { device = "core-sw1", command = "echo vaulted", timeout = 3 });
+        string ambiguous = await Call(new { device = "core-sw2", command = "echo which", timeout = 3 });
+        string named = await Call(new { device = "core-sw2", credential = "switch login", command = "echo named", timeout = 3 });
+        string removed = await Call(new { device = "core-sw3", command = "echo removed", timeout = 3 });
+
+        Assert.Multiple(() => {
+            Assert.That(vaulted, Does.Contain("vaulted").And.Not.Contain("s3cret").And.Not.Contain("admin"));
+            Assert.That(ambiguous, Does.Contain("more than one saved credential for Telnet: Old login, Switch login").And.Contain("ask the user which to use"));
+            Assert.That(named, Does.Contain("named"));
+            Assert.That(removed, Does.Contain("is not a username and password in the vault"));
+            lock (server.Received) {
+                Assert.That(server.Received, Does.Contain("admin").And.Contain("s3cret"), "the vault credential's login");
+                Assert.That(server.Received, Does.Not.Contain("plain-admin").And.Not.Contain("old-admin"), "before the saved username, and only the credential named");
+            }
+        });
+    }
+
+    //With more than one saved credential, the user picks, like on the device's page: a call that names none is refused before
+    //it is put to the user, the model is told to ask them which, and the user approves the call that names it.
+    [TestCase("ssh_command")]
+    [TestCase("ssh_session")]
+    [TestCase("telnet_command")]
+    [TestCase("telnet_session")]
+    public async Task MoreThanOneCredentialIsChosenBeforeApproval(string tool) {
+        Vault.CredentialEntry login = new Vault.CredentialEntry { guid = Guid.NewGuid(), name = "Switch login", username = "admin", password = "s3cret" };
+        Vault.CredentialEntry old = new Vault.CredentialEntry { guid = Guid.NewGuid(), name = "Old login", username = "old-admin", password = "old-secret" };
+        using SavedVault vault = new SavedVault(login, old);
+        using Devices devices = new Devices();
+        devices.Add("switch1", ("name", "core-sw1"), ("ip", "127.0.0.1"), ("credentials", $"{old.guid};{login.guid}"));
+
+        SignIn(Auth.PopulateAccessPath(["ares:write", "secure shell:write", "telnet:write", "devices:read", "vault:read"]));
+        List<string> asked = new List<string>();
+        Task<bool?[]> Approve(Ares.ToolApproval[] approvals) {
+            asked.AddRange(approvals.Select(approval => approval.Arguments));
+            return Task.FromResult(approvals.Select(_ => (bool?)false).ToArray());
+        }
+
+        bool command = tool.EndsWith("_command");
+        string unnamed = command ? JsonSerializer.Serialize(new { device = "core-sw1", command = "uptime" }) : JsonSerializer.Serialize(new { device = "core-sw1", input = "uptime" });
+        string named = command ? JsonSerializer.Serialize(new { device = "core-sw1", credential = "Switch login", command = "uptime" }) : JsonSerializer.Serialize(new { device = "core-sw1", credential = "Switch login", input = "uptime" });
+
+        string refused = ToolResults((await ChatAsync(Approve, LOAD_TOOLS, ToolCall(tool, unnamed), ANSWER))[^1]).Single();
+        string denied = ToolResults((await ChatAsync(Approve, LOAD_TOOLS, ToolCall(tool, named), ANSWER))[^1]).Single();
+
+        Assert.Multiple(() => {
+            Assert.That(asked, Is.EqualTo(new[] { named }), "only the call that names the credential is put to the user");
+            Assert.That(refused, Does.Contain($"more than one saved credential for {(tool.StartsWith("ssh") ? "SSH" : "Telnet")}: Old login, Switch login")
+                .And.Contain("ask the user which to use").And.Contain("Do not pick one yourself"));
+            Assert.That(denied, Does.Contain("denied"));
+        });
+    }
+
+    //SSH takes a device's vault credential too: without a username and password of its own, the device still has a login,
+    //and the call goes on to connect.
+    [Test]
+    public async Task SshUsesTheDevicesVaultCredential() {
+        Vault.CredentialEntry login = new Vault.CredentialEntry { guid = Guid.NewGuid(), name = "Server login", username = "admin", password = "s3cret" };
+        using SavedVault vault = new SavedVault(login);
+        using Devices devices = new Devices();
+        int closed = FreePort();
+        devices.Add("server1", ("name", "srv-1"), ("ip", "127.0.0.1"), (".overwriteprotocol", $"ssh:{closed}"), ("ssh credentials", login.guid.ToString()));
+        devices.Add("server2", ("name", "srv-2"), ("ip", "127.0.0.1"), (".overwriteprotocol", $"ssh:{closed}"));
+
+        SignIn(Auth.PopulateAccessPath(["ares:write", "secure shell:write", "devices:read", "vault:read"]));
+        async Task<string> Call(string device) =>
+            ToolResults((await ChatAsync(LOAD_TOOLS, ToolCall("ssh_command", JsonSerializer.Serialize(new { device, command = "uptime", timeout = 3 })), ANSWER))[^1]).Single();
+
+        string vaulted = await Call("srv-1");
+        string none = await Call("srv-2");
+
+        Assert.Multiple(() => {
+            Assert.That(vaulted, Does.Contain("\"error\"").And.Not.Contain("SSH needs a saved login").And.Not.Contain("s3cret"), "it got as far as connecting");
+            Assert.That(none, Does.Contain("SSH needs a saved login"));
+        });
+    }
+
+    //The model reads a device's vault credentials by name, which it can give back, and never their logins.
+    //Without the vault permission, their ids stay as the device's list shows them.
+    [TestCase(true)]
+    [TestCase(false)]
+    public async Task DeviceSearchNamesTheVaultCredentials(bool canReadVault) {
+        Vault.CredentialEntry login = new Vault.CredentialEntry { guid = Guid.NewGuid(), name = "Switch login", username = "admin", password = "s3cret" };
+        using SavedVault vault = new SavedVault(login);
+        using Devices devices = new Devices();
+        Guid removed = Guid.NewGuid();
+        devices.Add("switch1", ("name", "core-sw1"), ("credentials", $"{login.guid}; {removed}"), ("ssh key", login.guid.ToString()));
+
+        SignIn(Auth.PopulateAccessPath(["ares:write", "devices:read", .. canReadVault ? new[] { "vault:read" } : []]));
+        string results = ToolResults((await ChatAsync(LOAD_TOOLS, ToolCall("search_devices", "{\"keyword\":\"core-sw1\"}"), ANSWER))[^1]).Single();
+        using JsonDocument result = JsonDocument.Parse(results);
+        JsonElement attributes = result.RootElement.GetProperty("entries")[0].GetProperty("attributes");
+
+        Assert.Multiple(() => {
+            Assert.That(attributes.GetProperty("credentials").GetString(), Is.EqualTo(canReadVault ? $"Switch login; {removed}" : $"{login.guid}; {removed}"));
+            Assert.That(attributes.GetProperty("ssh key").GetString(), Is.EqualTo(canReadVault ? "Switch login" : login.guid.ToString()));
+            Assert.That(results, Does.Not.Contain("s3cret").And.Not.Contain("admin"));
+        });
+    }
+
+    //Before it loads them, the model knows the remote tools log in by themselves, so it does not ask the user for a login.
+    [Test]
+    public async Task TheRemoteAccessLoaderSaysTheToolsLogInThemselves() {
+        SignIn(Auth.PopulateAccessPath(["ares:write", "secure shell:write"]));
+        string loader = ToolDescription((await ChatAsync(ANSWER))[0], "load_remote_access");
+        Assert.That(loader, Does.Contain("saved credentials on the server").And.Contain("never ask the user for a username or password"));
+    }
+
+    //Saves the vault's credentials for a test, and puts the vault back after it.
+    private sealed class SavedVault : IDisposable {
+        private readonly byte[]? previous = File.Exists(Data.FILE_VAULT) ? File.ReadAllBytes(Data.FILE_VAULT) : null;
+
+        public SavedVault(params Vault.CredentialEntry[] entries) {
+            Directory.CreateDirectory(Path.GetDirectoryName(Data.FILE_VAULT)!);
+            Vault.PersistAll(entries.ToList());
+        }
+
+        public void Dispose() {
+            if (previous is null) File.Delete(Data.FILE_VAULT);
+            else File.WriteAllBytes(Data.FILE_VAULT, previous);
+        }
+    }
+
+    //A devices database for a test, in place of the loaded one.
+    private sealed class Devices : IDisposable {
+        private readonly Database? previous = DatabaseInstances.devices;
+        private readonly DirectoryInfo directory = Directory.CreateTempSubdirectory("ares-tool-devices-");
+        private readonly Database devices;
+
+        public Devices() {
+            devices = new Database("device", directory.FullName);
+            DatabaseInstances.devices = devices;
+        }
+
+        public void Add(string file, params (string name, string value)[] attributes) =>
+            devices.dictionary[file] = new Database.Entry {
+                filename   = file,
+                attributes = new ConcurrentDictionary<string, Database.Attribute>(attributes.Select(attribute => KeyValuePair.Create(attribute.name, new Database.Attribute { value = attribute.value }))),
+                mutex      = new Lock()
+            };
+
+        public void Dispose() {
+            DatabaseInstances.devices = previous;
+            directory.Delete(true);
+        }
+    }
+
     //Models often leave the session id out when they mean the open session: a call without an id or a target uses the only one,
     //open starts another, and with more than one open the model is told which there are.
     [Test]

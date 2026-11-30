@@ -12,31 +12,47 @@ internal static partial class Ssh {
         new ConnectionInfo(host, port, username, methods) { Timeout = TimeSpan.FromSeconds(15) };
 
     internal static RemoteSession.CommandResult Run(string host, int port, string username, AuthenticationMethod[] methods, string command, int timeout, string owner, string device) {
+        //logged like a session that opens and closes, the command and its output go to the recording
         string origin = RemoteSession.AresOrigin(owner);
-        Logger.Action(origin, "Remote-access", $"Run on SSH {username}@{host}:{port}: {command}");
+        string target = $"SSH {username}@{host}:{port}";
 
         using SshClient ssh = new SshClient(Connection(host, port, username, methods));
-        ssh.Connect();
-
-        using SshCommand ssh_command = ssh.CreateCommand(command);
-        ssh_command.CommandTimeout = TimeSpan.FromMilliseconds(timeout);
-
-        bool timedOut = false;
         try {
-            ssh_command.Execute();
-        }
-        catch (SshOperationTimeoutException) {
-            timedOut = true;
-        }
-
-        string output = $"{ssh_command.Result}{ssh_command.Error}";
-        int? exitCode = timedOut ? null : ssh_command.ExitStatus;
-
-        try {
-            ssh.Disconnect();
+            ssh.Connect();
         }
         catch (Exception ex) {
-            Logger.Debug(ex);
+            RemoteSession.LogFailure(origin, target, ex);
+            throw;
+        }
+
+        Logger.Action(origin, "Remote-access", $"Open {target}");
+
+        bool timedOut = false;
+        string output;
+        int? exitCode;
+        try {
+            using SshCommand ssh_command = ssh.CreateCommand(command);
+            ssh_command.CommandTimeout = TimeSpan.FromMilliseconds(timeout);
+
+            try {
+                ssh_command.Execute();
+            }
+            catch (SshOperationTimeoutException) {
+                timedOut = true;
+            }
+
+            output = $"{ssh_command.Result}{ssh_command.Error}";
+            exitCode = timedOut ? null : ssh_command.ExitStatus;
+        }
+        finally { //also when the connection drops during the command
+            try {
+                ssh.Disconnect();
+            }
+            catch (Exception ex) {
+                Logger.Debug(ex);
+            }
+
+            Logger.Action(origin, "Remote-access", $"Close {target}");
         }
 
         RemoteSession.RecordTranscript("ssh", host, port, origin, command, output, device);
@@ -45,6 +61,7 @@ internal static partial class Ssh {
 
     internal static RemoteSession.Session Open(string host, int port, string username, AuthenticationMethod[] methods, string owner, string device) {
         RemoteSession.EnsureRoom(owner);
+        string target = $"SSH {username}@{host}:{port}";
 
         SshClient ssh = new SshClient(Connection(host, port, username, methods));
         ShellStream shell;
@@ -52,8 +69,9 @@ internal static partial class Ssh {
             ssh.Connect();
             shell = ssh.CreateShellStream("xterm", Terminal.DEFAULT_COLS, Terminal.DEFAULT_ROWS, 800, 600, 4096);
         }
-        catch {
+        catch (Exception ex) {
             ssh.Dispose();
+            RemoteSession.LogFailure(RemoteSession.AresOrigin(owner), target, ex);
             throw;
         }
 
@@ -73,7 +91,7 @@ internal static partial class Ssh {
             Filter = (buffer, count) => count == 1 && buffer[0] == 0 ? 0 : count //keep-alive
         };
 
-        return RemoteSession.Open("ssh", $"SSH {username}@{host}:{port}", owner, channel,
+        return RemoteSession.Open("ssh", target, owner, channel,
             SessionRecording.Start("ssh", host, port, device, RemoteSession.AresOrigin(owner)));
     }
 }

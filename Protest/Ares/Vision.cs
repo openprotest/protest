@@ -90,8 +90,16 @@ internal static partial class Core {
     private static object AnthropicImage(Frame frame) =>
         new { type = "image", source = new { type = "base64", media_type = frame.MediaType, data = Convert.ToBase64String(frame.Data) } };
 
+    private static object OpenAiImage(Frame frame) =>
+        new { type = "input_image", image_url = $"data:{frame.MediaType};base64,{Convert.ToBase64String(frame.Data)}", detail = "auto" };
+
     //The last message with its frames, in the provider's format. A message of images alone has no text part, as providers refuse an empty one.
     private static object WithFrames(string type, Message message, Frame[] frames) => type switch {
+        "openai" => new {
+            role    = message.Role,
+            content = (message.Content.Length > 0 ? new object[] { new { type = "input_text", text = message.Content } } : [])
+                .Concat(frames.Select(OpenAiImage)).ToArray()
+        },
         "anthropic" => new {
             role    = message.Role,
             content = frames.Select(AnthropicImage)

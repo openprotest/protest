@@ -8,6 +8,7 @@ namespace Protest.Ares;
 
 //Ares searches the devices and users like the find box of their windows: an entry matches when each word is in one of its attributes.
 //Like their lists, it never reads a password: those attributes are neither searched nor returned, so they never reach the provider.
+//The vault credentials an entry names are returned by name, never with their usernames or passwords.
 internal static partial class Core {
     private const int DEFAULT_DATABASE_ENTRIES = 20;
 
@@ -22,6 +23,12 @@ internal static partial class Core {
     };
 
     private static bool IsPasswordAttribute(string name) => name.Contains("password", StringComparison.OrdinalIgnoreCase);
+
+    //Attributes that name vault credentials by their ids, like "credentials" or "ssh credentials", as the vault's window tells them.
+    private static bool IsCredentialAttribute(string name) =>
+        name.Contains("credentials", StringComparison.OrdinalIgnoreCase) || String.Equals(name, "ssh key", StringComparison.OrdinalIgnoreCase);
+
+    private const string SAVED_CREDENTIALS = "Attributes such as credentials or ssh credentials name the entry's vault credentials, by name: the remote access tools log in with them on the server, given the device, and their usernames and passwords are never shown.";
 
     //A device by its file, or with access to the devices, by its name, hostname or address, like the windows that list them.
     private static string FindDeviceFile(HttpListenerContext ctx, string device) {
@@ -56,10 +63,24 @@ internal static partial class Core {
         return file;
     }
 
-    private static byte[] SearchDatabase(Database database, Dictionary<string, string> parameters) {
+    private static byte[] SearchDatabase(HttpListenerContext ctx, Database database, Dictionary<string, string> parameters) {
         if (database is null) {
             return JsonSerializer.SerializeToUtf8Bytes(new { error = "The database is not loaded." });
         }
+
+        //vault credentials by name, which a remote tool takes, for a user who can read the vault, like the windows' credential pickers.
+        //The vault is read once, when a credential is returned.
+        bool vault = Vault.CanRead(ctx);
+        Dictionary<Guid, string> names = null;
+        string Name(string guid) {
+            names ??= Vault.Load().Select(entry => (entry.guid, entry.name)).Concat(VaultSshKeys.Load().Select(entry => (entry.guid, entry.name)))
+                .Where(entry => !String.IsNullOrEmpty(entry.name)).DistinctBy(entry => entry.guid).ToDictionary(entry => entry.guid, entry => entry.name);
+            return Guid.TryParse(guid, out Guid id) && names.TryGetValue(id, out string name) ? name : guid;
+        }
+
+        string Value(string name, string value) => vault && IsCredentialAttribute(name)
+            ? String.Join("; ", value.Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).Select(Name))
+            : value;
 
         string[] keywords = (parameters.GetValueOrDefault("keyword") ?? String.Empty).Split(' ', StringSplitOptions.RemoveEmptyEntries);
         string type = parameters.GetValueOrDefault("type")?.Trim();
@@ -79,7 +100,7 @@ internal static partial class Core {
             foreach (KeyValuePair<string, Database.Attribute> pair in entry.attributes.OrderBy(pair => pair.Key, StringComparer.OrdinalIgnoreCase)) {
                 if (IsPasswordAttribute(pair.Key) || String.IsNullOrEmpty(pair.Value?.value)) continue;
                 if (selected.Length > 0 && !selected.Contains(pair.Key, StringComparer.OrdinalIgnoreCase)) continue;
-                attributes.TryAdd(pair.Key.ToLowerInvariant(), pair.Value.value);
+                attributes.TryAdd(pair.Key.ToLowerInvariant(), Value(pair.Key, pair.Value.value));
             }
             return attributes;
         }

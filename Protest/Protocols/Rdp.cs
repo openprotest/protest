@@ -84,11 +84,13 @@ internal static partial class Rdp {
         using WebSocket ws = wsc.WebSocket;
         if (ws is null) return;
 
-        string origin = Auth.GetPrincipal(ctx);
-        if (origin is null) {
+        string principal = Auth.GetPrincipal(ctx);
+        if (principal is null) {
             ws.Abort();
             return;
         }
+
+        string origin = RemoteDesktop.Origin(principal, ctx.Request.QueryString["ares"]);
 
         TcpClient tcp = new TcpClient() {
             NoDelay = true,              //input events are small and latency bound, Nagle would hold them back
@@ -314,7 +316,7 @@ internal static partial class Rdp {
             }
 
             //A.R.E.S. can see and use the session from here on
-            desktop = new DesktopSession(ws, stream, origin, $"{host}:{port}", pointer, flow, recording, selectedProtocol == PROTOCOL_RDP) { Device = deviceFile, Request = ctx.Request.QueryString["ares"] };
+            desktop = new DesktopSession(ws, stream, principal, $"{host}:{port}", pointer, flow, recording, selectedProtocol == PROTOCOL_RDP) { Device = deviceFile, Request = ctx.Request.QueryString["ares"] };
             RemoteDesktop.Open(desktop);
 
             using CancellationTokenSource cts = new CancellationTokenSource();

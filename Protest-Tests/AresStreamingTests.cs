@@ -17,8 +17,14 @@ public class AresStreamingTests {
     [TestCase("ollama")]
     public async Task ProviderStreamsEmitOnlyTextAndRequestStreaming(string provider) {
         string body = provider switch {
-            "openai" or "xai" or "google" => ": keep-alive\r\ndata: {\"choices\":[{\"delta\":{\"role\":\"assistant\"}}]}\r\n\r\ndata: {\"choices\":\n" +
+            "xai" or "google" => ": keep-alive\r\ndata: {\"choices\":[{\"delta\":{\"role\":\"assistant\"}}]}\r\n\r\ndata: {\"choices\":\n" +
                 "data: [{\"delta\":{\"content\":\"Hello 🌍\"}}]}\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"!\"}}]}\n\ndata: [DONE]\n\n",
+            "openai" => ": keep-alive\r\nevent: response.created\r\ndata: {\"type\":\"response.created\",\"response\":{\"status\":\"in_progress\",\"error\":null,\"output\":[]}}\r\n\r\n" +
+                "event: response.output_item.done\ndata: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"reasoning\",\"id\":\"rs_1\",\"summary\":[],\"encrypted_content\":\"private\"}}\n\n" +
+                "data: {\"type\":\"response.content_part.added\",\"output_index\":1,\"content_index\":0,\"part\":{\"type\":\"output_text\",\"text\":\"\"}}\n\n" +
+                "data: {\"type\":\"response.output_text.delta\",\n" +
+                "data: \"delta\":\"Hello 🌍\"}\n\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"!\"}\n\n" +
+                "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"error\":null}}\n\n",
             "anthropic" => "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"content_block\":{\"type\":\"text\",\"text\":\"Hello 🌍\"}}\n\n" +
                 "data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"private\"}}\n\n" +
                 "data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"!\"}}\n\n" +
@@ -45,10 +51,10 @@ public class AresStreamingTests {
         });
     }
 
-    [TestCase("openai", "data: {\"choices\":[{\"delta\":{\"content\":\"Partial\"}}]}\n\n")]
+    [TestCase("openai", "data: {\"type\":\"response.output_text.delta\",\"delta\":\"Partial\"}\n\n")]
     [TestCase("anthropic", "data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"Partial\"}}\n\n")]
     [TestCase("ollama", "{\"message\":{\"content\":\"Partial\"},\"done\":false}\n")]
-    [TestCase("openai", "data: [DONE]\n\n")]
+    [TestCase("openai", "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"error\":null,\"output\":[]}}\n\n")]
     [TestCase("xai", "data: [DONE]\n\n")]
     [TestCase("google", "data: [DONE]\n\n")]
     [TestCase("xai", "data: {\"choices\":[{\"delta\":{\"content\":\"Partial\"}}]}\n\n")]
@@ -63,6 +69,9 @@ public class AresStreamingTests {
 
     [TestCase("anthropic", "data: {\"type\":\"error\",\"error\":{\"message\":\"Overloaded. Try again. sk-private test-key\"}}\n\n")]
     [TestCase("xai", "data: {\"type\":\"error\",\"message\":\"Overloaded. Try again. sk-private test-key\"}\n\n")]
+    [TestCase("openai", "event: error\ndata: {\"type\":\"error\",\"code\":\"server_error\",\"message\":\"Overloaded. Try again. sk-private test-key\"}\n\n")]
+    [TestCase("openai", "data: {\"type\":\"response.output_text.delta\",\"delta\":\"Partial\"}\n\n" +
+        "data: {\"type\":\"response.failed\",\"response\":{\"status\":\"failed\",\"error\":{\"code\":\"server_error\",\"message\":\"Overloaded. Try again. sk-private test-key\"}}}\n\n")]
     [TestCase("ollama", "{\"error\":\"Overloaded. Try again. sk-private test-key\"}\n")]
     public void StreamingErrorsKeepProviderDetailsWithoutCredentials(string provider, string body) {
         using HttpClient client = new(new StreamHandler(_ => body));

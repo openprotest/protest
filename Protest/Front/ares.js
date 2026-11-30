@@ -591,11 +591,24 @@ class Ares extends Window {
 	CreateImageThumbnail(source, alt = "An image sent with this message") {
 		const image = this.content.ownerDocument.createElement("img");
 		image.className = "ares-image-thumbnail";
-		image.src = source;
 		image.alt = alt;
 		image.tabIndex = 0;
+		image.addEventListener("load", ()=> this.FollowGrowth(image), {once:true});
+		image.src = source;
 		this.AttachImagePreview(image);
 		return image;
+	}
+
+	//An image takes its height once it is decoded, after the chat scrolled to the bottom for its message or card, such as a remote
+	//desktop's screenshot. The chat stays at the bottom when it was there before the element grew. An element above the view
+	//changes nothing: the view keeps its place.
+	FollowGrowth(element) {
+		if (this.isClosed || this.restoringHistory || !this.chatBox.contains(element)) return;
+
+		const rect = element.getBoundingClientRect();
+		if (rect.bottom <= this.chatBox.getBoundingClientRect().top) return;
+
+		if (this.IsScrolledToBottom(rect.height)) this.chatBox.scrollTop = this.chatBox.scrollHeight;
 	}
 
 	static CreateImageNote(doc, count) {
@@ -607,8 +620,9 @@ class Ares extends Window {
 	}
 
 	//A.R.E.S. opens a device's desktop window once the call is approved, as the device's page does. The window names the call's
-	//request when it connects, so its session goes to the call. Without a vault credential, a device's VNC password is read like on its page.
-	async OpenDesktop(event) {
+	//request when it connects, so its session goes to the call. The server logs in with the device's vault credential, or for VNC
+	//without one, with the device's saved password: the window passes only the credential's id or the attribute's name.
+	OpenDesktop(event) {
 		const DesktopWindow = {rdp:Rdp, vnc:Vnc, rustdesk:RustDesk}[event.kind];
 		if (!DesktopWindow || typeof event.host !== "string") return;
 
@@ -618,12 +632,7 @@ class Ares extends Window {
 		if (typeof event.credential === "string") args.credential = event.credential;
 
 		if (event.kind === "vnc" && !args.credential && args.file && typeof event.passwordAttribute === "string") {
-			try {
-				const response = await fetch(`db/device/attribute?file=${encodeURIComponent(args.file)}&attribute=${encodeURIComponent(event.passwordAttribute)}`);
-				const password = response.status === 200 ? await response.text() : "";
-				if (password.length > 0) args.password = password;
-			}
-			catch {}
+			args.passwordAttribute = event.passwordAttribute;
 		}
 
 		new DesktopWindow(args).SetAresControl(true);
@@ -666,6 +675,7 @@ class Ares extends Window {
 		finally {
 			this.approvalsInFlight.delete(id);
 			Render();
+			if (!this.isClosed) this.UpdateHistoryControls();
 		}
 	}
 
@@ -1059,7 +1069,7 @@ class Ares extends Window {
 
 			const changed = saved.length !== this.conversations.length || saved.some((entry, index)=> {
 				const old = this.conversations[index];
-				return entry.id !== old.id || entry.title !== old.title || entry.updatedAt !== old.updatedAt || entry.revision !== old.revision || entry.pending !== old.pending;
+				return entry.id !== old.id || entry.title !== old.title || entry.updatedAt !== old.updatedAt || entry.revision !== old.revision || entry.pending !== old.pending || entry.waiting !== old.waiting;
 			});
 
 			this.conversations = saved;
@@ -1116,6 +1126,18 @@ class Ares extends Window {
 			element.classList.toggle("ares-conversation-pending", pending);
 			element.setAttribute("aria-busy", String(pending));
 
+			//a conversation that waits for the user to allow or deny a tool call
+			const waiting = pending && this.IsConversationWaiting(element._data.id);
+			element.classList.toggle("ares-conversation-waiting", waiting);
+			if (waiting) {
+				element.title = "Waiting for your approval";
+				element.setAttribute("aria-description", "Waiting for your approval");
+			}
+			else {
+				element.removeAttribute("title");
+				element.removeAttribute("aria-description");
+			}
+
 			const remove = element.querySelector(".ares-conversation-remove");
 			if (remove) remove.setAttribute("aria-disabled", String(disabled || this.historyLoading || pending));
 		}
@@ -1167,6 +1189,16 @@ class Ares extends Window {
 
 	IsConversationPending(id) {
 		return this.requests.has(id) || (id === this.args.conversationId && !!this.pendingResponse) || !!this.conversations.find(entry=> entry.id === id)?.pending;
+	}
+
+	//Whether a conversation's answer waits for the user to allow or deny a tool call: as its stream in this window says,
+	//or the visible one's history, or for others, the history list
+	IsConversationWaiting(id) {
+		const Unanswered = approvals=> (approvals ?? []).some(approval=> (approval.allowed ?? null) === null && !this.approvalAnswers.has(approval.id));
+		const request = this.requests.get(id);
+		if (request) return Unanswered(request.approvals);
+		if (id === this.args.conversationId && this.pendingResponse) return Unanswered(this.pendingResponse.approvals);
+		return !!this.conversations.find(entry=> entry.id === id)?.waiting;
 	}
 
 	IsThinking() { return this.requests.has(this.args.conversationId) || !!this.pendingResponse; }
@@ -1393,6 +1425,7 @@ class Ares extends Window {
 		pending.tools = tools;
 		pending.approvals = approvals;
 		this.RenderTools(pending.bubble, tools, approvals);
+		this.UpdateHistoryControls();
 		if (this.args.autonomous === true) this.ApprovePending();
 	}
 
@@ -1402,7 +1435,7 @@ class Ares extends Window {
 		entry.className = "ares-tool-pending";
 		entry.dataset.id = approval.id;
 
-		const label = Ares.TOOL_VIEWS[approval.name]?.label ?? approval.name;
+		const label = Ares.ToolLabel(approval.name, Ares.ParseToolJson(approval.arguments) ?? {}, null, approval);
 		const box = doc.createElement("div");
 		box.className = "ares-approval";
 		box.setAttribute("role", "group");
@@ -1423,7 +1456,7 @@ class Ares extends Window {
 			box.appendChild(button);
 		}
 
-		entry.append(Ares.CreateToolCard(doc, {name:approval.name, arguments:approval.arguments, result:null}), box);
+		entry.append(Ares.CreateToolCard(doc, {name:approval.name, arguments:approval.arguments, result:null, kind:approval.kind}), box);
 		return entry;
 	}
 
@@ -1431,7 +1464,7 @@ class Ares extends Window {
 	UpdateApprovalEntry(entry, approval) {
 		const allowed = approval.allowed ?? this.approvalAnswers.get(approval.id) ?? null;
 		const busy = this.approvalsInFlight.has(approval.id);
-		const label = Ares.TOOL_VIEWS[approval.name]?.label ?? approval.name;
+		const label = Ares.ToolLabel(approval.name, Ares.ParseToolJson(approval.arguments) ?? {}, null, approval);
 
 		for (const button of entry.querySelectorAll(".ares-approval > button")) {
 			const allow = button.classList.contains("ares-approval-allow");
@@ -1875,17 +1908,22 @@ class Ares extends Window {
 					if (IsVisible() && renderFrame === null) renderFrame = requestAnimationFrame(RenderReply);
 				}
 				else if (event.type === "approval" && request.accepted && typeof event.id === "string" && typeof event.name === "string" && typeof event.arguments === "string") {
-					request.approvals = [...request.approvals, {id:event.id, name:event.name, arguments:event.arguments, allowed:null}];
+					const kind = typeof event.kind === "string" ? event.kind : undefined;
+					request.approvals = [...request.approvals, {id:event.id, name:event.name, arguments:event.arguments, allowed:null, kind}];
 					if (IsVisible() && renderFrame === null) renderFrame = requestAnimationFrame(RenderReply);
+					this.UpdateHistoryControls();
 				}
 				else if (event.type === "desktop" && request.accepted && typeof event.request === "string") {
 					this.OpenDesktop(event);
 				}
 				else if (event.type === "tool" && request.accepted && typeof event.name === "string" && typeof event.arguments === "string" && typeof event.result === "string") {
+					const answered = request.approvals.length;
 					request.approvals = request.approvals.filter(approval=> approval.id !== event.id);
+					if (request.approvals.length !== answered) this.UpdateHistoryControls();
 					//a remote desktop's screenshot shows on its card while this window has it, the history keeps the result alone
 					const image = typeof event.image === "string" && event.image.startsWith("data:image/") ? event.image : undefined;
-					request.tools.push({id:event.id, name:event.name, arguments:event.arguments, result:event.result, image});
+					const kind = typeof event.kind === "string" ? event.kind : undefined;
+					request.tools.push({id:event.id, name:event.name, arguments:event.arguments, result:event.result, image, kind});
 					if (IsVisible() && renderFrame === null) renderFrame = requestAnimationFrame(RenderReply);
 				}
 				else if (event.type === "delta" && request.accepted && typeof event.text === "string") {
@@ -2094,16 +2132,20 @@ class Ares extends Window {
 			render : (doc, body, args, result)=> Ares.RenderLogResult(doc, body, result, Ares.EVENT_COLORS, entry=> [[entry.source, entry.eventId].filter(Boolean).join(" "), entry.message].filter(Boolean).join(": "))
 		},
 		search_devices : {
-			label  : "Devices",
-			icon   : "mono/devices.svg",
-			target : args=> Ares.DatabaseTarget(args, "All devices"),
-			render : (doc, body, args, result)=> Ares.RenderDatabaseResult(doc, body, args, result, Ares.DeviceLabel, ["type", "ip", "hostname", "mac address", "serial number"])
+			label   : "Devices",
+			icon    : "mono/devices.svg",
+			target  : args=> Ares.DatabaseTarget(args, "All devices"),
+			heading : (doc, args, result)=> Ares.DatabaseHeading(doc, result, Ares.DeviceLabel, Ares.DeviceIcon, file=> LOADER.OpenDeviceByFile(file)),
+			render  : (doc, body, args, result)=> Ares.RenderDatabaseResult(doc, body, args, result, Ares.DeviceLabel, ["type", "ip", "hostname", "mac address", "serial number"],
+				Ares.DeviceIcon, file=> LOADER.OpenDeviceByFile(file))
 		},
 		search_users : {
-			label  : "Users",
-			icon   : "mono/users.svg",
-			target : args=> Ares.DatabaseTarget(args, "All users"),
-			render : (doc, body, args, result)=> Ares.RenderDatabaseResult(doc, body, args, result, Ares.UserLabel, ["username", "e-mail"])
+			label   : "Users",
+			icon    : "mono/users.svg",
+			target  : args=> Ares.DatabaseTarget(args, "All users"),
+			heading : (doc, args, result)=> Ares.DatabaseHeading(doc, result, Ares.UserLabel, Ares.UserIcon, file=> LOADER.OpenUserByFile(file)),
+			render  : (doc, body, args, result)=> Ares.RenderDatabaseResult(doc, body, args, result, Ares.UserLabel, ["username", "e-mail"],
+				Ares.UserIcon, file=> LOADER.OpenUserByFile(file))
 		},
 		terminal_command : Ares.RemoteView("Terminal", "mono/terminal.svg"),
 		terminal_session : Ares.RemoteView("Terminal session", "mono/terminal.svg", (id, args)=> new Terminal({attach:id})),
@@ -2116,11 +2158,13 @@ class Ares extends Window {
 		serial_command   : Ares.RemoteView("RS-232 console", "mono/serialconsole.svg"),
 		serial_session   : Ares.RemoteView("RS-232 session", "mono/serialconsole.svg", (id, args)=> new Rs232({attach:id})),
 		remote_desktop : {
-			label  : "Remote desktop",
-			icon   : "mono/remote.svg",
-			wide   : true,
-			target : args=> Ares.DesktopTarget(args),
-			render : (doc, body, args, result)=> Ares.RenderDesktopResult(doc, body, result)
+			label   : (args, result, tool)=> Ares.DESKTOP_PROTOCOLS[Ares.DesktopKind(args, result, tool)]?.label ?? "Remote desktop",
+			icon    : (args, result, tool)=> Ares.DESKTOP_PROTOCOLS[Ares.DesktopKind(args, result, tool)]?.icon ?? "mono/remote.svg",
+			wide    : true,
+			target  : (args, result)=> Ares.DesktopTarget(args, result),
+			tooltip : (args, result)=> [Ares.DesktopTarget(args, result), result?.done].filter(Boolean).join("\n"),
+			oneLine : result=> !!result?.session,
+			render  : (doc, body, args, result, tool)=> Ares.RenderDesktopResult(doc, body, result, !!tool.image)
 		},
 		wmi_query : {
 			label  : "WMI client",
@@ -2144,6 +2188,18 @@ class Ares extends Window {
 		return String(args.query ?? "").split(";").map(host=> host.trim());
 	}
 
+	//A view's label and icon may depend on the call, such as a remote desktop's protocol. tool is the call, or its approval:
+	//its kind is what it acts on, which the server tells from before the user is asked.
+	static ToolLabel(name, args, result, tool = null) {
+		const label = Ares.TOOL_VIEWS[name]?.label;
+		return (typeof label === "function" ? label(args, result, tool) : label) ?? name;
+	}
+
+	static ToolIcon(name, args, result, tool = null) {
+		const icon = Ares.TOOL_VIEWS[name]?.icon;
+		return typeof icon === "function" ? icon(args, result, tool) : icon;
+	}
+
 	static CreateToolCard(doc, tool) {
 		const args = Ares.ParseToolJson(tool.arguments) ?? {};
 		const result = Ares.ParseToolJson(tool.result);
@@ -2158,17 +2214,21 @@ class Ares extends Window {
 
 		const icon = doc.createElement("span");
 		icon.className = "ares-tool-icon";
-		if (view?.icon) icon.style.maskImage = `url(${view.icon})`;
+		const iconUrl = Ares.ToolIcon(tool.name, args, result, tool);
+		if (iconUrl) icon.style.maskImage = `url(${iconUrl})`;
 
 		const title = doc.createElement("span");
 		title.className = "ares-tool-title";
-		title.textContent = view?.label ?? tool.name;
+		title.textContent = Ares.ToolLabel(tool.name, args, result, tool);
 
 		const target = doc.createElement("span");
 		target.className = "ares-tool-target";
-		target.textContent = view?.target(args) ?? "";
-		target.title = target.textContent;
-		header.append(icon, title, target);
+		target.textContent = view?.target(args, result) ?? "";
+		target.title = view?.tooltip?.(args, result) || target.textContent;
+
+		//a view may put something of its result in place of the icon and the title, such as the one entry a search found
+		const heading = result && !result.error ? view?.heading?.(doc, args, result) : null;
+		header.append(...(heading ? [heading] : [icon, title]), target);
 
 		//a call that waits for the user has no result yet
 		if (tool.result === null || tool.result === undefined) {
@@ -2183,18 +2243,19 @@ class Ares extends Window {
 			body.appendChild(Ares.CreateToolRow(doc, "var(--clr-error)", result.denied ? "Denied" : result.errorcode > 0 ? `Error code ${result.errorcode}` : "Error", result.error));
 		}
 		else {
-			view?.render(doc, body, args, result);
+			view?.render(doc, body, args, result, tool);
 		}
 
-		//unknown tools and unexpected results show the raw result
-		if (!body.childElementCount) {
+		//unknown tools and unexpected results show the raw result. A one-line view's header may say all of its result
+		if (!body.childElementCount && !view?.oneLine?.(result)) {
 			const raw = doc.createElement("pre");
 			raw.className = "ares-tool-raw";
 			raw.textContent = tool.result;
 			body.appendChild(raw);
 		}
 
-		card.append(header, body);
+		card.appendChild(header);
+		if (body.childElementCount) card.appendChild(body);
 		return card;
 	}
 
@@ -2380,17 +2441,66 @@ class Ares extends Window {
 		return [attributes["first name"], attributes["last name"]].filter(Boolean).join(" ") || attributes.username || attributes["e-mail"];
 	}
 
-	//one entry shows all its attributes. More show a row each, with the attributes asked for, or the list window's default columns
-	static RenderDatabaseResult(doc, body, args, result, Label, columns) {
+	static DeviceIcon(type) {
+		return LOADER.deviceIcons[type] ?? "mono/gear.svg";
+	}
+
+	static UserIcon(type) {
+		return LOADER.userIcons[type] ?? "mono/user.svg";
+	}
+
+	//An entry's type icon, as in its list, which opens the entry: Icon maps a type to its icon, Open opens an entry by its file.
+	static CreateEntryIcon(doc, entry, label, Icon, Open) {
+		const icon = doc.createElement("span");
+		icon.className = "ares-tool-entry";
+		icon.style.maskImage = `url(${Icon(String(entry.attributes?.type ?? "").trim().toLowerCase())})`;
+
+		if (typeof entry.file === "string" && entry.file.length > 0) {
+			icon.setAttribute("role", "button");
+			icon.tabIndex = 0;
+			icon.title = `Open ${label}`;
+			icon.onclick = ()=> Open(entry.file);
+			icon.onkeydown = event=> {
+				if (event.key !== "Enter" && event.key !== " ") return;
+				event.preventDefault();
+				Open(entry.file);
+			};
+		}
+		return icon;
+	}
+
+	//The one entry a search found takes the place of the card's icon and title, as its type's icon. Null for none or more.
+	static DatabaseHeading(doc, result, Label, Icon, Open) {
+		if (!Array.isArray(result?.entries) || result.entries.length !== 1) return null;
+		const entry = result.entries[0];
+		return Ares.CreateEntryIcon(doc, entry, Label(entry.attributes ?? {}) || entry.file, Icon, Open);
+	}
+
+	//one entry shows its name, which expands to all its attributes; its icon is in the card's header. More show a row each,
+	//with its icon, the attributes asked for, or the list window's default columns.
+	static RenderDatabaseResult(doc, body, args, result, Label, columns, Icon, Open) {
 		if (!Array.isArray(result?.entries)) return;
 
 		if (result.entries.length === 1) {
 			const entry = result.entries[0];
 			const attributes = entry.attributes ?? {};
-			body.appendChild(Ares.CreateToolNote(doc, Label(attributes) || entry.file, "ares-tool-host"));
+			body.classList.add("ares-tool-single");
+
+			const details = doc.createElement("details");
+			details.className = "ares-tool-attributes";
+
+			const summary = doc.createElement("summary");
+			summary.className = "ares-tool-host";
+			summary.textContent = Label(attributes) || entry.file;
+
+			const list = doc.createElement("div");
+			list.className = "ares-tool-attribute-list";
 			for (const [name, value] of Object.entries(attributes)) {
-				body.appendChild(Ares.CreateToolRow(doc, null, name, String(value)));
+				list.appendChild(Ares.CreateToolRow(doc, null, name, String(value)));
 			}
+
+			details.append(summary, list);
+			body.appendChild(details);
 		}
 		else {
 			const keys = args.attributes ? String(args.attributes).split(",").map(key=> key.trim().toLowerCase()).filter(Boolean) : columns;
@@ -2398,7 +2508,9 @@ class Ares extends Window {
 				const attributes = entry.attributes ?? {};
 				const label = Label(attributes) || entry.file;
 				const values = keys.map(key=> attributes[key]).filter(value=> value && value !== label);
-				body.appendChild(Ares.CreateToolRow(doc, null, label, values.join(" \u00b7 ")));
+				const row = Ares.CreateToolRow(doc, null, label, values.join(" \u00b7 "));
+				row.replaceChild(Ares.CreateEntryIcon(doc, entry, label, Icon, Open), row.firstChild); //in place of the status dot
+				body.appendChild(row);
 			}
 		}
 
@@ -2433,11 +2545,28 @@ class Ares extends Window {
 		};
 	}
 
-	//the session, then what the call did, in the screenshot's pixels
-	static DesktopTarget(args) {
+	static DESKTOP_PROTOCOLS = {
+		rdp      : {label:"RDP",      icon:"mono/rdp.svg"},
+		vnc      : {label:"VNC",      icon:"mono/vnc.svg"},
+		rustdesk : {label:"RustDesk", icon:"mono/rustdesk.svg"}
+	};
+
+	//A remote desktop call's protocol: its session's, which the result names, or the call's kind, which the server tells
+	//from before the user is asked, or the one an open call asks for. Results saved before they named it say it in what was done.
+	//Null when the call does not tell.
+	static DesktopKind(args, result, tool = null) {
+		const kind = String(result?.kind ?? tool?.kind ?? args?.protocol ?? "").toLowerCase();
+		if (kind in Ares.DESKTOP_PROTOCOLS) return kind;
+		const match = /\b(RDP|VNC|RustDesk)\b/.exec(result?.done ?? "");
+		return match ? match[1].toLowerCase() : null;
+	}
+
+	//the session, then what the call did, in the screenshot's pixels. The protocol is the card's title.
+	//An open call names its session once it has one
+	static DesktopTarget(args, result = null) {
 		const at = args.x !== undefined && args.y !== undefined ? ` at ${args.x}, ${args.y}` : "";
 		const what = {
-			open         : `Open ${{rdp:"RDP", vnc:"VNC", rustdesk:"RustDesk"}[String(args.protocol ?? "").toLowerCase()] ?? ""} ${args.device ?? args.host ?? ""}`,
+			open         : `Open ${args.device ?? args.host ?? ""}`,
 			move         : `Move${at}`,
 			left_click   : `Click${at}`,
 			double_click : `Double-click${at}`,
@@ -2446,15 +2575,15 @@ class Ares extends Window {
 			keys         : `Press ${args.keys ?? ""}`,
 			type         : `Type "${args.text ?? ""}"`
 		}[args.action] ?? "Screenshot";
-		return [args.session, what.replace(/\s+/g, " ").trim()].filter(Boolean).join(" \u00b7 ");
+		return [args.session ?? result?.session, what.replace(/\s+/g, " ").trim()].filter(Boolean).join(" \u00b7 ");
 	}
 
-	//what was done, and the screenshot's size. Its picture shows while this window has it, the history does not keep it
-	static RenderDesktopResult(doc, body, result) {
-		if (!result?.session) return;
-		const size = result.screenshot ? `Screenshot, ${result.screenshot.width} \u00d7 ${result.screenshot.height}` : null;
-		const note = Ares.CreateToolNote(doc, [result.done, size].filter(Boolean).join(" \u00b7 ") || result.session);
-		if (size) note.title = "Screenshots are not saved in the history";
+	//A remote desktop card is one line, its header, which says what was done in its tooltip. The screenshot's size goes under
+	//its picture, which shows while this window has it: the history does not keep it
+	static RenderDesktopResult(doc, body, result, preview) {
+		if (!preview || !result?.screenshot) return;
+		const note = Ares.CreateToolNote(doc, `Screenshot, ${result.screenshot.width} \u00d7 ${result.screenshot.height}`);
+		note.title = "Screenshots are not saved in the history";
 		body.appendChild(note);
 	}
 
@@ -3267,8 +3396,9 @@ class Ares extends Window {
 		}
 	}
 
-	IsScrolledToBottom() {
-		return this.chatBox.scrollTop + this.chatBox.clientHeight - this.chatBox.scrollHeight >= -96;
+	//grown is how much the content grew since the chat was last placed, which does not count as scrolling away
+	IsScrolledToBottom(grown = 0) {
+		return this.chatBox.scrollTop + this.chatBox.clientHeight - this.chatBox.scrollHeight + grown >= -96;
 	}
 
 	static FormatTimestamp(time) {

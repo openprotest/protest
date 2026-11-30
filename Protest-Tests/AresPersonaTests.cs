@@ -26,7 +26,7 @@ public class AresPersonaTests {
             requests++;
             using JsonDocument json = JsonDocument.Parse(request.Content!.ReadAsStringAsync().GetAwaiter().GetResult());
             JsonElement body = json.RootElement;
-            JsonElement[] messages = body.GetProperty("messages").EnumerateArray().ToArray();
+            JsonElement[] messages = body.GetProperty(provider == "openai" ? "input" : "messages").EnumerateArray().ToArray();
             int offset = provider == "anthropic" ? 0 : 1;
             Assert.Multiple(() => {
                 Assert.That(Ares.PERSONA, Does.Contain("You are A.R.E.S.").And.Contain("Autonomous Remote Execution System"));
@@ -90,7 +90,7 @@ public class AresPersonaTests {
     public async Task OpenAiPersonaUsesAnInstructionRoleSupportedByTheModel(string model, string role) {
         using HttpClient client = new HttpClient(new Handler(request => {
             using JsonDocument json = JsonDocument.Parse(request.Content!.ReadAsStringAsync().GetAwaiter().GetResult());
-            JsonElement[] messages = json.RootElement.GetProperty("messages").EnumerateArray().ToArray();
+            JsonElement[] messages = json.RootElement.GetProperty("input").EnumerateArray().ToArray();
             Assert.Multiple(() => {
                 Assert.That(json.RootElement.GetProperty("model").GetString(), Is.EqualTo(model));
                 Assert.That(messages.Length, Is.EqualTo(2));
@@ -108,6 +108,7 @@ public class AresPersonaTests {
         if (streaming) {
             return provider switch {
                 "anthropic" => "data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"Answer\"}}\n\ndata: {\"type\":\"message_stop\"}\n\n",
+                "openai" => "data: {\"type\":\"response.output_text.delta\",\"delta\":\"Answer\"}\n\ndata: {\"type\":\"response.completed\",\"response\":{\"error\":null}}\n\n",
                 "ollama" => "{\"message\":{\"content\":\"Answer\"},\"done\":true}\n",
                 _ => "data: {\"choices\":[{\"delta\":{\"content\":\"Answer\"}}]}\n\ndata: [DONE]\n\n"
             };
@@ -115,6 +116,7 @@ public class AresPersonaTests {
 
         return provider switch {
             "anthropic" => """{"content":[{"type":"text","text":"Answer"}]}""",
+            "openai" => """{"error":null,"output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Answer"}]}]}""",
             "ollama" => """{"message":{"content":"Answer"}}""",
             _ => """{"choices":[{"message":{"content":"Answer"}}]}"""
         };

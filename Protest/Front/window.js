@@ -1519,7 +1519,7 @@ class Window {
 		badge.className = "win-ares-badge";
 
 		const icon = document.createElement("img");
-		icon.src = "mono/ares-breathing.svg";
+		icon.src = "mono/ares-breathing.svg?light";
 		icon.alt = "";
 
 		const label = document.createElement("span");

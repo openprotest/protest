@@ -53,6 +53,7 @@ class Rdp extends Window {
 
 		const isRestored = this.args.autoconnect === false;
 		delete this.args.autoconnect;
+		if (isRestored) delete this.args.ares; //the user connects a restored window
 
 		this.password = this.args.password ?? null;
 
@@ -291,6 +292,7 @@ class Rdp extends Window {
 		}
 
 		this.connected = true;
+		if (this.args.ares) this.aresConnected = true;
 		this.HideStatus();
 		this.SetTitle(`RDP - ${host}`);
 
@@ -969,6 +971,9 @@ class Rdp extends Window {
 				this.password = null;
 				this.args.credential = credentialsInput.value;
 			}
+
+			//the logs put the connections of the A.R.E.S. call that opened this window on A.R.E.S., until the user connects it again
+			if (this.aresConnected) delete this.args.ares;
 
 			dialog.Close();
 			this.SetTitle(`RDP - ${this.args.host}`);

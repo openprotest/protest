@@ -39,7 +39,7 @@ internal static partial class Core {
     }
 
     internal static async Task<string[]> FetchReasoningOptionsAsync(string type, string key, string model, HttpClient client, CancellationToken token = default, string endpoint = null) {
-        //These model APIs do not expose the accepted Chat Completions reasoning levels.
+        //These model APIs do not expose the accepted reasoning levels.
         //https://developers.openai.com/api/reference/resources/models/methods/retrieve
         //https://aistudio.google.com/api-reference/models
         if (type is "openai" or "google") return FallbackReasoningOptions(type, model);

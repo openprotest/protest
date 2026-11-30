@@ -91,6 +91,14 @@ internal static partial class Core {
             }
         }
 
+        //Whether the conversation's answer waits for the user to allow or deny a tool call.
+        internal bool IsWaiting(string owner, string id) {
+            if (String.IsNullOrEmpty(owner) || !Guid.TryParse(id, out Guid guid)) return false;
+            lock (gate) {
+                return active.TryGetValue(Key(owner, guid.ToString()), out HistoryTurn turn) && turn.Approvals.Any(approval => approval.Allowed is null);
+            }
+        }
+
         internal bool Stop(string owner, string id, string requestId) {
             if (String.IsNullOrEmpty(owner) || !Guid.TryParse(id, out Guid conversation) || !Guid.TryParse(requestId, out Guid request)) return false;
 
@@ -386,7 +394,7 @@ internal static partial class Core {
         if (owner is null) return Data.CODE_NOT_FOUND.Array;
 
         try {
-            return JsonSerializer.SerializeToUtf8Bytes(history.List(owner).Select(value => new { value.Id, value.Title, value.CreatedAt, value.UpdatedAt, value.Revision, pending = history.IsActive(owner, value.Id) }), jsonOptions);
+            return JsonSerializer.SerializeToUtf8Bytes(history.List(owner).Select(value => new { value.Id, value.Title, value.CreatedAt, value.UpdatedAt, value.Revision, pending = history.IsActive(owner, value.Id), waiting = history.IsWaiting(owner, value.Id) }), jsonOptions);
         }
         catch (Exception ex) {
             Logger.Error(ex);
