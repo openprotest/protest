@@ -215,7 +215,7 @@ public class AresDesktopTests {
 
         Assert.Multiple(() => {
             Assert.That(results[0], Does.Contain("Take a screenshot first"));
-            Assert.That(results[1], Is.EqualTo("{\"session\":\"" + desktop.Session.Id + "\",\"kind\":\"rdp\",\"done\":null,\"screenshot\":{\"width\":960,\"height\":540}}"), "the protocol names the card");
+            Assert.That(results[1], Is.EqualTo("{\"session\":\"" + desktop.Session.Id + "\",\"kind\":\"rdp\",\"screenshot\":{\"width\":960,\"height\":540}}"), "the protocol names the card");
             Assert.That(results.Skip(2).Select(Done), Is.EqualTo(new[] {
                 "Double-clicked at 480, 270",
                 "Scrolled down 3 at 480, 270", //the middle of the screen
@@ -597,6 +597,134 @@ public class AresDesktopTests {
         }
     }
 
+    //An outline is the same picture while fewer than two of its cells change much: a blinking caret is not a change.
+    [Test]
+    public void OutlinesDifferWhenTheScreenDoes() {
+        byte[] before = new byte[160 * 90];
+        byte[] caret = (byte[])before.Clone();
+        caret[100] = 255;
+        byte[] dialog = (byte[])before.Clone();
+        for (int i = 2000; i < 2400; i++) dialog[i] = 200;
+        byte[] faint = before.Select(_ => (byte)20).ToArray();
+
+        Assert.Multiple(() => {
+            Assert.That(RemoteDesktop.Differs(before, caret), Is.False, "one cell");
+            Assert.That(RemoteDesktop.Differs(before, faint), Is.False, "a slight shade everywhere");
+            Assert.That(RemoteDesktop.Differs(before, dialog), Is.True);
+            Assert.That(RemoteDesktop.Differs(before, new byte[10]), Is.True, "another size");
+            Assert.That(RemoteDesktop.Differs(null!, before), Is.True);
+        });
+    }
+
+    //A drag presses at the start, moves there in steps with the button held, and releases at the end, on the host's screen.
+    [Test]
+    public async Task DragsHoldTheButtonOnTheWay() {
+        SignIn(Auth.PopulateAccessPath(["ares:write", "rdp:write"]));
+        await using Desktop desktop = await Desktop.OpenAsync(sessionId, 0, 0, 1920, 1080, 960, 540);
+
+        List<JsonDocument> payloads = await ChatAsync("ollama", null,
+            Call("ollama", new { action = "screenshot" }),
+            Call("ollama", new { action = "drag", x = 100, y = 100, to_x = 200, to_y = 150, wait = 0 }),
+            ANSWER);
+
+        string[] written = desktop.Session.Written.ToArray();
+        Assert.Multiple(() => {
+            Assert.That(written[0], Is.EqualTo("move 200,200"));
+            Assert.That(written[1], Is.EqualTo("down 200,200"));
+            Assert.That(written[2..^1], Has.All.StartWith("hold "));
+            Assert.That(written[^2], Is.EqualTo("hold 400,300"));
+            Assert.That(written[^1], Is.EqualTo("up 400,300"));
+            Assert.That(written, Has.Length.EqualTo(13), "ten steps");
+            Assert.That(ToolResults(payloads[^1])[1], Does.Contain("Dragged from 100, 100 to 200, 150"));
+        });
+    }
+
+    //A drag cut short still releases the button, or the host would keep it down.
+    [Test]
+    public async Task DragsCutShortRelease() {
+        await using Desktop desktop = await Desktop.OpenAsync(sessionId, 0, 0, 1920, 1080, 1920, 1080);
+        using CancellationTokenSource cut = new CancellationTokenSource(50);
+
+        Assert.CatchAsync<OperationCanceledException>(() => desktop.Session.DragAsync(0, 0, 500, 500, cut.Token));
+        Assert.That(desktop.Session.Written[^1], Does.StartWith("up "));
+    }
+
+    //Paste puts the text on the host's clipboard through the window, then presses the keys that paste it. A window that can not, says why.
+    [Test]
+    public async Task PasteGoesThroughTheWindowsClipboard() {
+        SignIn(Auth.PopulateAccessPath(["ares:write", "rdp:write"]));
+        await using Desktop desktop = await Desktop.OpenAsync(sessionId, 0, 0, 1920, 1080, 1920, 1080);
+
+        List<JsonDocument> pasted = await ChatAsync("ollama", null,
+            Call("ollama", new { action = "paste", text = "Get-Service | Where Status -eq 'Running'", wait = 0 }),
+            Call("ollama", new { action = "paste", text = "on a Mac", keys = "cmd+v", wait = 0 }),
+            ANSWER);
+
+        desktop.ClipboardError = "The host takes the clipboard only while the window's clipboard sync is on.";
+        int before = desktop.Session.Written.Count;
+        List<JsonDocument> refused = await ChatAsync("ollama", null, Call("ollama", new { action = "paste", text = "hello", wait = 0 }), ANSWER);
+
+        Assert.Multiple(() => {
+            Assert.That(desktop.Clipboard, Is.EqualTo(new[] { "Get-Service | Where Status -eq 'Running'", "on a Mac" }));
+            Assert.That(desktop.Session.Written, Is.EqualTo(new[] { "keys ctrl+v", "keys meta+v" }));
+            Assert.That(JsonDocument.Parse(ToolResults(pasted[^1])[0]).RootElement.GetProperty("done").GetString(), Is.EqualTo("Pasted 40 characters with ctrl+v"));
+            Assert.That(JsonDocument.Parse(ToolResults(refused[^1])[0]).RootElement.GetProperty("error").GetString(), Does.Contain("clipboard sync is on"));
+            Assert.That(desktop.Session.Written.Count, Is.EqualTo(before), "no keys without the clipboard");
+        });
+    }
+
+    //After an action the screen is watched until it changes and settles, or stays the same for a moment: the result says which.
+    [Test]
+    public async Task ActionsWaitForTheScreen() {
+        SignIn(Auth.PopulateAccessPath(["ares:write", "rdp:write"]));
+        await using Desktop desktop = await Desktop.OpenAsync(sessionId, 0, 0, 1920, 1080, 1920, 1080);
+
+        byte[] before = new byte[160 * 90], after = Enumerable.Repeat((byte)200, 160 * 90).ToArray();
+        desktop.Outline = () => desktop.Session.Written.Count > 0 ? after : before; //the click opens something
+
+        System.Diagnostics.Stopwatch watch = System.Diagnostics.Stopwatch.StartNew();
+        List<JsonDocument> changed = await ChatAsync("ollama", null, Call("ollama", new { action = "screenshot" }), Call("ollama", new { action = "left_click", x = 10, y = 10, wait = 10 }), ANSWER);
+        long settled = watch.ElapsedMilliseconds;
+
+        desktop.Outline = () => before;
+        watch.Restart();
+        List<JsonDocument> unchanged = await ChatAsync("ollama", null, Call("ollama", new { action = "left_click", x = 10, y = 10, wait = 10 }), ANSWER);
+        long quiet = watch.ElapsedMilliseconds;
+
+        Assert.Multiple(() => {
+            Assert.That(JsonDocument.Parse(ToolResults(changed[^1])[1]).RootElement.GetProperty("screen").GetString(), Is.EqualTo("changed"));
+            Assert.That(JsonDocument.Parse(ToolResults(unchanged[^1])[0]).RootElement.GetProperty("screen").GetString(), Is.EqualTo("unchanged"));
+            Assert.That(settled, Is.LessThan(3_000), "it settled, no need to wait it out");
+            Assert.That(quiet, Is.LessThan(4_000), "nothing changed for a moment");
+        });
+    }
+
+    //With the user's 0 to 1000 setting, x and y are thousandths of the screenshot's width and height, which the tool says.
+    [Test]
+    public async Task CoordinatesCanBeThousandths() {
+        SignIn(Auth.PopulateAccessPath(["ares:write", "rdp:write"]));
+        await using Desktop desktop = await Desktop.OpenAsync(sessionId, 1920, 0, 1920, 1080, 960, 540);
+
+        thousandths = true;
+        try {
+            List<JsonDocument> payloads = await ChatAsync("ollama", null,
+                Call("ollama", new { action = "screenshot" }),
+                Call("ollama", new { action = "left_click", x = 500, y = 500, wait = 0 }),
+                Call("ollama", new { action = "left_click", x = 1000, y = 1000, wait = 0 }),
+                Call("ollama", new { action = "left_click", x = 1001, y = 10, wait = 0 }),
+                ANSWER);
+
+            Assert.Multiple(() => {
+                Assert.That(desktop.Session.Written, Is.EqualTo(new[] { "move 2880,540", "left 2880,540 x1", "move 3839,1079", "left 3839,1079 x1" }));
+                Assert.That(ToolResults(payloads[^1])[3], Does.Contain("must be 0 to 1000"));
+                Assert.That(ToolDescription(payloads[1], "remote_desktop"), Does.Contain("thousandths of the newest screenshot's width and height, 0 to 1000"));
+            });
+        }
+        finally {
+            thousandths = false;
+        }
+    }
+
     //A session for the tests: what it writes is described, and its window answers with an image of the given size, which shows the
     //host's screen at x, y, of width by height.
     private sealed class Desktop : IAsyncDisposable {
@@ -609,7 +737,12 @@ public class AresDesktopTests {
         public readonly FakeSession Session;
         public readonly string Image;
         public readonly List<string> Requests = new List<string>();
+        public readonly List<string> Clipboard = new List<string>();
         public volatile string? Error;
+        public volatile string? ClipboardError;
+
+        //the outline the window gives, the same picture unless a test changes it
+        public Func<byte[]> Outline = () => new byte[160 * 90];
 
         private Desktop(TcpClient server, TcpClient client, string owner, int x, int y, int width, int height, int imageWidth, int imageHeight, string? device, string? request) {
             this.server = server;
@@ -641,14 +774,25 @@ public class AresDesktopTests {
 
                     string text = Encoding.UTF8.GetString(buffer, 0, received.Count);
                     lock (Requests) Requests.Add(text);
-                    int id = JsonDocument.Parse(text).RootElement.GetProperty("id").GetInt32();
+                    JsonElement request = JsonDocument.Parse(text).RootElement;
+                    int id = request.GetProperty("id").GetInt32();
 
-                    Session.OnWindowMessage(JsonSerializer.SerializeToUtf8Bytes(Error is string error
-                        ? (object)new { ares = "screenshot", id, error }
-                        : new { ares = "screenshot", id, image = Image, x, y, width, height }));
+                    object answer = request.GetProperty("ares").GetString() switch {
+                        "clipboard" when ClipboardError is string error => new { ares = "clipboard", id, error },
+                        "clipboard" => Clipboarded(request.GetProperty("text").GetString()!, id),
+                        _ when request.TryGetProperty("outline", out _) => new { ares = "screenshot", id, outline = Convert.ToBase64String(Outline()) },
+                        _ when Error is string error => new { ares = "screenshot", id, error },
+                        _ => new { ares = "screenshot", id, image = Image, x, y, width, height }
+                    };
+                    Session.OnWindowMessage(JsonSerializer.SerializeToUtf8Bytes(answer));
                 }
             }
             catch (Exception ex) when (ex is OperationCanceledException or WebSocketException) { }
+        }
+
+        private object Clipboarded(string text, int id) {
+            lock (Clipboard) Clipboard.Add(text);
+            return new { ares = "clipboard", id };
         }
 
         public async ValueTask DisposeAsync() {
@@ -674,6 +818,8 @@ public class AresDesktopTests {
         protected override byte[][] Scroll(int x, int y, int horizontal, int vertical) => Describe($"scroll {x},{y} {horizontal},{vertical}");
         protected override byte[][] Keys(string[] combination) => Describe($"keys {String.Join("+", combination)}");
         protected override byte[][] Text(string text) => Describe($"text {text}");
+        protected override byte[] Press(int x, int y, RemoteDesktop.Button button, bool down) => Encoding.UTF8.GetBytes($"{(down ? "down" : "up")} {x},{y}");
+        protected override byte[] Hold(int x, int y, RemoteDesktop.Button button) => Encoding.UTF8.GetBytes($"hold {x},{y}");
 
         protected override Task WriteAsync(byte[][] messages, CancellationToken token) {
             lock (Written) Written.AddRange(messages.Select(message => Encoding.UTF8.GetString(message)));
@@ -715,6 +861,8 @@ public class AresDesktopTests {
     private Task<List<JsonDocument>> ChatAsync(string type, Func<Ares.ToolApproval[], Task<bool?[]>>? approve, bool vision, Func<object, Task>? notify, params string[] replies) =>
         ChatAsync(type, approve, vision, notify, null, false, replies);
 
+    private bool thousandths; //the coordinates the user set for the model, for the next chat
+
     //Sends a chat request with the session cookie, and answers each provider request with the next reply.
     //notify takes what the call tells the user's A.R.E.S. window. streaming asks the provider to stream its replies.
     private async Task<List<JsonDocument>> ChatAsync(string type, Func<Ares.ToolApproval[], Task<bool?[]>>? approve, bool vision, Func<object, Task>? notify, string? reasoning, bool streaming, string[] replies) {
@@ -733,7 +881,7 @@ public class AresDesktopTests {
 
         try {
             await Ares.FetchReplyAsync(type, "test-key", "test-model", [new("user", "Open the settings")], provider, endpoint: "http://127.0.0.1:11434", ctx: ctx, approve: approve, vision: vision, notify: notify,
-                reasoning: reasoning!, onText: streaming ? _ => Task.CompletedTask : null!);
+                reasoning: reasoning!, onText: streaming ? _ => Task.CompletedTask : null!, thousandths: thousandths);
             return payloads;
         }
         finally {

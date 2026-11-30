@@ -169,7 +169,8 @@ class Vnc extends Window {
 					try {
 						const message = JSON.parse(event.data);
 						if (message.sessionRecording === true) sessionRecording = true;
-						if (message.ares === "screenshot") win.AnswerAresScreenshot(socket, message.id);
+						if (message.ares === "screenshot") win.AnswerAresScreenshot(socket, message.id, message.outline === true);
+						if (message.ares === "clipboard") win.AnswerAresClipboard(socket, message.id, message.text);
 					}
 					catch {}
 				});
@@ -742,10 +743,21 @@ class Vnc extends Window {
 	}
 
 	//the selected screen, as it is shown, like a saved screenshot
-	AnswerAresScreenshot(socket, id) {
+	AnswerAresScreenshot(socket, id, outline) {
 		const backbuffer = this.rfb?._display?._backbuffer;
 		const screen = this.SelectedScreen() ?? (backbuffer ? {x:0, y:0, width:backbuffer.width, height:backbuffer.height} : null);
-		this.AnswerScreenshot(socket, id, this.rfb?._rfbConnectionState === "connected" ? backbuffer : null, screen, screen);
+		this.AnswerScreenshot(socket, id, this.rfb?._rfbConnectionState === "connected" ? backbuffer : null, screen, screen, outline);
+	}
+
+	//as a paste from the local clipboard puts it
+	AnswerAresClipboard(socket, id, text) {
+		if (this.rfb?._rfbConnectionState !== "connected") {
+			Window.AnswerClipboard(socket, id, "The session is not connected.");
+			return;
+		}
+
+		this.rfb.clipboardPasteFrom(String(text ?? ""));
+		Window.AnswerClipboard(socket, id);
 	}
 
 	SaveScreenshot() {

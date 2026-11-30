@@ -532,7 +532,8 @@ class Rdp extends Window {
 
 		if (message.sessionRecording === true) this.sessionRecording = true;
 		if (message.pointer) this.SetPointer(message);
-		if (message.ares === "screenshot") this.AnswerAresScreenshot(socket, message.id);
+		if (message.ares === "screenshot") this.AnswerAresScreenshot(socket, message.id, message.outline === true);
+		if (message.ares === "clipboard") this.AnswerAresClipboard(socket, message.id, message.text);
 		if (message.certificateConfirmation) this.PromptCertificate(message.certificateConfirmation, socket, connectionId);
 	}
 
@@ -1364,10 +1365,27 @@ class Rdp extends Window {
 	}
 
 	//the whole desktop, as IronRDP draws it
-	AnswerAresScreenshot(socket, id) {
+	AnswerAresScreenshot(socket, id, outline) {
 		const canvas = this.connected ? this.element?.shadowRoot?.querySelector("canvas") : null;
 		const screen = canvas ? {x:0, y:0, width:canvas.width, height:canvas.height} : null;
-		this.AnswerScreenshot(socket, id, canvas, screen, screen);
+		this.AnswerScreenshot(socket, id, canvas, screen, screen, outline);
+	}
+
+	//IronRDP takes the text as it takes a paste: from the clipboard it reads, which is handed the text instead.
+	//The browser offers that clipboard only over HTTPS, or on the server itself.
+	async AnswerAresClipboard(socket, id, text) {
+		if (!this.connected || !this.userInteraction) {
+			Window.AnswerClipboard(socket, id, "The session is not connected.");
+			return;
+		}
+
+		if (!navigator.clipboard || typeof ClipboardItem === "undefined") {
+			Window.AnswerClipboard(socket, id, "The window can put text on the host's clipboard only over HTTPS: type it instead.");
+			return;
+		}
+
+		await Rdp.WithClipboardContent({"text/plain":new Blob([String(text ?? "")], {type:"text/plain"})}, ()=> this.userInteraction.sendClipboardData());
+		Window.AnswerClipboard(socket, id);
 	}
 
 	SaveScreenshot() {

@@ -79,9 +79,18 @@ internal static partial class RustDesk {
 
         protected override byte[][] Move(int x, int y) => [MouseEvent(MOUSE_TYPE_MOVE, x, y)];
 
+        private static int ButtonBit(RemoteDesktop.Button button) => button switch { RemoteDesktop.Button.Right => MOUSE_BUTTON_RIGHT, RemoteDesktop.Button.Middle => MOUSE_BUTTON_MIDDLE, _ => MOUSE_BUTTON_LEFT };
+
+        //the host keeps a button down from its press to its release, moves in between drag
+        protected override byte[] Press(int x, int y, RemoteDesktop.Button button, bool down) => MouseEvent(ButtonBit(button) << 3 | (down ? MOUSE_TYPE_DOWN : MOUSE_TYPE_UP), x, y);
+        protected override byte[] Hold(int x, int y, RemoteDesktop.Button button) => MouseEvent(MOUSE_TYPE_MOVE, x, y);
+
+        //a Mac pastes with command
+        internal override string[] PasteKeys => session.platform == "Mac OS" ? ["meta", "v"] : base.PasteKeys;
+
         //the host presses at the pointer's position, so it is moved there first
         protected override byte[][] Click(int x, int y, RemoteDesktop.Button button, int count) {
-            int pressed = button switch { RemoteDesktop.Button.Right => MOUSE_BUTTON_RIGHT, RemoteDesktop.Button.Middle => MOUSE_BUTTON_MIDDLE, _ => MOUSE_BUTTON_LEFT };
+            int pressed = ButtonBit(button);
             List<byte[]> messages = [MouseEvent(MOUSE_TYPE_MOVE, x, y)];
             for (int i = 0; i < count; i++) {
                 messages.Add(MouseEvent(pressed << 3 | MOUSE_TYPE_DOWN, x, y));

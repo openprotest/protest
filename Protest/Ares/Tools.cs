@@ -146,7 +146,7 @@ internal static partial class Core {
     //to after it ran. Null when it is not known.
     private sealed record Tool(string Name, string Group, string Path, string Description, object Parameters, Dictionary<string, string> Defaults, Func<HttpListenerContext, Dictionary<string, string>, byte[]> Handler,
         Func<HttpListenerContext, Dictionary<string, string>, string> Prepare = null, Func<Dictionary<string, string>, bool> Asks = null, string Session = null,
-        string[] Paths = null, Func<HttpListenerContext, Dictionary<string, string>, Func<object, Task>, (byte[] Result, Frame Screenshot)> Screen = null, string Brief = null,
+        string[] Paths = null, Func<HttpListenerContext, Dictionary<string, string>, ToolContext, (byte[] Result, Frame Screenshot)> Screen = null, string Brief = null,
         Func<HttpListenerContext, Dictionary<string, string>, string> Kind = null);
 
     private static readonly Tool[] tools = [
@@ -538,8 +538,8 @@ internal static partial class Core {
             Group       : "remote",
             Path        : null,
             Paths       : DESKTOP_PATHS,
-            Description : DESKTOP_GUIDANCE,
-            Parameters  : DesktopParameters,
+            Description : DesktopGuidance(false),
+            Parameters  : DesktopParameters(false),
             Defaults    : new Dictionary<string, string>(),
             Handler     : null,
             Screen      : UseDesktop,
@@ -796,12 +796,16 @@ internal static partial class Core {
         }).ToArray();
     }
 
+    //What a tool may need of its request beyond the call's arguments: Notify tells the user's A.R.E.S. window something during the call,
+    //and Thousandths says the model gives a screenshot's points on a scale of 0 to 1000, as the user set for it, rather than in pixels.
+    private sealed record ToolContext(Func<object, Task> Notify, bool Thousandths);
+
     //A call that passed its checks, with an id and a kind that follow it from its approval to its result.
     private sealed record PreparedTool(string Id, ToolCall Call, Tool Tool, Dictionary<string, string> Parameters, string Refusal, string Kind);
 
     //When the user supervises, every call of a round is put to them before any runs, so they see them together.
-    //The allowed ones then run in order. approve is null when tools run without asking. notify tells the user's A.R.E.S. window something during a call.
-    private static async Task<ToolResult[]> RunToolsAsync(HttpListenerContext ctx, IEnumerable<ToolCall> calls, Func<ToolApproval[], Task<bool?[]>> approve, Func<object, Task> notify) {
+    //The allowed ones then run in order. approve is null when tools run without asking.
+    private static async Task<ToolResult[]> RunToolsAsync(HttpListenerContext ctx, IEnumerable<ToolCall> calls, Func<ToolApproval[], Task<bool?[]>> approve, ToolContext context) {
         PreparedTool[] prepared = calls.Select(call => PrepareTool(ctx, call)).ToArray();
         bool?[] allowed = prepared.Select(_ => (bool?)true).ToArray();
 
@@ -815,7 +819,7 @@ internal static partial class Core {
             }
         }
 
-        return prepared.Select((tool, i) => RunTool(ctx, tool, allowed[i], notify)).ToArray();
+        return prepared.Select((tool, i) => RunTool(ctx, tool, allowed[i], context)).ToArray();
     }
 
     private static PreparedTool PrepareTool(HttpListenerContext ctx, ToolCall call) {
@@ -847,14 +851,14 @@ internal static partial class Core {
     }
 
     //Refusals and unanswered or denied calls are reported to the model, which can tell the user, like any other tool error.
-    private static ToolResult RunTool(HttpListenerContext ctx, PreparedTool prepared, bool? allowed, Func<object, Task> notify) {
+    private static ToolResult RunTool(HttpListenerContext ctx, PreparedTool prepared, bool? allowed, ToolContext context) {
         //access can change while the user is asked
         if (prepared.Refusal is null && allowed == true && !IsToolAuthorized(ctx, prepared.Tool)) {
             throw new InvalidOperationException($"You are not authorized to use the {prepared.Tool.Name} tool.");
         }
 
         (byte[] output, Frame screenshot) = prepared.Refusal is not null || allowed != true ? (null, null)
-            : prepared.Tool.Screen is not null ? prepared.Tool.Screen(ctx, prepared.Parameters, notify)
+            : prepared.Tool.Screen is not null ? prepared.Tool.Screen(ctx, prepared.Parameters, context)
             : (prepared.Tool.Handler(ctx, prepared.Parameters), null);
 
         string result = prepared.Refusal is not null ? JsonSerializer.Serialize(new { error = prepared.Refusal })

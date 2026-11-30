@@ -300,6 +300,8 @@ class Window {
 
 	static SCREENSHOT_EDGE    = 1280; //pixels on the longer side of a remote desktop's screenshot for A.R.E.S.
 	static SCREENSHOT_QUALITY = .8;
+	static OUTLINE_WIDTH      = 160; //cells of an outline, the small grey picture that tells A.R.E.S. whether the screen changed
+	static OUTLINE_HEIGHT     = 90;
 
 	constructor() {
 		this.isMaximized = false;
@@ -1481,11 +1483,27 @@ class Window {
 
 	//A.R.E.S. asks a remote desktop's window for its screen over the session's WebSocket. The answer is the part of source in crop,
 	//which shows the host's screen at screen, as a JPEG of at most SCREENSHOT_EDGE pixels on its longer side, or why there is none.
-	AnswerScreenshot(socket, id, source, crop, screen) {
+	//With outline, the answer is the part's brightness in OUTLINE_WIDTH by OUTLINE_HEIGHT cells instead, in base64.
+	AnswerScreenshot(socket, id, source, crop, screen, outline = false) {
 		if (!socket || socket.readyState !== socket.OPEN) return;
 
 		let reply;
-		if (source && crop?.width > 0 && crop?.height > 0 && screen?.width > 0 && screen?.height > 0) {
+		if (outline && source && crop?.width > 0 && crop?.height > 0) {
+			const canvas = document.createElement("canvas");
+			canvas.width = Window.OUTLINE_WIDTH;
+			canvas.height = Window.OUTLINE_HEIGHT;
+
+			const context = canvas.getContext("2d", {willReadFrequently:true});
+			context.drawImage(source, crop.x, crop.y, crop.width, crop.height, 0, 0, canvas.width, canvas.height);
+
+			const pixels = context.getImageData(0, 0, canvas.width, canvas.height).data;
+			let cells = "";
+			for (let i = 0; i < pixels.length; i += 4) {
+				cells += String.fromCharCode(Math.round(pixels[i] * .299 + pixels[i + 1] * .587 + pixels[i + 2] * .114));
+			}
+			reply = {ares:"screenshot", id, outline:btoa(cells)};
+		}
+		else if (source && crop?.width > 0 && crop?.height > 0 && screen?.width > 0 && screen?.height > 0) {
 			const scale = Math.min(1, Window.SCREENSHOT_EDGE / Math.max(crop.width, crop.height));
 			const canvas = document.createElement("canvas");
 			canvas.width = Math.max(1, Math.round(crop.width * scale));
@@ -1528,6 +1546,11 @@ class Window {
 		badge.append(icon, label);
 		this.content.appendChild(badge);
 		this.aresBadge = badge;
+	}
+
+	//A.R.E.S. puts text on the host's clipboard through the window, which has its own way for each protocol. An error says why it could not.
+	static AnswerClipboard(socket, id, error = null) {
+		if (socket && socket.readyState === socket.OPEN) socket.send(JSON.stringify(error ? {ares:"clipboard", id, error} : {ares:"clipboard", id}));
 	}
 
 	//The gateway refuses A.R.E.S.'s input while the window is in view only.

@@ -78,8 +78,14 @@ internal static partial class Vnc {
 
         protected override byte[][] Move(int x, int y) => [PointerEvent(0, x, y)];
 
+        private static byte Mask(RemoteDesktop.Button button) => button switch { RemoteDesktop.Button.Right => BUTTON_RIGHT, RemoteDesktop.Button.Middle => BUTTON_MIDDLE, _ => BUTTON_LEFT };
+
+        //RFB's pointer events carry the buttons held, a release is an event without it
+        protected override byte[] Press(int x, int y, RemoteDesktop.Button button, bool down) => PointerEvent(down ? Mask(button) : (byte)0, x, y);
+        protected override byte[] Hold(int x, int y, RemoteDesktop.Button button) => PointerEvent(Mask(button), x, y);
+
         protected override byte[][] Click(int x, int y, RemoteDesktop.Button button, int count) {
-            byte pressed = button switch { RemoteDesktop.Button.Right => BUTTON_RIGHT, RemoteDesktop.Button.Middle => BUTTON_MIDDLE, _ => BUTTON_LEFT };
+            byte pressed = Mask(button);
             List<byte[]> messages = [PointerEvent(0, x, y)];
             for (int i = 0; i < count; i++) {
                 messages.Add(PointerEvent(pressed, x, y));

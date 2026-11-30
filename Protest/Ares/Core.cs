@@ -285,6 +285,10 @@ internal static partial class Core {
         if (root.TryGetProperty("reasoning", out JsonElement reasoningValue) && reasoningValue.ValueKind is not (JsonValueKind.String or JsonValueKind.Null)) return Data.CODE_INVALID_ARGUMENT.Array;
         if (reasoning?.Length > 64 || reasoning?.Any(Char.IsControl) == true) return Data.CODE_INVALID_ARGUMENT.Array;
 
+        //how the model gives a screenshot's points, as the user set for it: pixels, or thousandths of its width and height
+        string coordinates = GetString(root, "coordinates");
+        if (coordinates is not (null or "pixels" or "thousandths")) return Data.CODE_INVALID_ARGUMENT.Array;
+
         HistoryTurn turn;
         Message[] messages;
         try {
@@ -428,7 +432,8 @@ internal static partial class Core {
                 string image = tool.Screenshot is null ? null : $"data:{tool.Screenshot.MediaType};base64,{Convert.ToBase64String(tool.Screenshot.Data)}";
                 await SendEvent(new { type = "tool", id = tool.Id, name = tool.Name, arguments = tool.Arguments, result = tool.Result, image, kind = tool.Kind }, generation);
             }, usedTools: turn.Conversation.Messages.Where(message => message.Tools is not null).SelectMany(message => message.Tools).Select(tool => tool.Name).ToArray(), approve: AskUserAsync,
-            persona: frames.Length > 0 ? GUIDANCE_PERSONA : null, frames: frames, vision: blind is null, notify: value => SendEvent(value, generation), keepGoing: KeepGoingAsync);
+            persona: frames.Length > 0 ? GUIDANCE_PERSONA : null, frames: frames, vision: blind is null, notify: value => SendEvent(value, generation), keepGoing: KeepGoingAsync,
+            thousandths: coordinates == "thousandths");
 
             lock (mutex) {
                 current = ReadAgent(agent.Id) == agent;
@@ -525,7 +530,7 @@ internal static partial class Core {
     //Chat Completions refuses function tools with a reasoning level for its newer models.
     private static bool IsOpenAiCompatible(string type) => type is "xai" or "google";
 
-    internal static async Task<string> FetchReplyAsync(string type, string key, string model, Message[] messages, HttpClient client, CancellationToken token = default, string endpoint = null, Func<string, Task> onText = null, string reasoning = null, Func<string, Task> onReasoning = null, HttpListenerContext ctx = null, Func<ToolResult, Task> onTool = null, string[] usedTools = null, Func<ToolApproval[], Task<bool?[]>> approve = null, string persona = null, Frame[] frames = null, bool vision = true, Func<object, Task> notify = null, Func<int, Task<bool>> keepGoing = null) {
+    internal static async Task<string> FetchReplyAsync(string type, string key, string model, Message[] messages, HttpClient client, CancellationToken token = default, string endpoint = null, Func<string, Task> onText = null, string reasoning = null, Func<string, Task> onReasoning = null, HttpListenerContext ctx = null, Func<ToolResult, Task> onTool = null, string[] usedTools = null, Func<ToolApproval[], Task<bool?[]>> approve = null, string persona = null, Frame[] frames = null, bool vision = true, Func<object, Task> notify = null, Func<int, Task<bool>> keepGoing = null, bool thousandths = false) {
         string address = type switch {
             "openai"    => "https://api.openai.com/v1/responses",
             "xai"       => "https://api.x.ai/v1/chat/completions",
@@ -568,7 +573,7 @@ internal static partial class Core {
         void OfferTools() {
             if (authorizedTools.Length == 0) return;
             payload["tools"] = ProviderTools(type, toolGroups.Where(group => groups.Contains(group.Name)).SelectMany(group => loaded.Contains(group.Name)
-                ? authorizedTools.Where(tool => tool.Group == group.Name).Select(tool => DescribeRemote(tool, ctx, authorizedTools))
+                ? authorizedTools.Where(tool => tool.Group == group.Name).Select(tool => DescribeRemote(tool, ctx, authorizedTools, thousandths))
                 : [ToolGateway(group, authorizedTools)]));
             if (type == "openai" || IsOpenAiCompatible(type)) payload["tool_choice"] = "auto";
         }
@@ -722,7 +727,7 @@ internal static partial class Core {
             }
 
             //A call to a tool of a group that is not loaded yet runs directly, with the same authorization and approval.
-            ToolResult[] results = await RunToolsAsync(ctx, reply.Calls, approve, notify);
+            ToolResult[] results = await RunToolsAsync(ctx, reply.Calls, approve, new ToolContext(notify, thousandths));
             AppendToolMessages(type, requestMessages, reply, results, screenshots);
             toolRounds++;
 

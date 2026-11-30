@@ -24,10 +24,12 @@ class Ares extends Window {
 		this.agents = [];
 		this.modelCatalog = null;
 		this.reasoningPreferences = new Map();
+		this.coordinatePreferences = new Map();
 		this.modelPreferences = new Map();
 
 		if (this.args.agent && this.args.model) {
 			this.reasoningPreferences.set(JSON.stringify([this.args.agent, this.args.model]), this.args.reasoning ?? "");
+			if (this.args.coordinates) this.coordinatePreferences.set(JSON.stringify([this.args.agent, this.args.model]), this.args.coordinates);
 			this.modelPreferences.set(this.args.agent, this.args.model);
 		}
 
@@ -249,6 +251,16 @@ class Ares extends Window {
 		reasoningSetting.append(reasoningCaption, reasoningSlider, this.reasoningSpinner, this.reasoningValue);
 		this.settingsPanel.appendChild(reasoningSetting);
 
+		//how the model gives a point on a remote desktop's screenshot: most give pixels, some, such as Qwen's vision models, 0 to 1000 across it
+		this.coordinatesSelect = AddSelect("Coordinates");
+		this.coordinatesSelect.title = "How this model gives a point on a remote desktop's screenshot";
+		for (const [value, text] of [["pixels", "Pixels"], ["thousandths", "0\u20131000"]]) {
+			const option = doc.createElement("option");
+			option.value = value;
+			option.textContent = text;
+			this.coordinatesSelect.appendChild(option);
+		}
+
 		this.settingsError = doc.createElement("div");
 		this.settingsError.className = "ares-error";
 		this.settingsError.setAttribute("role", "alert");
@@ -287,6 +299,11 @@ class Ares extends Window {
 
 		this.agentSelect.onchange = ()=> this.LoadModels(this.agentSelect.value);
 		this.modelSelect.onchange = ()=> this.SelectModel(this.modelSelect.value);
+		this.coordinatesSelect.onchange = ()=> {
+			this.args.coordinates = this.coordinatesSelect.value;
+			if (this.connection) this.coordinatePreferences.set(this.ConnectionKey(), this.coordinatesSelect.value);
+		};
+
 		this.reasoningRange.oninput = ()=> {
 			this.UpdateReasoningLabel();
 			if (!this.connection) return;
@@ -775,7 +792,8 @@ class Ares extends Window {
 		for (const [control, value] of [
 			[this.agentSelect, disabled || this.agents.length === 0],
 			[this.modelSelect, disabled || !this.modelCatalog || this.modelCatalog.agent.id !== this.agentSelect.value],
-			[this.reasoningRange, disabled || !this.connection || this.reasoningLevels.length <= 1]
+			[this.reasoningRange, disabled || !this.connection || this.reasoningLevels.length <= 1],
+			[this.coordinatesSelect, disabled || !this.connection]
 		]) {
 			if (control.disabled !== value) control.disabled = value;
 		}
@@ -913,6 +931,8 @@ class Ares extends Window {
 
 			this.ConfigureReasoningLevels();
 			this.args.reasoning = this.GetReasoningLevel();
+			this.coordinatesSelect.value = this.coordinatePreferences.get(this.ConnectionKey()) ?? "pixels";
+			this.args.coordinates = this.coordinatesSelect.value;
 		}
 		catch (ex) {
 			if (this.IsCurrentSettings(controller)) {
@@ -1872,7 +1892,7 @@ class Ares extends Window {
 			const response = await fetch(`ares/chat?id=${encodeURIComponent(connection.agent)}`, {
 				method: "POST",
 				headers: {"Content-Type":"application/json"},
-				body: JSON.stringify({model:connection.model, revision:connection.revision, text, conversationId, conversationRevision, requestId, reasoning:reasoning || undefined, autonomous:this.args.autonomous === true, frames:images.length ? images : undefined}),
+				body: JSON.stringify({model:connection.model, revision:connection.revision, text, conversationId, conversationRevision, requestId, reasoning:reasoning || undefined, coordinates:this.args.coordinates === "thousandths" ? "thousandths" : undefined, autonomous:this.args.autonomous === true, frames:images.length ? images : undefined}),
 				signal: controller.signal
 			});
 
@@ -2740,16 +2760,20 @@ class Ares extends Window {
 			left_click   : `Click${at}`,
 			double_click : `Double-click${at}`,
 			right_click  : `Right-click${at}`,
+			drag         : `Drag from ${args.x ?? ""}, ${args.y ?? ""} to ${args.to_x ?? ""}, ${args.to_y ?? ""}`,
 			scroll       : `Scroll ${args.direction ?? ""} ${args.amount ?? ""}${at}`,
 			keys         : `Press ${args.keys ?? ""}`,
-			type         : `Type "${args.text ?? ""}"`
+			type         : `Type "${args.text ?? ""}"`,
+			paste        : `Paste "${args.text ?? ""}"`
 		}[args.action] ?? "Screenshot";
 		return [args.session ?? result?.session, what.replace(/\s+/g, " ").trim()].filter(Boolean).join(" \u00b7 ");
 	}
 
 	//A remote desktop card is one line, its header, which says what was done in its tooltip. The screenshot's size goes under
 	//its picture, which shows while this window has it: the history does not keep it
+	//An action that changed nothing on the screen probably missed, which a note says.
 	static RenderDesktopResult(doc, body, result, preview) {
+		if (result?.screen === "unchanged") body.appendChild(Ares.CreateToolNote(doc, "The screen did not change"));
 		if (!preview || !result?.screenshot) return;
 		const note = Ares.CreateToolNote(doc, `Screenshot, ${result.screenshot.width} \u00d7 ${result.screenshot.height}`);
 		note.title = "Screenshots are not saved in the history";

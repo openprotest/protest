@@ -124,8 +124,14 @@ internal static partial class Rdp {
 
         protected override byte[][] Move(int x, int y) => FastPathInputs([MouseEvent(PTRFLAGS_MOVE, x, y)]);
 
+        private static ushort ButtonFlag(RemoteDesktop.Button button) => button switch { RemoteDesktop.Button.Right => PTRFLAGS_BUTTON2, RemoteDesktop.Button.Middle => PTRFLAGS_BUTTON3, _ => PTRFLAGS_BUTTON1 };
+
+        //the server keeps a button down from its press to its release, moves in between drag
+        protected override byte[] Press(int x, int y, RemoteDesktop.Button button, bool down) => FastPathInput([MouseEvent((ushort)((down ? PTRFLAGS_DOWN : 0) | ButtonFlag(button)), x, y)]);
+        protected override byte[] Hold(int x, int y, RemoteDesktop.Button button) => FastPathInput([MouseEvent(PTRFLAGS_MOVE, x, y)]);
+
         protected override byte[][] Click(int x, int y, RemoteDesktop.Button button, int count) {
-            ushort pressed = button switch { RemoteDesktop.Button.Right => PTRFLAGS_BUTTON2, RemoteDesktop.Button.Middle => PTRFLAGS_BUTTON3, _ => PTRFLAGS_BUTTON1 };
+            ushort pressed = ButtonFlag(button);
             List<byte[]> events = [MouseEvent(PTRFLAGS_MOVE, x, y)];
             for (int i = 0; i < count; i++) {
                 events.Add(MouseEvent((ushort)(PTRFLAGS_DOWN | pressed), x, y));

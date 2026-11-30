@@ -717,7 +717,12 @@ class RustDesk extends Window {
 		}
 
 		if (message.ares === "screenshot") {
-			this.AnswerAresScreenshot(message.id);
+			this.AnswerAresScreenshot(message.id, message.outline === true);
+			return;
+		}
+
+		if (message.ares === "clipboard") {
+			this.AnswerAresClipboard(message.id, message.text);
 			return;
 		}
 
@@ -2064,10 +2069,26 @@ class RustDesk extends Window {
 	}
 
 	//the display shown, which sits at its offset on the host's desktop
-	AnswerAresScreenshot(id) {
+	AnswerAresScreenshot(id, outline) {
 		const display = this.display;
 		const shown = this.hasFrame && display ? {x:0, y:0, width:this.canvas.width, height:this.canvas.height} : null;
-		this.AnswerScreenshot(this.socket, id, shown ? this.canvas : null, shown, display);
+		this.AnswerScreenshot(this.socket, id, shown ? this.canvas : null, shown, display, outline);
+	}
+
+	//as the clipboard sync sends it. The host takes a clipboard only while the window's clipboard sync is on.
+	AnswerAresClipboard(id, text) {
+		if (!this.connected) {
+			Window.AnswerClipboard(this.socket, id, "The session is not connected.");
+			return;
+		}
+
+		if (!this.clipboardSync) {
+			Window.AnswerClipboard(this.socket, id, "The host takes the clipboard only while the window's clipboard sync is on: ask the user to turn it on, or type the text instead.");
+			return;
+		}
+
+		this.Send(new RustDeskProto().Message(RustDesk.MSG_CLIPBOARD, new RustDeskProto().String(2, String(text ?? ""))).ToArray()); //uncompressed text
+		Window.AnswerClipboard(this.socket, id);
 	}
 
 	SaveScreenshot() {
