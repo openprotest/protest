@@ -12,6 +12,7 @@ button, input[type="button"], input[type="submit"], input[type="reset"], input[t
 	padding-left: 8px;
 	padding-right: 8px;
 	border-radius: 4px;
+	/*corner-shape: squarcle;*/
 
 	transition: .15s;
 }
@@ -38,7 +39,7 @@ button.with-icon,
 input[type="button"].with-icon,
 input[type="submit"].with-icon,
 input[type="reset"].with-icon,
-input[type="color"].with-icon{
+input[type="color"].with-icon {
 	min-width: 72px;
 	text-align: left;
 	padding-left: 32px;

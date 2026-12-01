@@ -193,6 +193,13 @@ internal static partial class Core {
     //A screenshot only looks, like reading a session's output: nothing to approve.
     private static bool DesktopSends(Dictionary<string, string> parameters) => DesktopAction(parameters) != "screenshot";
 
+    //Opening a host's desktop with a vault credential sends it to the host, as the shells do: it waits for the user in either mode.
+    private static bool DesktopSendsCredential(Dictionary<string, string> parameters) =>
+        DesktopAction(parameters) == "open" &&
+        !String.IsNullOrWhiteSpace(parameters.GetValueOrDefault("credential")) &&
+        !String.IsNullOrWhiteSpace(parameters.GetValueOrDefault("host")) &&
+        String.IsNullOrWhiteSpace(parameters.GetValueOrDefault("device"));
+
     private static string DesktopAction(Dictionary<string, string> parameters) =>
         parameters.GetValueOrDefault("action")?.Trim().ToLowerInvariant() is { Length: > 0 } action ? action : "screenshot";
 

@@ -547,6 +547,13 @@
 	opacity: .75;
 }
 
+/*A call that sends a vault credential to a host outside the devices database says so before it is allowed.*/
+.ares-box .ares-tool-note.ares-tool-caution {
+	color: light-dark(rgb(150,90,0), var(--clr-warning));
+	opacity: 1;
+	overflow-wrap: anywhere;
+}
+
 /*An error spans the card, whatever the tool's columns, and its message wraps.*/
 .ares-box .ares-tool-row.ares-tool-error {
 	display: flex;

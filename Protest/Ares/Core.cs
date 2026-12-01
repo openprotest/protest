@@ -346,17 +346,17 @@ internal static partial class Core {
             }
         }
 
-        //The conversation's mode can change while it answers: autonomous runs the calls without asking.
+        //The conversation's mode can change while it answers: autonomous runs the calls without asking, but for the ones that wait for the user in either mode.
         async Task<bool?[]> AskUserAsync(ToolApproval[] approvals) {
-            if (turn.Autonomous) return approvals.Select(_ => (bool?)true).ToArray();
-
             Task<bool>[] answers = new Task<bool>[approvals.Length];
             for (int i = 0; i < approvals.Length; i++) {
+                if (turn.Autonomous && !approvals[i].Always) continue;
                 answers[i] = history.RequestApproval(turn, approvals[i]);
-                await SendEvent(new { type = "approval", id = approvals[i].Id, name = approvals[i].Name, arguments = approvals[i].Arguments, kind = approvals[i].Kind }, generation);
+                await SendEvent(new { type = "approval", id = approvals[i].Id, name = approvals[i].Name, arguments = approvals[i].Arguments, kind = approvals[i].Kind, always = approvals[i].Always }, generation);
             }
 
             return await Task.WhenAll(approvals.Select(async (approval, i) => {
+                if (answers[i] is null) return (bool?)true;
                 try {
                     return (bool?)await answers[i].WaitAsync(APPROVAL_TIMEOUT, generation);
                 }

@@ -227,6 +227,28 @@ public class AresHistoryTests {
         }
     }
 
+    //Nor a call that waits for the user in either mode, such as one that sends a vault credential to a host.
+    [Test]
+    public void AutonomousDoesNotAnswerCallsThatAlwaysWait() {
+        string owner = "always-" + Guid.NewGuid();
+        Ares.HistoryTurn turn = Ares.history.Begin(owner, null!, 0, Guid.NewGuid().ToString(), "Check the lab host");
+        try {
+            Task<bool> call = Ares.history.RequestApproval(turn, new Ares.ToolApproval(Guid.NewGuid().ToString(), "ping", "{}"));
+            Task<bool> credential = Ares.history.RequestApproval(turn, new Ares.ToolApproval(Guid.NewGuid().ToString(), "ssh_command", "{\"host\":\"10.0.0.5\",\"credential\":\"Lab login\"}", Always: true));
+
+            Assert.That(Ares.history.SetMode(owner, turn.Conversation.Id, true), Is.True);
+
+            Assert.Multiple(() => {
+                Assert.That(call.IsCompletedSuccessfully && call.Result, Is.True);
+                Assert.That(credential.IsCompleted, Is.False);
+                Assert.That(Ares.history.GetState(owner, turn.Conversation.Id).Pending.Approvals.Single(approval => approval.Always).Allowed, Is.Null);
+            });
+        }
+        finally {
+            Ares.history.Release(turn);
+        }
+    }
+
     [Test, NonParallelizable]
     public void ScheduledRetentionPurgesTheRegisteredHistoryCategory() {
         string owner = "retention-" + Guid.NewGuid();

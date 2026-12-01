@@ -971,6 +971,74 @@ public class AresToolTests {
         });
     }
 
+    //The user approves a call as its card shows it, by the arguments' exact names, while the tools read them in any case.
+    //A name given twice or one the tool does not take could run what the card does not show: the call is refused, not put to the user.
+    [TestCase("{\"query\":\"00:1A:2B:3C:4D:5E\",\"QUERY\":\"00:1A:2B:3C:4D:5F\"}", "given more than once")]
+    [TestCase("{\"query\":\"00:1A:2B:3C:4D:5E\",\"query\":\"00:1A:2B:3C:4D:5F\"}", "given more than once")]
+    [TestCase("{\"query\":\"00:1A:2B:3C:4D:5E\",\"host\":\"10.0.0.1\"}", "has no parameter named host")]
+    public async Task AmbiguousArgumentsAreRefused(string arguments, string refusal) {
+        SignIn(Auth.PopulateAccessPath(["ares:write", "network utilities:write"]));
+        int asked = 0;
+
+        List<JsonDocument> payloads = await ChatAsync(approvals => {
+            asked += approvals.Length;
+            return Task.FromResult(approvals.Select(_ => (bool?)true).ToArray());
+        }, LOAD_TOOLS, ToolCall("mac_lookup", arguments), ANSWER);
+
+        Assert.Multiple(() => {
+            Assert.That(asked, Is.Zero);
+            Assert.That(ToolResults(payloads[^1]).Single(), Does.Contain(refusal));
+        });
+    }
+
+    //The card, and the history, have the arguments by the names of the tool's parameters, the ones the tool reads.
+    [Test]
+    public async Task ArgumentsAreShownByTheirParameterNames() {
+        SignIn(Auth.PopulateAccessPath(["ares:write", "network utilities:write"]));
+        List<Ares.ToolApproval> asked = new List<Ares.ToolApproval>();
+
+        List<JsonDocument> payloads = await ChatAsync(approvals => {
+            asked.AddRange(approvals);
+            return Task.FromResult(approvals.Select(_ => (bool?)true).ToArray());
+        }, LOAD_TOOLS, ToolCall("mac_lookup", "{\"QUERY\":\"00:1A:2B:3C:4D:5E\"}"), ANSWER);
+
+        Assert.Multiple(() => {
+            Assert.That(asked.Select(approval => approval.Arguments), Is.EqualTo(new[] { "{\"query\":\"00:1A:2B:3C:4D:5E\"}" }));
+            Assert.That(ToolResults(payloads[^1]).Single(), Does.StartWith("[").And.Not.Contain("error"));
+        });
+    }
+
+    //A vault credential given with a host, rather than a device, goes to whatever answers there: the call waits for the user in either mode,
+    //and without anyone to ask, it does not run. With a device, the credential goes to the device's address in the database, as usual.
+    [Test]
+    public async Task CredentialsSentToAHostAlwaysWaitForTheUser() {
+        Vault.CredentialEntry login = new Vault.CredentialEntry { guid = Guid.NewGuid(), name = "Lab login", username = "admin", password = "s3cret" };
+        using SavedVault vault = new SavedVault(login);
+        using Devices devices = new Devices();
+        devices.Add("lab1", ("name", "lab-1"), ("ip", "127.0.0.1"));
+
+        SignIn(Auth.PopulateAccessPath(["ares:write", "secure shell:write", "telnet:write", "devices:read", "vault:read"]));
+        List<Ares.ToolApproval> asked = new List<Ares.ToolApproval>();
+        async Task<string> Call(string tool, object arguments) => ToolResults((await ChatAsync(approvals => {
+            asked.AddRange(approvals);
+            return Task.FromResult(approvals.Select(_ => (bool?)false).ToArray());
+        }, LOAD_TOOLS, ToolCall(tool, JsonSerializer.Serialize(arguments)), ANSWER))[^1]).Single();
+
+        string[] results = [
+            await Call("ssh_command", new { host = "127.0.0.1:1", credential = "Lab login", command = "uptime" }),
+            await Call("ssh_session", new { host = "127.0.0.1:1", credential = "Lab login" }),
+            await Call("telnet_command", new { host = "127.0.0.1:1", credential = "Lab login", command = "show version" }),
+            await Call("ssh_command", new { device = "lab-1", credential = "Lab login", command = "uptime" })
+        ];
+        string unattended = ToolResults((await ChatAsync(LOAD_TOOLS, ToolCall("ssh_command", JsonSerializer.Serialize(new { host = "127.0.0.1:1", credential = "Lab login", command = "uptime" })), ANSWER))[^1]).Single();
+
+        Assert.Multiple(() => {
+            Assert.That(asked.Select(approval => (approval.Name, approval.Always)), Is.EqualTo(new[] { ("ssh_command", true), ("ssh_session", true), ("telnet_command", true), ("ssh_command", false) }));
+            Assert.That(results, Has.All.Contain("denied this tool call"));
+            Assert.That(unattended, Does.Contain("the user can not be asked here"));
+        });
+    }
+
     //Only the owner of the conversation answers, for its current request, and each call once.
     //The call's result then takes the place of its approval.
     [Test]

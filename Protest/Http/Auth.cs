@@ -668,6 +668,7 @@ internal static class Auth {
                 path.Add("/ares/session/close");
                 path.Add("/sftp/download");
                 path.Add("/sftp/upload");
+                path.Add("/ssh/hostkey/accept");
                 break;
 
             case "vnc:write":

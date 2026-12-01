@@ -275,11 +275,13 @@ internal static partial class Core {
         return new Login(host, port, file, username, password, methods);
     }
 
-    //A call that opens a connection to a device is refused before it is put to the user when its login can not be resolved,
-    //such as when the device has more than one saved credential and the call names none: the model asks the user which,
-    //and the user approves the call that names it. A call to an open session, or with no device, opens nothing to check.
+    //A call that opens a connection is refused before it is put to the user when its login can not be resolved, such as when the device
+    //has more than one saved credential and the call names none: the model asks the user which, and the user approves the call that names it.
+    //So is one that names a vault credential the user can not use, or the vault does not have. A call to an open session, or with neither
+    //a device nor a host, opens nothing to check.
     private static Func<HttpListenerContext, Dictionary<string, string>, string> LoginCheck(string protocol, int defaultPort, bool sshKeys) => (ctx, parameters) => {
-        if (!String.IsNullOrWhiteSpace(parameters.GetValueOrDefault("session")) || String.IsNullOrWhiteSpace(parameters.GetValueOrDefault("device"))) return null;
+        if (!String.IsNullOrWhiteSpace(parameters.GetValueOrDefault("session"))) return null;
+        if (String.IsNullOrWhiteSpace(parameters.GetValueOrDefault("device")) && String.IsNullOrWhiteSpace(parameters.GetValueOrDefault("host"))) return null;
 
         try {
             ResolveLogin(ctx, parameters, protocol, defaultPort, sshKeys);
@@ -289,6 +291,18 @@ internal static partial class Core {
             return ex.Message;
         }
     };
+
+    //A vault credential logs in to a device at the address the devices database has for it. Given with a host instead, it goes to whatever
+    //answers there, which could collect it: a host named in a log or on a screen the model read, for example. Such a call shows the user
+    //the credential and waits for them even when the conversation runs tools without asking. A call to an open session opens nothing.
+    private static bool SendsCredentialToHost(Dictionary<string, string> parameters) =>
+        !String.IsNullOrWhiteSpace(parameters.GetValueOrDefault("credential")) &&
+        !String.IsNullOrWhiteSpace(parameters.GetValueOrDefault("host")) &&
+        String.IsNullOrWhiteSpace(parameters.GetValueOrDefault("device")) &&
+        String.IsNullOrWhiteSpace(parameters.GetValueOrDefault("session"));
+
+    //What a call that sends a vault credential to a host returns when no one can be asked.
+    private const string UNCONFIRMED = "This call sends a vault credential to a host outside the devices database, which only runs once the user allows it, and the user can not be asked here.";
 
     private static AuthenticationMethod[] SshMethods(Login login) {
         if (login.Methods is not null) return login.Methods;

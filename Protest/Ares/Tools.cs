@@ -22,7 +22,8 @@ internal static partial class Core {
     private sealed record ToolCall(string Id, string Name, string Arguments);
     //A screenshot goes to the model and the card it shows on, not to the history. Kind is what the call acted on, for its card, see Tool.
     internal sealed record ToolResult(string Name, string Arguments, string Result, string Id = null, [property: JsonIgnore] Frame Screenshot = null, string Kind = null);
-    internal sealed record ToolApproval(string Id, string Name, string Arguments, bool? Allowed = null, string Kind = null); //Allowed is null until the user answers
+    //Allowed is null until the user answers. Always is a call that waits for the user even when the conversation runs tools without asking.
+    internal sealed record ToolApproval(string Id, string Name, string Arguments, bool? Allowed = null, string Kind = null, bool Always = false);
     private sealed record ProviderReply(string Text, List<ToolCall> Calls, object AssistantContent = null, string Thinking = null);
 
     private sealed class ToolCallBuilder {
@@ -143,11 +144,12 @@ internal static partial class Core {
     //whose result comes with a screenshot, and which can tell the user's A.R.E.S. window something. Such a tool is offered only to models
     //that see. Brief says what a tool does in its group's loader, when its name does not say enough for a model to load the group.
     //Kind tells what a call acts on, such as a remote desktop's protocol, which names its card for the user, from before it is asked
-    //to after it ran. Null when it is not known.
+    //to after it ran. Null when it is not known. Confirms tells whether a call waits for the user even when the conversation runs tools
+    //without asking, such as one that sends a vault credential to a host outside the devices database.
     private sealed record Tool(string Name, string Group, string Path, string Description, object Parameters, Dictionary<string, string> Defaults, Func<HttpListenerContext, Dictionary<string, string>, byte[]> Handler,
         Func<HttpListenerContext, Dictionary<string, string>, string> Prepare = null, Func<Dictionary<string, string>, bool> Asks = null, string Session = null,
         string[] Paths = null, Func<HttpListenerContext, Dictionary<string, string>, ToolContext, (byte[] Result, Frame Screenshot)> Screen = null, string Brief = null,
-        Func<HttpListenerContext, Dictionary<string, string>, string> Kind = null);
+        Func<HttpListenerContext, Dictionary<string, string>, string> Kind = null, Func<Dictionary<string, string>, bool> Confirms = null);
 
     private static readonly Tool[] tools = [
         new Tool(
@@ -495,7 +497,8 @@ internal static partial class Core {
             Parameters  : RemoteParameters(LoginTarget("SSH"), CommandProperty(TIME_LIMIT), ["command"]),
             Defaults    : new Dictionary<string, string>(),
             Handler     : RunSshCommand,
-            Prepare     : LoginCheck("ssh", 22, true)
+            Prepare     : LoginCheck("ssh", 22, true),
+            Confirms    : SendsCredentialToHost
         ),
 
         new Tool(
@@ -507,7 +510,8 @@ internal static partial class Core {
             Defaults    : new Dictionary<string, string>(),
             Handler     : UseSshSession,
             Prepare     : LoginCheck("ssh", 22, true),
-            Session     : "ssh"
+            Session     : "ssh",
+            Confirms    : SendsCredentialToHost
         ),
 
         new Tool(
@@ -518,7 +522,8 @@ internal static partial class Core {
             Parameters  : RemoteParameters(LoginTarget("telnet"), CommandProperty(REPLY_WAIT), ["command"]),
             Defaults    : new Dictionary<string, string>(),
             Handler     : RunTelnetCommand,
-            Prepare     : LoginCheck("telnet", 23, false)
+            Prepare     : LoginCheck("telnet", 23, false),
+            Confirms    : SendsCredentialToHost
         ),
 
         new Tool(
@@ -530,7 +535,8 @@ internal static partial class Core {
             Defaults    : new Dictionary<string, string>(),
             Handler     : UseTelnetSession,
             Prepare     : LoginCheck("telnet", 23, false),
-            Session     : "telnet"
+            Session     : "telnet",
+            Confirms    : SendsCredentialToHost
         ),
 
         new Tool(
@@ -546,7 +552,8 @@ internal static partial class Core {
             Prepare     : DesktopCheck,
             Asks        : DesktopSends,
             Brief       : "opens a device's RDP, VNC or RustDesk desktop, and sees and uses it: screenshots, clicks, scrolling, keys and typing",
-            Kind        : DesktopProtocol
+            Kind        : DesktopProtocol,
+            Confirms    : DesktopSendsCredential
         ),
 
         new Tool(
@@ -801,7 +808,8 @@ internal static partial class Core {
     private sealed record ToolContext(Func<object, Task> Notify, bool Thousandths);
 
     //A call that passed its checks, with an id and a kind that follow it from its approval to its result.
-    private sealed record PreparedTool(string Id, ToolCall Call, Tool Tool, Dictionary<string, string> Parameters, string Refusal, string Kind);
+    //Arguments are the call's as its card shows them and its history keeps them: by the names of the tool's parameters.
+    private sealed record PreparedTool(string Id, ToolCall Call, Tool Tool, Dictionary<string, string> Parameters, string Refusal, string Kind, string Arguments);
 
     //When the user supervises, every call of a round is put to them before any runs, so they see them together.
     //The allowed ones then run in order. approve is null when tools run without asking.
@@ -809,11 +817,17 @@ internal static partial class Core {
         PreparedTool[] prepared = calls.Select(call => PrepareTool(ctx, call)).ToArray();
         bool?[] allowed = prepared.Select(_ => (bool?)true).ToArray();
 
-        //A refused call runs nothing, there is nothing to ask.
+        //A refused call runs nothing, there is nothing to ask. A call that waits for the user in either mode is always asked,
+        //and without anyone to ask, it does not run.
+        static bool Confirms(PreparedTool tool) => tool.Refusal is null && tool.Tool.Confirms?.Invoke(tool.Parameters) == true;
+        if (approve is null) {
+            prepared = prepared.Select(tool => Confirms(tool) ? tool with { Refusal = UNCONFIRMED } : tool).ToArray();
+        }
+
         int[] asked = approve is null ? [] : Enumerable.Range(0, prepared.Length)
-            .Where(i => prepared[i].Refusal is null && ((prepared[i].Tool.Asks ?? (prepared[i].Tool.Session is null ? null : SessionSends))?.Invoke(prepared[i].Parameters) ?? true)).ToArray();
+            .Where(i => prepared[i].Refusal is null && (Confirms(prepared[i]) || ((prepared[i].Tool.Asks ?? (prepared[i].Tool.Session is null ? null : SessionSends))?.Invoke(prepared[i].Parameters) ?? true))).ToArray();
         if (asked.Length > 0) {
-            bool?[] answers = await approve(asked.Select(i => new ToolApproval(prepared[i].Id, prepared[i].Tool.Name, prepared[i].Call.Arguments, Kind: prepared[i].Kind)).ToArray());
+            bool?[] answers = await approve(asked.Select(i => new ToolApproval(prepared[i].Id, prepared[i].Tool.Name, prepared[i].Arguments, Kind: prepared[i].Kind, Always: Confirms(prepared[i]))).ToArray());
             for (int i = 0; i < asked.Length; i++) {
                 allowed[asked[i]] = answers[i];
             }
@@ -835,20 +849,43 @@ internal static partial class Core {
             throw new JsonException($"The {tool.Name} tool arguments must be a JSON object.");
         }
 
+        //The user approves a call as its card shows it, and the card reads the arguments by their exact names, while the tools read them
+        //in any case. A name given twice, such as command and COMMAND, or one the tool does not take, could run what the card does not show:
+        //such a call is refused before it is put to the user. The others are shown and kept by the names of the tool's parameters.
+        Dictionary<string, string> names = ParameterNames(tool);
         Dictionary<string, string> parameters = new Dictionary<string, string>(tool.Defaults, StringComparer.OrdinalIgnoreCase);
+        JsonObject shown = new JsonObject();
+
+        PreparedTool Refused(string refusal) => new PreparedTool(Guid.NewGuid().ToString(), call, tool, parameters, refusal, null, call.Arguments);
+
         foreach (JsonProperty property in arguments.RootElement.EnumerateObject()) {
-            parameters[property.Name] = property.Value.ValueKind switch {
+            string value = property.Value.ValueKind switch {
                 JsonValueKind.String => property.Value.GetString(),
                 JsonValueKind.True   => "true",
                 JsonValueKind.False  => "false",
                 JsonValueKind.Number => property.Value.GetRawText(),
                 _ => throw new JsonException($"The {tool.Name} parameter '{property.Name}' must be a string, number, or boolean.")
             };
+
+            if (!names.TryGetValue(property.Name, out string name)) {
+                return Refused($"The {tool.Name} tool has no parameter named {property.Name}. Its parameters are {String.Join(", ", names.Values)}.");
+            }
+            if (shown.ContainsKey(name)) {
+                return Refused($"The {tool.Name} parameter {name} is given more than once. Give each parameter once.");
+            }
+
+            parameters[name] = value;
+            shown[name] = JsonNode.Parse(property.Value.GetRawText());
         }
 
         string refusal = tool.Prepare?.Invoke(ctx, parameters) ?? (tool.Session is null ? null : SessionCheck(ctx, tool.Session, parameters));
-        return new PreparedTool(Guid.NewGuid().ToString(), call, tool, parameters, refusal, tool.Kind?.Invoke(ctx, parameters));
+        return new PreparedTool(Guid.NewGuid().ToString(), call, tool, parameters, refusal, tool.Kind?.Invoke(ctx, parameters), shown.ToJsonString());
     }
+
+    //The names of a tool's parameters as the model is given them, by any case.
+    private static Dictionary<string, string> ParameterNames(Tool tool) =>
+        (JsonSerializer.SerializeToNode(tool.Parameters, jsonOptions)?["properties"] as JsonObject)?.Select(property => property.Key)
+            .ToDictionary(name => name, StringComparer.OrdinalIgnoreCase) ?? new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
 
     //Refusals and unanswered or denied calls are reported to the model, which can tell the user, like any other tool error.
     private static ToolResult RunTool(HttpListenerContext ctx, PreparedTool prepared, bool? allowed, ToolContext context) {
@@ -866,6 +903,6 @@ internal static partial class Core {
             : allowed == false ? JsonSerializer.Serialize(new { error = "The user denied this tool call.", denied = true })
             : Encoding.UTF8.GetString(output ?? Data.CODE_INVALID_ARGUMENT.Array);
 
-        return new ToolResult(prepared.Tool.Name, prepared.Call.Arguments, result, prepared.Id, screenshot, prepared.Kind);
+        return new ToolResult(prepared.Tool.Name, prepared.Arguments, result, prepared.Id, screenshot, prepared.Kind);
     }
 }

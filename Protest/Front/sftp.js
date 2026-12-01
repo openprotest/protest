@@ -377,6 +377,9 @@ class Sftp extends Window {
 			else if (json.action) {
 				await this.ActionMux(json);
 			}
+			else if (json.hostKey && !connected) {
+				Ssh.AcceptHostKey(this, json, ()=> this.Connect(target, connectionString));
+			}
 			else if (json.error && !connected) {
 				//login failed, let the user pick another method
 				this.ConfirmBox(json.error, true, "mono/error.svg")?.addEventListener("click", ()=> {

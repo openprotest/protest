@@ -489,6 +489,44 @@ public class AresDesktopTests {
         });
     }
 
+    //Opening a host's desktop with a vault credential sends it to the host: the call waits for the user in either mode,
+    //and without anyone to ask, it does not run. A device's desktop is opened at the device's address, as usual.
+    [Test]
+    public async Task OpeningAHostWithACredentialAlwaysWaitsForTheUser() {
+        byte[]? saved = File.Exists(Data.FILE_VAULT) ? File.ReadAllBytes(Data.FILE_VAULT) : null;
+        Directory.CreateDirectory(Path.GetDirectoryName(Data.FILE_VAULT)!);
+        Vault.PersistAll([new Vault.CredentialEntry { guid = Guid.NewGuid(), name = "Lab login", username = "admin", password = "s3cret" }]);
+
+        try {
+            using Devices devices = new Devices();
+            devices.Add("pc1", ("name", "pc-1"), ("ip", "10.0.0.7"), ("ports", "3389"));
+            SignIn(Auth.PopulateAccessPath(["ares:write", "rdp:write", "devices:read", "vault:read"]));
+
+            List<Ares.ToolApproval> asked = new List<Ares.ToolApproval>();
+            int notified = 0;
+            Task<bool?[]> Deny(Ares.ToolApproval[] approvals) {
+                asked.AddRange(approvals);
+                return Task.FromResult(approvals.Select(_ => (bool?)false).ToArray());
+            }
+            Task Notify(object value) { notified++; return Task.CompletedTask; }
+
+            object host = new { action = "open", host = "10.0.0.9", protocol = "rdp", credential = "Lab login" };
+            await ChatAsync("ollama", Deny, true, Notify, Call("ollama", host), ANSWER);
+            await ChatAsync("ollama", Deny, true, Notify, Call("ollama", new { action = "open", device = "pc-1", credential = "Lab login" }), ANSWER);
+            List<JsonDocument> unattended = await ChatAsync("ollama", null, true, Notify, Call("ollama", host), ANSWER);
+
+            Assert.Multiple(() => {
+                Assert.That(asked.Select(approval => approval.Always), Is.EqualTo(new[] { true, false }));
+                Assert.That(ToolResults(unattended[^1])[0], Does.Contain("the user can not be asked here"));
+                Assert.That(notified, Is.Zero, "no window opened");
+            });
+        }
+        finally {
+            if (saved is null) File.Delete(Data.FILE_VAULT);
+            else File.WriteAllBytes(Data.FILE_VAULT, saved);
+        }
+    }
+
     //The gateways log and record a window A.R.E.S. asked to open as A.R.E.S. on behalf of the user: one that names the request
     //of a call of the user's. Also once the call no longer waits for it, as when the window reconnects by itself.
     //A window the user opened, or connected again by hand, names none and is theirs.

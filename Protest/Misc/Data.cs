@@ -87,6 +87,7 @@ internal static class Data {
     public static readonly string FILE_RUSTDESK_SERVERS  = Path.Join(DIR_DATA, "rustdeskservers.json");
     public static readonly string FILE_VAULT             = Path.Join(DIR_DATA, "vault.json");
     public static readonly string FILE_VAULT_SSHKEYS     = Path.Join(DIR_DATA, "vaultsshkeys.json");
+    public static readonly string FILE_SSH_HOST_KEYS     = Path.Join(DIR_DATA, "sshhostkeys.json");
 
     public static readonly string FILE_CONFIG            = Path.Join(DIR_BASE, "protest.cfg");
 

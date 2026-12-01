@@ -111,7 +111,7 @@ internal class Sftp {
 
             using SftpClient sftp = new SftpClient(new ConnectionInfo(host, port, username, authMethods));
             connecting = true;
-            sftp.Connect();
+            SshHostKeys.Connect(sftp, host, port, origin);
 
             //the control connection is authenticated now - drop the resolved secret rather than holding it in
             //memory for the rest of this (potentially long-lived) session; reconnects reload it from the vault
@@ -157,6 +157,12 @@ internal class Sftp {
             }
 
             sftp.Disconnect();
+        }
+        catch (HostKeyChangedException ex) { //the window offers to accept the new key
+            failure = $"the host key changed, from {ex.Trusted.Type} SHA256:{ex.Trusted.Fingerprint} to {ex.Type} SHA256:{ex.Fingerprint}";
+            await WebSocketHelper.WsWriteText(ws, ex.ToJson());
+            await ws.CloseAsync(WebSocketCloseStatus.NormalClosure, String.Empty, CancellationToken.None);
+            return;
         }
         catch (SshAuthenticationException ex) {
             failure = ex.Message;
@@ -232,7 +238,7 @@ internal class Sftp {
             authMethods ??= CredentialResolver.FromPassword(reconnectUsername, reconnectPassword);
 
             using SftpClient sftp = new SftpClient(new ConnectionInfo(host, port, reconnectUsername, authMethods));
-            sftp.Connect();
+            SshHostKeys.Connect(sftp, host, port, origin);
 
             SftpFileAttributes attributes = sftp.GetAttributes(token.path);
             ctx.Response.ContentLength64 = attributes.Size;
@@ -307,7 +313,7 @@ internal class Sftp {
             authMethods ??= CredentialResolver.FromPassword(reconnectUsername, reconnectPassword);
 
             using SftpClient sftp = new SftpClient(new ConnectionInfo(host, port, reconnectUsername, authMethods));
-            sftp.Connect();
+            SshHostKeys.Connect(sftp, host, port, origin);
 
             Action<int> callback = async value => {
                 await WebSocketHelper.WsWriteText(token.ws, $"{{\"action\":\"upload-status\",\"dir\":\"{directory}\",\"name\":\"{name}\",\"progress\":{value}}}");

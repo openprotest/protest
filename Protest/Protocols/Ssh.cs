@@ -190,7 +190,7 @@ internal static partial class Ssh {
 
             using SshClient ssh = new SshClient(new ConnectionInfo(host, port, username, authMethods));
             connecting = true;
-            ssh.Connect();
+            SshHostKeys.Connect(ssh, host, port, origin);
 
             Logger.Action(origin, "Remote-access", $"Establish SSH connection to {username}@{host}:{port}");
             established = true;
@@ -223,6 +223,12 @@ internal static partial class Ssh {
                 recording?.MarkInteracted();
                 shellStream.Write(Encoding.UTF8.GetString(buff, 0, receiveResult.Count));
             }
+        }
+        catch (HostKeyChangedException ex) { //the window offers to accept the new key
+            failure = $"the host key changed, from {ex.Trusted.Type} SHA256:{ex.Trusted.Fingerprint} to {ex.Type} SHA256:{ex.Fingerprint}";
+            await WebSocketHelper.WsWriteText(ws, ex.ToJson());
+            await ws.CloseAsync(WebSocketCloseStatus.NormalClosure, String.Empty, CancellationToken.None);
+            return;
         }
         catch (SshAuthenticationException ex) {
             failure = ex.Message;

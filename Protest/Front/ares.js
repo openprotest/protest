@@ -655,10 +655,11 @@ class Ares extends Window {
 		new DesktopWindow(args).SetAresControl(true);
 	}
 
-	//autonomous also answers the calls that wait, of a response that began supervised, but not whether to keep going, which asks in either mode
+	//autonomous also answers the calls that wait, of a response that began supervised, but not whether to keep going,
+	//nor a call that sends a vault credential to a host outside the devices database, which ask in either mode
 	ApprovePending() {
 		for (const approval of this.pendingResponse?.approvals ?? []) {
-			if ((approval.allowed === null || approval.allowed === undefined) && approval.name !== "keep_going") {
+			if ((approval.allowed === null || approval.allowed === undefined) && approval.name !== "keep_going" && approval.always !== true) {
 				this.AnswerApproval(approval.id, true);
 			}
 		}
@@ -1478,7 +1479,19 @@ class Ares extends Window {
 			box.appendChild(button);
 		}
 
-		entry.append(Ares.CreateToolCard(doc, {name:approval.name, arguments:approval.arguments, result:null, kind:approval.kind}), box);
+		const card = Ares.CreateToolCard(doc, {name:approval.name, arguments:approval.arguments, result:null, kind:approval.kind});
+
+		//a call that sends a vault credential to a host outside the devices database says which and where, on a line that wraps,
+		//as the one-line header may cut it short. It is asked in either mode
+		if (approval.always === true) {
+			const args = Ares.ParseToolJson(approval.arguments) ?? {};
+			const body = doc.createElement("div");
+			body.className = "ares-tool-body";
+			body.appendChild(Ares.CreateToolNote(doc, `Sends the vault credential ${args.credential ?? ""} to ${args.host ?? "a host"}, which is not in the devices database. Asked even when autonomous.`, "ares-tool-caution"));
+			card.appendChild(body);
+		}
+
+		entry.append(card, box);
 		return entry;
 	}
 
@@ -1933,7 +1946,7 @@ class Ares extends Window {
 				}
 				else if (event.type === "approval" && request.accepted && typeof event.id === "string" && typeof event.name === "string" && typeof event.arguments === "string") {
 					const kind = typeof event.kind === "string" ? event.kind : undefined;
-					request.approvals = [...request.approvals, {id:event.id, name:event.name, arguments:event.arguments, allowed:null, kind}];
+					request.approvals = [...request.approvals, {id:event.id, name:event.name, arguments:event.arguments, allowed:null, kind, always:event.always === true}];
 					if (IsVisible() && renderFrame === null) renderFrame = requestAnimationFrame(RenderReply);
 					this.UpdateHistoryControls();
 				}
@@ -2755,7 +2768,7 @@ class Ares extends Window {
 	static DesktopTarget(args, result = null) {
 		const at = args.x !== undefined && args.y !== undefined ? ` at ${args.x}, ${args.y}` : "";
 		const what = {
-			open         : `Open ${args.device ?? args.host ?? ""}`,
+			open         : `Open ${args.device ?? args.host ?? ""}${args.credential ? ` with credential ${args.credential}` : ""}`,
 			move         : `Move${at}`,
 			left_click   : `Click${at}`,
 			double_click : `Double-click${at}`,
@@ -2783,7 +2796,9 @@ class Ares extends Window {
 	static RemoteTarget(args, session) {
 		const what = !session ? `$ ${args.command ?? ""}`
 			: args.input ? `$ ${args.input}` : args.interrupt ? "Ctrl+C" : args.close ? "Close" : args.session ? "Read output" : "Open";
-		return [args.device || args.host || args.port, what].filter(Boolean).join(" \u00b7 ");
+		//the vault credential it logs in with, in place of the device's saved login. A call to an open session logs in with nothing
+		const credential = args.credential && !args.session ? `credential ${args.credential}` : null;
+		return [args.device || args.host || args.port, credential, what].filter(Boolean).join(" \u00b7 ");
 	}
 
 	//The output as the terminal showed it. An open session can be taken over in its window, where A.R.E.S. keeps using it too, or closed

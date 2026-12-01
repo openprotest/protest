@@ -315,6 +315,9 @@ class Ssh extends PtyHost {
 				this.content.focus();
 				if (json.sessionRecording === true) this.ShowToast("This session is being recorded");
 			}
+			else if (json.hostKey) {
+				setTimeout(()=> Ssh.AcceptHostKey(this, json, ()=> this.Connect(target, connectionString)), 200);
+			}
 			else if (json.error) {
 				setTimeout(()=> {
 					this.ConfirmBox(json.error, true, "mono/error.svg").addEventListener("click", ()=> {
@@ -323,5 +326,24 @@ class Ssh extends PtyHost {
 				}, 200);
 			}
 		};
+	}
+
+	//A server whose host key changed is refused before Pro-test logs in. The user can accept the key it presented, the one the message
+	//shows, and connect again. The SFTP window does the same.
+	static AcceptHostKey(win, json, Reconnect) {
+		const key = json.hostKey;
+		win.ConfirmBox(`${json.error}\n\nAccept the new key and connect again?`, false, "mono/warning.svg")?.addEventListener("click", async ()=> {
+			try {
+				const query = new URLSearchParams({host:key.host, port:key.port, type:key.type, fingerprint:key.fingerprint});
+				const response = await fetch(`ssh/hostkey/accept?${query}`, {method:"POST"});
+				if (response.status !== 200) LOADER.HttpErrorHandler(response.status);
+				const result = await response.json();
+				if (result.error) throw new Error(result.error);
+				Reconnect();
+			}
+			catch (ex) {
+				setTimeout(()=> win.ConfirmBox(ex.message ?? String(ex), true, "mono/error.svg"), 200);
+			}
+		});
 	}
 }

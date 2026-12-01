@@ -18,7 +18,7 @@ internal static partial class Ssh {
 
         using SshClient ssh = new SshClient(Connection(host, port, username, methods));
         try {
-            ssh.Connect();
+            SshHostKeys.Connect(ssh, host, port, origin);
         }
         catch (Exception ex) {
             RemoteSession.LogFailure(origin, target, ex);
@@ -66,7 +66,7 @@ internal static partial class Ssh {
         SshClient ssh = new SshClient(Connection(host, port, username, methods));
         ShellStream shell;
         try {
-            ssh.Connect();
+            SshHostKeys.Connect(ssh, host, port, RemoteSession.AresOrigin(owner));
             shell = ssh.CreateShellStream("xterm", Terminal.DEFAULT_COLS, Terminal.DEFAULT_ROWS, 800, 600, 4096);
         }
         catch (Exception ex) {

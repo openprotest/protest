@@ -243,7 +243,7 @@ public class AresStreamingTests {
     }
 
     //Through the chat and approval routes: supervised, the stream asks before the tool runs and the user's answer decides.
-    //Autonomous, the same request runs the tool without asking.
+    //Autonomous, the same request runs the tool without asking, but a call that sends a vault credential to a host still asks.
     [Test]
     [NonParallelizable]
     public async Task SupervisedChatWaitsForTheUsersAnswer() {
@@ -267,11 +267,18 @@ public class AresStreamingTests {
                     : [];
                 JsonElement last = payload.RootElement.GetProperty("messages").EnumerateArray().Last();
 
+                //asked about SSH: load the remote access tools, then log in to a host with a vault credential
+                bool ssh = payload.RootElement.GetProperty("messages").EnumerateArray().Any(message => message.GetProperty("role").GetString() == "user"
+                    && message.TryGetProperty("content", out JsonElement content) && content.ValueKind == JsonValueKind.String && content.GetString()!.Contains("SSH"));
+                (string tool, string gateway, object arguments) = ssh
+                    ? ("ssh_command", "load_remote_access", (object)new { host = "127.0.0.1:1", credential = "Lab login", command = "uptime" })
+                    : ("mac_lookup", "load_network", new { query = "00:1A:2B:3C:4D:5E" });
+
                 string line = last.GetProperty("role").GetString() == "tool"
                     ? JsonSerializer.Serialize(new { message = new { role = "assistant", content = $"Result: {last.GetProperty("content").GetString()}" }, done = true })
                     : JsonSerializer.Serialize(new { message = new { role = "assistant", content = "", tool_calls = new[] { new { function = new {
-                        name = tools.Contains("mac_lookup") ? "mac_lookup" : "load_network",
-                        arguments = tools.Contains("mac_lookup") ? (object)new { query = "00:1A:2B:3C:4D:5E" } : new { } } } } }, done = true });
+                        name = tools.Contains(tool) ? tool : gateway,
+                        arguments = tools.Contains(tool) ? arguments : new { } } } } }, done = true });
 
                 context.Response.ContentType = "application/x-ndjson";
                 await context.Response.OutputStream.WriteAsync(Encoding.UTF8.GetBytes(line + "\n"));
@@ -288,7 +295,11 @@ public class AresStreamingTests {
         string revision = Convert.ToHexString(SHA256.HashData(agent));
         string sessionId = Guid.NewGuid().ToString();
         string owner = $"approval-test-{id}";
-        string[] permissions = ["ares:write", "network utilities:write"];
+        string[] permissions = ["ares:write", "network utilities:write", "secure shell:write", "vault:read"];
+
+        byte[]? savedVault = File.Exists(Data.FILE_VAULT) ? File.ReadAllBytes(Data.FILE_VAULT) : null;
+        Directory.CreateDirectory(Path.GetDirectoryName(Data.FILE_VAULT)!);
+        Vault.PersistAll([new Vault.CredentialEntry { guid = Guid.NewGuid(), name = "Lab login", username = "admin", password = "s3cret" }]);
         Auth.sessions[sessionId] = new Auth.Session {
             access = new Auth.AccessControl { username = owner, authorization = permissions, accessPath = Auth.PopulateAccessPath(permissions) },
             ip = IPAddress.Loopback,
@@ -310,11 +321,11 @@ public class AresStreamingTests {
             return request;
         }
 
-        async Task<(StreamReader reader, string conversationId, string requestId)> Chat(bool autonomous) {
+        async Task<(StreamReader reader, string conversationId, string requestId)> Chat(bool autonomous, string text = "Look up 00:1A:2B:3C:4D:5E") {
             string conversationId = Guid.NewGuid().ToString(), requestId = Guid.NewGuid().ToString();
             conversations.Add(conversationId);
             HttpRequestMessage request = Request(HttpMethod.Post, $"ares/chat?id={id}");
-            request.Content = new StringContent(JsonSerializer.Serialize(new { model = "selected", revision, conversationId, requestId, text = "Look up 00:1A:2B:3C:4D:5E", autonomous }));
+            request.Content = new StringContent(JsonSerializer.Serialize(new { model = "selected", revision, conversationId, requestId, text, autonomous }));
             HttpResponseMessage response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead).WaitAsync(TimeSpan.FromSeconds(10));
             return (new StreamReader(await response.Content.ReadAsStreamAsync()), conversationId, requestId);
         }
@@ -356,12 +367,41 @@ public class AresStreamingTests {
             });
             Assert.That((await Next(autonomous)).GetProperty("type").GetString(), Is.EqualTo("delta"));
             Assert.That((await Next(autonomous)).GetProperty("type").GetString(), Is.EqualTo("done"));
+
+            //a vault credential sent to a host waits for the user even in autonomous mode, and switching to it again does not answer it
+            (StreamReader credential, string sshConversation, string sshRequest) = await Chat(true, "Check the uptime over SSH");
+            Assert.That((await Next(credential)).GetProperty("type").GetString(), Is.EqualTo("accepted"));
+            JsonElement asked = await Next(credential);
+            string sshCall = asked.GetProperty("id").GetString()!;
+
+            using (HttpResponseMessage mode = await client.SendAsync(Request(HttpMethod.Post, $"ares/history/mode?id={sshConversation}&autonomous=true"))) {
+                Assert.That(mode.StatusCode, Is.EqualTo(HttpStatusCode.OK));
+            }
+
+            Assert.Multiple(() => {
+                Assert.That(asked.GetProperty("type").GetString(), Is.EqualTo("approval"));
+                Assert.That(asked.GetProperty("name").GetString(), Is.EqualTo("ssh_command"));
+                Assert.That(asked.GetProperty("always").GetBoolean(), Is.True);
+                Assert.That(asked.GetProperty("arguments").GetString(), Does.Contain("\"credential\":\"Lab login\""));
+                Assert.That(Ares.history.GetState(owner, sshConversation).Pending.Approvals.Single().Allowed, Is.Null, "still waits");
+            });
+
+            using (HttpResponseMessage answered = await client.SendAsync(Request(HttpMethod.Post, $"ares/history/approve?id={sshConversation}&requestId={sshRequest}&call={sshCall}&allow=false"))) {
+                Assert.That(JsonDocument.Parse(await answered.Content.ReadAsStringAsync()).RootElement.GetProperty("answered").GetBoolean(), Is.True);
+            }
+
+            JsonElement refused = await Next(credential);
+            Assert.That(refused.GetProperty("result").GetString(), Does.Contain("\"denied\":true"));
+            Assert.That((await Next(credential)).GetProperty("type").GetString(), Is.EqualTo("delta"));
+            Assert.That((await Next(credential)).GetProperty("type").GetString(), Is.EqualTo("done"));
         }
         finally {
             listener.Stop();
             provider.Stop();
             Auth.sessions.TryRemove(sessionId, out _);
             File.Delete(agentPath);
+            if (savedVault is null) File.Delete(Data.FILE_VAULT);
+            else File.WriteAllBytes(Data.FILE_VAULT, savedVault);
             foreach (string conversationId in conversations) {
                 if (!Ares.history.IsActive(owner, conversationId)) Ares.history.Delete(owner, conversationId);
             }

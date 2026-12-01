@@ -132,6 +132,7 @@ internal static class Router {
 
         ["/sftp/download"]                       = new Route((ctx, username) => new(Protocols.Sftp.DownloadFileHandler(ctx, username))),
         ["/sftp/upload"]                         = new Route((ctx, username) => new(Protocols.Sftp.UploadFileHandler(ctx, username)), "POST"),
+        ["/ssh/hostkey/accept"]                  = new Route((ctx, username) => new(Protocols.SshHostKeys.AcceptHandler(ctx, username)), "POST"),
 
         ["/wmi/query"]                           = new Route((ctx, username) => new(OperatingSystem.IsWindows() ? Protocols.Wmi.Query(ctx) : null)),
         ["/wmi/killprocess"]                     = new Route((ctx, username) => new(OperatingSystem.IsWindows() ? Protocols.Wmi.WmiKillProcess(ctx) : null), "POST"),
