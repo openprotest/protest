@@ -6,6 +6,7 @@ using System.Net;
 using System.Net.WebSockets;
 using System.Runtime.CompilerServices;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
 using Protest.Http;
@@ -194,17 +195,20 @@ internal static partial class Core {
     private static bool DesktopSends(Dictionary<string, string> parameters) => DesktopAction(parameters) != "screenshot";
 
     //Opening a host's desktop with a vault credential sends it to the host, as the shells do: it waits for the user in either mode.
-    private static bool DesktopSendsCredential(Dictionary<string, string> parameters) =>
-        DesktopAction(parameters) == "open" &&
-        !String.IsNullOrWhiteSpace(parameters.GetValueOrDefault("credential")) &&
-        !String.IsNullOrWhiteSpace(parameters.GetValueOrDefault("host")) &&
-        String.IsNullOrWhiteSpace(parameters.GetValueOrDefault("device"));
+    private static string DesktopSendsCredential(Dictionary<string, string> parameters) {
+        string credential = parameters.GetValueOrDefault("credential")?.Trim();
+        string host = parameters.GetValueOrDefault("host")?.Trim();
+        return DesktopAction(parameters) != "open" || String.IsNullOrEmpty(credential) || String.IsNullOrEmpty(host)
+            || !String.IsNullOrWhiteSpace(parameters.GetValueOrDefault("device"))
+            ? null
+            : $"Sends the vault credential {credential} to {host}, which is not in the devices database.";
+    }
 
     private static string DesktopAction(Dictionary<string, string> parameters) =>
         parameters.GetValueOrDefault("action")?.Trim().ToLowerInvariant() is { Length: > 0 } action ? action : "screenshot";
 
     //Each request, the tool lists the open desktops, as earlier requests reach the model as text, without tool results.
-    //The points a model gives follow the scale the user set for it.
+    //The points a model gives follow the scale of its kind of model, see PointsInThousandths.
     private static Tool DescribeDesktop(Tool tool, HttpListenerContext ctx, bool thousandths) {
         RemoteDesktop.Session[] open = Desktops(ctx);
         return tool with {
@@ -444,8 +448,15 @@ internal static partial class Core {
     private static bool ReadCoordinate(Dictionary<string, string> parameters, string name, out double value) =>
         Double.TryParse(parameters.GetValueOrDefault(name), NumberStyles.Float, CultureInfo.InvariantCulture, out value) && Double.IsFinite(value);
 
-    //A point as the model gives it, by the scale the user set for it.
+    //A point as the model gives it, by the scale of its kind of model.
     private static string Unit(bool thousandths) => thousandths ? "thousandths of the newest screenshot's width and height, 0 to 1000" : "pixels of the newest screenshot";
+
+    //How a model gives a point on a screenshot. Most give its pixels. Gemini, and Qwen's vision models since Qwen3-VL, are trained to give
+    //thousandths of its width and height, 0 to 1000, whatever its size. Qwen2.5-VL gives pixels.
+    internal static bool PointsInThousandths(string type, string model) => type == "google" || ThousandthsModelPattern().IsMatch(model ?? String.Empty);
+
+    [GeneratedRegex(@"gemini|qwen(?:[3-9]|\d{2})", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex ThousandthsModelPattern();
 
     private static object DesktopParameters(bool thousandths) => new {
         type = "object",

@@ -295,14 +295,14 @@ internal static partial class Core {
     //A vault credential logs in to a device at the address the devices database has for it. Given with a host instead, it goes to whatever
     //answers there, which could collect it: a host named in a log or on a screen the model read, for example. Such a call shows the user
     //the credential and waits for them even when the conversation runs tools without asking. A call to an open session opens nothing.
-    private static bool SendsCredentialToHost(Dictionary<string, string> parameters) =>
-        !String.IsNullOrWhiteSpace(parameters.GetValueOrDefault("credential")) &&
-        !String.IsNullOrWhiteSpace(parameters.GetValueOrDefault("host")) &&
-        String.IsNullOrWhiteSpace(parameters.GetValueOrDefault("device")) &&
-        String.IsNullOrWhiteSpace(parameters.GetValueOrDefault("session"));
-
-    //What a call that sends a vault credential to a host returns when no one can be asked.
-    private const string UNCONFIRMED = "This call sends a vault credential to a host outside the devices database, which only runs once the user allows it, and the user can not be asked here.";
+    private static string SendsCredentialToHost(Dictionary<string, string> parameters) {
+        string credential = parameters.GetValueOrDefault("credential")?.Trim();
+        string host = parameters.GetValueOrDefault("host")?.Trim();
+        return String.IsNullOrEmpty(credential) || String.IsNullOrEmpty(host)
+            || !String.IsNullOrWhiteSpace(parameters.GetValueOrDefault("device")) || !String.IsNullOrWhiteSpace(parameters.GetValueOrDefault("session"))
+            ? null
+            : $"Sends the vault credential {credential} to {host}, which is not in the devices database.";
+    }
 
     private static AuthenticationMethod[] SshMethods(Login login) {
         if (login.Methods is not null) return login.Methods;
@@ -373,6 +373,21 @@ internal static partial class Core {
         if (!WinRM.IsValidHost(host)) throw new InvalidOperationException("Give a valid hostname or IP address, or a device.");
         return host;
     }
+
+    //WMI and the remote shell log in with the Windows account Pro-test runs as. To a host that is not a device's address, such as one named
+    //in a log or on a screen the model read, that login goes to whatever answers there, which could relay it to log in elsewhere as Pro-test:
+    //such a call waits for the user even when the conversation runs tools without asking.
+    private static string SendsServerLoginToHost(string host) {
+        host = host?.Trim();
+        return String.IsNullOrEmpty(host) || IsDeviceAddress(host) ? null
+            : $"Logs in to {host} with the Windows account Pro-test runs as, and {host} is not a device's address in the devices database.";
+    }
+
+    //A device names its own address, and a call to an open session opens nothing.
+    private static string WinRmSendsServerLogin(Dictionary<string, string> parameters) =>
+        String.IsNullOrWhiteSpace(parameters.GetValueOrDefault("device")) && String.IsNullOrWhiteSpace(parameters.GetValueOrDefault("session"))
+            ? SendsServerLoginToHost(parameters.GetValueOrDefault("host"))
+            : null;
 
     private const string WINDOWS_ONLY = "The remote shell is available on Windows servers only.";
 

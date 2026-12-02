@@ -10,7 +10,7 @@ using Protest.Http;
 namespace Protest.Ares;
 
 internal static partial class Core {
-    private const int MAX_TOOL_CALLS_PER_ROUND = 4;
+    internal const int MAX_TOOL_CALLS_PER_ROUND = 8;
     internal const int MAX_TOOL_ROUNDS = 16; //rounds that run tools, after which a response asks the user to keep going; loading a group takes none
     internal const string KEEP_GOING = "keep_going"; //the question's name, on its card and in the history
 
@@ -22,8 +22,10 @@ internal static partial class Core {
     private sealed record ToolCall(string Id, string Name, string Arguments);
     //A screenshot goes to the model and the card it shows on, not to the history. Kind is what the call acted on, for its card, see Tool.
     internal sealed record ToolResult(string Name, string Arguments, string Result, string Id = null, [property: JsonIgnore] Frame Screenshot = null, string Kind = null);
-    //Allowed is null until the user answers. Always is a call that waits for the user even when the conversation runs tools without asking.
-    internal sealed record ToolApproval(string Id, string Name, string Arguments, bool? Allowed = null, string Kind = null, bool Always = false);
+    //Allowed is null until the user answers. Always is a call that waits for the user even when the conversation runs tools without asking,
+    //and Reason says why, on its card. Credential is one that sends a credential, or the login Pro-test runs as, to a host outside the devices
+    //database: it waits for the user even once they allowed the rest of the response.
+    internal sealed record ToolApproval(string Id, string Name, string Arguments, bool? Allowed = null, string Kind = null, bool Always = false, string Reason = null, bool Credential = false);
     private sealed record ProviderReply(string Text, List<ToolCall> Calls, object AssistantContent = null, string Thinking = null);
 
     private sealed class ToolCallBuilder {
@@ -49,7 +51,9 @@ internal static partial class Core {
                 Properties[property.Name] = property.Value.Clone();
             }
 
-            if (Type is "text" or "thinking") Content.Append(GetString(block, Type));
+            if (Type is "text" or "thinking") {
+                Content.Append(GetString(block, Type));
+            }
         }
 
         public string Arguments => Content.Length > 0 ? Content.ToString()
@@ -76,7 +80,9 @@ internal static partial class Core {
 
     //Reads complete tool calls from an OpenAI-compatible or Ollama message.
     private static ToolCall[] ReadToolCalls(JsonElement message) {
-        if (!message.TryGetProperty("tool_calls", out JsonElement toolCalls) || toolCalls.ValueKind != JsonValueKind.Array) return [];
+        if (!message.TryGetProperty("tool_calls", out JsonElement toolCalls) || toolCalls.ValueKind != JsonValueKind.Array) {
+            return [];
+        }
 
         return toolCalls.EnumerateArray().Select(toolCall => {
             JsonElement function = toolCall.GetProperty("function");
@@ -144,12 +150,15 @@ internal static partial class Core {
     //whose result comes with a screenshot, and which can tell the user's A.R.E.S. window something. Such a tool is offered only to models
     //that see. Brief says what a tool does in its group's loader, when its name does not say enough for a model to load the group.
     //Kind tells what a call acts on, such as a remote desktop's protocol, which names its card for the user, from before it is asked
-    //to after it ran. Null when it is not known. Confirms tells whether a call waits for the user even when the conversation runs tools
-    //without asking, such as one that sends a vault credential to a host outside the devices database.
+    //to after it ran. Null when it is not known. Confirms tells why a call waits for the user even when the conversation runs tools
+    //without asking, such as one that sends a vault credential to a host outside the devices database, or returns null when it does not.
+    //Exposes is a tool whose result can hold outside content, which anyone could have written: a log, a page, a device's answer or a screen.
+    //Local is a tool that only reads Pro-test's own records, or what the domain says of a user in them, and changes nothing: outside content
+    //can not steer it into acting.
     private sealed record Tool(string Name, string Group, string Path, string Description, object Parameters, Dictionary<string, string> Defaults, Func<HttpListenerContext, Dictionary<string, string>, byte[]> Handler,
         Func<HttpListenerContext, Dictionary<string, string>, string> Prepare = null, Func<Dictionary<string, string>, bool> Asks = null, string Session = null,
         string[] Paths = null, Func<HttpListenerContext, Dictionary<string, string>, ToolContext, (byte[] Result, Frame Screenshot)> Screen = null, string Brief = null,
-        Func<HttpListenerContext, Dictionary<string, string>, string> Kind = null, Func<Dictionary<string, string>, bool> Confirms = null);
+        Func<HttpListenerContext, Dictionary<string, string>, string> Kind = null, Func<Dictionary<string, string>, string> Confirms = null, bool Exposes = true, bool Local = false);
 
     private static readonly Tool[] tools = [
         new Tool(
@@ -203,7 +212,8 @@ internal static partial class Core {
             Defaults    : new Dictionary<string, string> {
                 ["timeout"] = "1000"
             },
-            Handler     : (_, parameters) => Protocols.Icmp.BulkPing(parameters)
+            Handler     : (_, parameters) => Protocols.Icmp.BulkPing(parameters),
+            Exposes     : false
         ),
 
         new Tool(
@@ -219,7 +229,8 @@ internal static partial class Core {
                 required = new[] { "query" }
             },
             Defaults    : new Dictionary<string, string>(),
-            Handler     : (_, parameters) => Protocols.Icmp.ArpPing(parameters)
+            Handler     : (_, parameters) => Protocols.Icmp.ArpPing(parameters),
+            Exposes     : false
         ),
 
         new Tool(
@@ -281,7 +292,8 @@ internal static partial class Core {
                 ["to"]      = "1023",
                 ["timeout"] = "2000"
             },
-            Handler     : (_, parameters) => Protest.Tools.PortScan.Scan(parameters)
+            Handler     : (_, parameters) => Protest.Tools.PortScan.Scan(parameters),
+            Exposes     : false
         ),
 
         new Tool(
@@ -297,7 +309,9 @@ internal static partial class Core {
                 required = new[] { "query" }
             },
             Defaults    : new Dictionary<string, string>(),
-            Handler     : (_, parameters) => Protest.Tools.MacLookup.Lookup(parameters)
+            Handler     : (_, parameters) => Protest.Tools.MacLookup.Lookup(parameters),
+            Exposes     : false,
+            Local       : true
         ),
 
         new Tool(
@@ -316,7 +330,8 @@ internal static partial class Core {
                 ["server"]  = "time.nist.gov",
                 ["timeout"] = "3000"
             },
-            Handler     : (_, parameters) => WithoutRawPackets(Protocols.Ntp.Request(parameters))
+            Handler     : (_, parameters) => WithoutRawPackets(Protocols.Ntp.Request(parameters)),
+            Exposes     : false
         ),
 
         new Tool(
@@ -330,7 +345,8 @@ internal static partial class Core {
                 ["timeout"] = "5000"
             },
             Handler     : (_, parameters) => PollSnmp(parameters, Protocols.Snmp.Polling.SnmpOperation.Get),
-            Prepare     : PrepareSnmp
+            Prepare     : PrepareSnmp,
+            Confirms    : SendsProfileToHost
         ),
 
         new Tool(
@@ -344,7 +360,8 @@ internal static partial class Core {
                 ["timeout"] = "5000"
             },
             Handler     : (_, parameters) => PollSnmp(parameters, Protocols.Snmp.Polling.SnmpOperation.Walk),
-            Prepare     : PrepareSnmp
+            Prepare     : PrepareSnmp,
+            Confirms    : SendsProfileToHost
         ),
 
         new Tool(
@@ -356,7 +373,8 @@ internal static partial class Core {
             Defaults    : new Dictionary<string, string> {
                 ["limit"] = DEFAULT_LOG_ENTRIES.ToString()
             },
-            Handler     : (ctx, parameters) => ReadLog(ctx, parameters, Data.DIR_SNMP_TRAPS, Protocols.Snmp.Traps.ListEntries, Enum.GetNames<Protocols.Snmp.Traps.Severity>(), 8, ReadTrapFields)
+            Handler     : (ctx, parameters) => ReadLog(ctx, parameters, Data.DIR_SNMP_TRAPS, Protocols.Snmp.Traps.ListEntries, Enum.GetNames<Protocols.Snmp.Traps.Severity>(), 8, ReadTrapFields),
+            Local       : true
         ),
 
         new Tool(
@@ -369,7 +387,8 @@ internal static partial class Core {
                 ["limit"]    = DEFAULT_LOG_ENTRIES.ToString(),
                 ["severity"] = "emergency,alert,critical,error,warning"
             },
-            Handler     : (ctx, parameters) => ReadLog(ctx, parameters, Data.DIR_SYSLOG, Protocols.Syslog.ListEntries, Enum.GetNames<Protocols.Syslog.Severity>(), 8, ReadSyslogFields)
+            Handler     : (ctx, parameters) => ReadLog(ctx, parameters, Data.DIR_SYSLOG, Protocols.Syslog.ListEntries, Enum.GetNames<Protocols.Syslog.Severity>(), 8, ReadSyslogFields),
+            Local       : true
         ),
 
         new Tool(
@@ -381,7 +400,8 @@ internal static partial class Core {
             Defaults    : new Dictionary<string, string> {
                 ["limit"] = DEFAULT_LOG_ENTRIES.ToString()
             },
-            Handler     : (ctx, parameters) => ReadLog(ctx, parameters, Data.DIR_WIN_EVENTS, Protocols.WinEvents.ListEntries, Enum.GetNames<Protocols.WinEvents.Severity>(), 6, ReadEventFields)
+            Handler     : (ctx, parameters) => ReadLog(ctx, parameters, Data.DIR_WIN_EVENTS, Protocols.WinEvents.ListEntries, Enum.GetNames<Protocols.WinEvents.Severity>(), 6, ReadEventFields),
+            Local       : true
         ),
 
         new Tool(
@@ -393,7 +413,8 @@ internal static partial class Core {
             Defaults    : new Dictionary<string, string> {
                 ["limit"] = DEFAULT_DATABASE_ENTRIES.ToString()
             },
-            Handler     : (ctx, parameters) => SearchDatabase(ctx, DatabaseInstances.devices, parameters)
+            Handler     : (ctx, parameters) => SearchDatabase(ctx, DatabaseInstances.devices, parameters),
+            Local       : true
         ),
 
         new Tool(
@@ -405,7 +426,8 @@ internal static partial class Core {
             Defaults    : new Dictionary<string, string> {
                 ["limit"] = DEFAULT_DATABASE_ENTRIES.ToString()
             },
-            Handler     : (ctx, parameters) => SearchDatabase(ctx, DatabaseInstances.users, parameters)
+            Handler     : (ctx, parameters) => SearchDatabase(ctx, DatabaseInstances.users, parameters),
+            Local       : true
         ),
 
         new Tool(
@@ -415,7 +437,8 @@ internal static partial class Core {
             Description : $"A device's monitoring history from Pro-test's Lifeline, which samples every {Protest.Tasks.Lifeline.intervalHours} hours: ping replies and round trip, CPU, memory, disk space and disk activity of Windows devices, and the counters of printers and switches. Returns summaries over the days asked: the latest values, averages and peaks, how fast each disk fills and the days until it is full. Use it for what happened over time, such as a slow server or a filling disk; for the state right now, use a network tool or a WMI query.",
             Parameters  : HistoryParameters,
             Defaults    : new Dictionary<string, string>(),
-            Handler     : DeviceHistory
+            Handler     : DeviceHistory,
+            Local       : true
         ),
 
         new Tool(
@@ -425,7 +448,8 @@ internal static partial class Core {
             Description : "Pro-test's watchdog monitors, which check hosts, ports, DNS records, websites and certificates every few minutes: each one's status now, and its uptime and outages over the days asked.",
             Parameters  : WatchdogParameters,
             Defaults    : new Dictionary<string, string>(),
-            Handler     : WatchdogStatus
+            Handler     : WatchdogStatus,
+            Local       : true
         ),
 
         new Tool(
@@ -448,7 +472,8 @@ internal static partial class Core {
             Parameters  : ChangeParameters,
             Defaults    : new Dictionary<string, string>(),
             Handler     : ChangeHistory,
-            Prepare     : PrepareChanges
+            Prepare     : PrepareChanges,
+            Local       : true
         ),
 
         new Tool(
@@ -465,7 +490,8 @@ internal static partial class Core {
             },
             Defaults    : new Dictionary<string, string>(),
             Handler     : WakeDevice,
-            Prepare     : PrepareWake
+            Prepare     : PrepareWake,
+            Exposes     : false
         ),
 
         new Tool(
@@ -586,7 +612,8 @@ internal static partial class Core {
                 Description : $"Run one PowerShell command on a Windows host through the remote shell (WinRM), as the account Pro-test runs as, and return its output and an exit code: 0, or 1 when it failed. Use it only for a single action, such as restarting a service or the host. To troubleshoot or investigate, or for more than one command, use winrm_session. {RUNS_TO_END} Leave the timeout out unless the user asks. {Reuse("winrm_session")}",
                 Parameters  : RemoteParameters(WinRmTarget, CommandProperty(TIME_LIMIT), ["command"]),
                 Defaults    : new Dictionary<string, string>(),
-                Handler     : RunWinRmCommand
+                Handler     : RunWinRmCommand,
+                Confirms    : WinRmSendsServerLogin
             ),
 
             new Tool(
@@ -597,7 +624,8 @@ internal static partial class Core {
                 Parameters  : RemoteParameters(WinRmTarget, SessionProperties),
                 Defaults    : new Dictionary<string, string>(),
                 Handler     : UseWinRmSession,
-                Session     : "winrm"
+                Session     : "winrm",
+                Confirms    : WinRmSendsServerLogin
             ),
 
             new Tool(
@@ -613,7 +641,8 @@ internal static partial class Core {
                     required = new[] { "user" }
                 },
                 Defaults    : new Dictionary<string, string>(),
-                Handler     : UserLockout
+                Handler     : UserLockout,
+                Local       : true
             ),
 
             new Tool(
@@ -634,7 +663,8 @@ internal static partial class Core {
                     ["namespace"] = "CIMV2",
                     ["query"]     = "SELECT * FROM Win32_BIOS WHERE Status = \"OK\""
                 },
-                Handler     : (_, parameters) => OperatingSystem.IsWindows() ? Protocols.Wmi.Query(parameters, MAX_TOOL_ROWS) : null
+                Handler     : (_, parameters) => OperatingSystem.IsWindows() ? Protocols.Wmi.Query(parameters, MAX_TOOL_ROWS) : null,
+                Confirms    : parameters => SendsServerLoginToHost(parameters.GetValueOrDefault("target"))
             )
         } : Array.Empty<Tool>())
     ];
@@ -657,6 +687,15 @@ internal static partial class Core {
         String.IsNullOrWhiteSpace(parameters.GetValueOrDefault("profile")) || Auth.IsAuthorized(ctx, "/config/snmpprofiles/list")
             ? null
             : "You are not authorized to use the saved SNMP profiles.";
+
+    //A profile's credentials, SNMPv3's too, go to the target as it is given. To one that is not a device's address, such as a host named
+    //in a log the model read, they go to whatever answers there, which could collect them: such a call waits for the user in either mode.
+    private static string SendsProfileToHost(Dictionary<string, string> parameters) {
+        string profile = parameters.GetValueOrDefault("profile")?.Trim();
+        string target = parameters.GetValueOrDefault("target")?.Trim();
+        return String.IsNullOrEmpty(profile) || String.IsNullOrEmpty(target) || IsDeviceAddress(target) ? null
+            : $"Sends the credentials of the SNMP profile {profile} to {target}, which is not a device's address in the devices database.";
+    }
 
     //The window sends the version as ver and an SNMPv3 profile by its guid as cred. The model names a profile instead,
     //and only the parameters of a get or a walk reach the request.
@@ -804,7 +843,7 @@ internal static partial class Core {
     }
 
     //What a tool may need of its request beyond the call's arguments: Notify tells the user's A.R.E.S. window something during the call,
-    //and Thousandths says the model gives a screenshot's points on a scale of 0 to 1000, as the user set for it, rather than in pixels.
+    //and Thousandths says the model gives a screenshot's points on a scale of 0 to 1000, as its kind of model does, rather than in pixels.
     private sealed record ToolContext(Func<object, Task> Notify, bool Thousandths);
 
     //A call that passed its checks, with an id and a kind that follow it from its approval to its result.
@@ -813,28 +852,61 @@ internal static partial class Core {
 
     //When the user supervises, every call of a round is put to them before any runs, so they see them together.
     //The allowed ones then run in order. approve is null when tools run without asking.
-    private static async Task<ToolResult[]> RunToolsAsync(HttpListenerContext ctx, IEnumerable<ToolCall> calls, Func<ToolApproval[], Task<bool?[]>> approve, ToolContext context) {
+    //exposure names what brought outside content into the response before this round, and read collects the tools of this round that did.
+    private static async Task<ToolResult[]> RunToolsAsync(HttpListenerContext ctx, IEnumerable<ToolCall> calls, Func<ToolApproval[], Task<bool?[]>> approve, ToolContext context,
+        IReadOnlyCollection<string> exposure = null, ICollection<string> read = null) {
         PreparedTool[] prepared = calls.Select(call => PrepareTool(ctx, call)).ToArray();
         bool?[] allowed = prepared.Select(_ => (bool?)true).ToArray();
 
-        //A refused call runs nothing, there is nothing to ask. A call that waits for the user in either mode is always asked,
-        //and without anyone to ask, it does not run.
-        static bool Confirms(PreparedTool tool) => tool.Refusal is null && tool.Tool.Confirms?.Invoke(tool.Parameters) == true;
+        //A call that waits for the user in either mode is always asked, with why, and without anyone to ask, it does not run.
+        string[] credentials = prepared.Select(SendsCredential).ToArray();
+        string[] reasons = prepared.Select((tool, i) => credentials[i] ?? ExposedAsks(tool, exposure)).ToArray();
         if (approve is null) {
-            prepared = prepared.Select(tool => Confirms(tool) ? tool with { Refusal = UNCONFIRMED } : tool).ToArray();
+            prepared = prepared.Select((tool, i) => reasons[i] is null ? tool : tool with { Refusal = Unconfirmed(reasons[i]) }).ToArray();
         }
 
         int[] asked = approve is null ? [] : Enumerable.Range(0, prepared.Length)
-            .Where(i => prepared[i].Refusal is null && (Confirms(prepared[i]) || ((prepared[i].Tool.Asks ?? (prepared[i].Tool.Session is null ? null : SessionSends))?.Invoke(prepared[i].Parameters) ?? true))).ToArray();
+            .Where(i => prepared[i].Refusal is null && (reasons[i] is not null || SupervisedAsks(prepared[i]))).ToArray();
         if (asked.Length > 0) {
-            bool?[] answers = await approve(asked.Select(i => new ToolApproval(prepared[i].Id, prepared[i].Tool.Name, prepared[i].Arguments, Kind: prepared[i].Kind, Always: Confirms(prepared[i]))).ToArray());
+            bool?[] answers = await approve(asked.Select(i => new ToolApproval(prepared[i].Id, prepared[i].Tool.Name, prepared[i].Arguments, Kind: prepared[i].Kind, Always: reasons[i] is not null, Reason: reasons[i], Credential: credentials[i] is not null)).ToArray());
             for (int i = 0; i < asked.Length; i++) {
                 allowed[asked[i]] = answers[i];
             }
         }
 
-        return prepared.Select((tool, i) => RunTool(ctx, tool, allowed[i], context)).ToArray();
+        ToolResult[] results = prepared.Select((tool, i) => RunTool(ctx, tool, allowed[i], context)).ToArray();
+
+        if (read is not null) {
+            for (int i = 0; i < prepared.Length; i++) {
+                if (prepared[i].Refusal is null && allowed[i] == true && prepared[i].Tool.Exposes && !read.Contains(prepared[i].Tool.Name)) {
+                    read.Add(prepared[i].Tool.Name);
+                }
+            }
+        }
+
+        return results;
     }
+
+    //Whether a supervised call waits for the user: as its tool's Asks says, a session tool's call only when it sends, by default every call.
+    private static bool SupervisedAsks(PreparedTool tool) =>
+        (tool.Tool.Asks ?? (tool.Tool.Session is null ? null : SessionSends))?.Invoke(tool.Parameters) ?? true;
+
+    //Why a call sends a credential, or the login Pro-test runs as, to a host outside the devices database, as its tool's Confirms says,
+    //or null when it does not. Such a call waits for the user in either mode, and even once they allowed the rest of the response.
+    //A refused call runs nothing, there is nothing to ask.
+    private static string SendsCredential(PreparedTool tool) =>
+        tool.Refusal is null ? tool.Tool.Confirms?.Invoke(tool.Parameters) : null;
+
+    //Why a call waits for the user even when the conversation runs tools without asking, once the response read outside content, such as text
+    //in a log, on a page or on a screen: whoever wrote it could steer the calls that follow as the user's request would. Those ask as
+    //supervised calls do, but for the tools that only read Pro-test's own records. Null when it does not.
+    private static string ExposedAsks(PreparedTool tool, IReadOnlyCollection<string> exposure) =>
+        tool.Refusal is null && exposure is { Count: > 0 } && !tool.Tool.Local && SupervisedAsks(tool)
+            ? $"This response read outside content, from {String.Join(", ", exposure)}, which could try to steer its next calls."
+            : null;
+
+    //What a call that waits for the user returns when no one can be asked.
+    private static string Unconfirmed(string reason) => $"{reason} Such a call runs only once the user allows it, and the user can not be asked here.";
 
     private static PreparedTool PrepareTool(HttpListenerContext ctx, ToolCall call) {
         Tool tool = tools.FirstOrDefault(entry => entry.Name == call.Name)
@@ -894,13 +966,26 @@ internal static partial class Core {
             throw new InvalidOperationException($"You are not authorized to use the {prepared.Tool.Name} tool.");
         }
 
-        (byte[] output, Frame screenshot) = prepared.Refusal is not null || allowed != true ? (null, null)
-            : prepared.Tool.Screen is not null ? prepared.Tool.Screen(ctx, prepared.Parameters, context)
-            : (prepared.Tool.Handler(ctx, prepared.Parameters), null);
+        byte[] output = null;
+        Frame screenshot = null;
+        string failure = null;
+        if (prepared.Refusal is null && allowed == true) {
+            try {
+                (output, screenshot) = prepared.Tool.Screen is not null ? prepared.Tool.Screen(ctx, prepared.Parameters, context)
+                    : (prepared.Tool.Handler(ctx, prepared.Parameters), null);
+            }
+            //A tool that throws fails its call, not the response: the model reads why, like any other tool error. Its own messages are
+            //meant for the model, anything else is logged whole, where it came from
+            catch (Exception ex) when (ex is not OperationCanceledException) {
+                if (ex is not InvalidOperationException) Logger.Error($"A.R.E.S. tool {prepared.Tool.Name}: {ex}");
+                failure = ex is InvalidOperationException ? ex.Message : $"The {prepared.Tool.Name} tool failed: {ex.Message}";
+            }
+        }
 
         string result = prepared.Refusal is not null ? JsonSerializer.Serialize(new { error = prepared.Refusal })
             : allowed is null ? JsonSerializer.Serialize(new { error = "The user did not answer, so the tool did not run.", denied = true })
             : allowed == false ? JsonSerializer.Serialize(new { error = "The user denied this tool call.", denied = true })
+            : failure is not null ? JsonSerializer.Serialize(new { error = failure })
             : Encoding.UTF8.GetString(output ?? Data.CODE_INVALID_ARGUMENT.Array);
 
         return new ToolResult(prepared.Tool.Name, prepared.Arguments, result, prepared.Id, screenshot, prepared.Kind);

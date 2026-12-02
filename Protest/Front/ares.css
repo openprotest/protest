@@ -500,7 +500,7 @@
 	align-items: center;
 	column-gap: 8px;
 	row-gap: 2px;
-	max-height: 240px;
+	max-height: 360px;
 	margin: 6px 0 4px;
 	padding-right: 4px;
 	overflow-y: auto;
@@ -710,7 +710,7 @@ A single entry's icon takes the place of the card's title, and its attributes ha
 	grid-column: 1 / -1;
 	box-sizing: border-box;
 	max-width: 100%;
-	max-height: 180px;
+	max-height: 300px;
 	margin: 2px 0;
 	padding: 6px 8px;
 	overflow: auto;
@@ -738,6 +738,15 @@ A single entry's icon takes the place of the card's title, and its attributes ha
 	display: flex;
 	gap: 6px;
 	margin-left: auto;
+}
+
+.ares-box .ares-tool-actions[hidden] {
+	display: none;
+}
+
+/*a session card with neither a state nor buttons*/
+.ares-box .ares-tool-footer:not(:has(> :not([hidden]))) {
+	display: none;
 }
 
 .ares-box .ares-tool-actions > button {
@@ -809,11 +818,11 @@ A single entry's icon takes the place of the card's title, and its attributes ha
 	animation: none !important;
 }
 
-.ares-box .ares-approval > button:nth-child(1) {
+.ares-box .ares-approval > button.ares-approval-allow {
 	background-color: var(--clr-accent);
 }
 
-.ares-box .ares-approval > button:nth-child(2) {
+.ares-box .ares-approval > button:is(.ares-approval-rest, .ares-approval-deny) {
 	background-color: var(--clr-control);
 }
 
@@ -895,10 +904,32 @@ A single entry's icon takes the place of the card's title, and its attributes ha
 	padding: 4px 16px 0;
 }
 
-.ares-box > .ares-response:has(> .in > .ares-thinking) {
+/*until a pending response has more than its placeholder bubble, the response sticks to the bottom of the chat box, with its avatar*/
+.ares-box > .ares-response:has(> .in > .ares-thinking):not(:has(> .ares-reasoning, > .ares-tools, > .in > .ares-bubble:not(.ares-thinking))) {
 	position: sticky;
 	bottom: 0;
 	z-index: 1;
+}
+
+/*then its status, which follows it in the chat box, sticks to the bottom of the whole chat box in the placeholder's place*/
+.ares-box > .ares-response:has(> .ares-reasoning, > .ares-tools) > .in:has(> .ares-thinking) {
+	display: none;
+}
+
+.ares-box > .ares-pending-status {
+	position: sticky;
+	bottom: 0;
+	z-index: 1;
+	box-sizing: border-box;
+	width: 100%;
+	max-width: 1200px;
+	margin: -8px auto 16px;
+	padding: 0 40px;
+	pointer-events: none;
+}
+
+.ares-box > .ares-response:not(:has(> .ares-reasoning, > .ares-tools, > .in > .ares-bubble:not(.ares-thinking))) + .ares-pending-status {
+	display: none;
 }
 
 @media (prefers-reduced-motion: no-preference) {

@@ -1,6 +1,9 @@
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Net;
+using System.Net.NetworkInformation;
+using System.Net.Sockets;
 using System.Net.WebSockets;
 using System.Runtime.Versioning;
 using System.Text;
@@ -68,6 +71,12 @@ internal static class WinRM {
             return;
         }
 
+        if (await Task.Run(() => IsServerItself(host))) {
+            await WebSocketHelper.WsWriteText(ws, $"{{\"error\":\"{SERVER_ITSELF}\"}}");
+            await Terminal.CloseWebSocket(ws);
+            return;
+        }
+
         if (!OperatingSystem.IsWindows()) {
             await WebSocketHelper.WsWriteText(ws, "{\"error\":\"WinRM is available on Windows hosts only\"}");
             await Terminal.CloseWebSocket(ws);
@@ -105,6 +114,7 @@ internal static class WinRM {
     //A.R.E.S.: the remote shell of the Remote shell window, as the account Pro-test runs as.
     [SupportedOSPlatform("windows")]
     internal static async Task<RemoteSession.Session> OpenAsync(string host, string owner) {
+        if (await Task.Run(() => IsServerItself(host))) throw new InvalidOperationException(SERVER_ITSELF);
         RemoteSession.EnsureRoom(owner);
 
         string target = $"remote shell to {host}";
@@ -124,15 +134,62 @@ internal static class WinRM {
         return session;
     }
 
-    //One command through Invoke-Command. The command reaches the script as a string literal, so no quoting of it changes the script.
+    //One command through Invoke-Command.
     [SupportedOSPlatform("windows")]
     internal static RemoteSession.CommandResult Run(string host, string command, int timeout, string owner) {
-        string script = $"$ErrorActionPreference = 'Stop'; try {{ Invoke-Command -ComputerName '{host}' -ScriptBlock ([scriptblock]::Create('{command.Replace("'", "''")}')); exit 0 }} catch {{ Write-Error $_; exit 1 }}";
+        if (IsServerItself(host)) throw new InvalidOperationException(SERVER_ITSELF);
+
         ProcessStartInfo info = new ProcessStartInfo(PowerShell) {
-            Arguments        = $"-NoLogo -NoProfile -NonInteractive -EncodedCommand {Convert.ToBase64String(Encoding.Unicode.GetBytes(script))}",
+            Arguments        = $"-NoLogo -NoProfile -NonInteractive -EncodedCommand {Convert.ToBase64String(Encoding.Unicode.GetBytes(RunScript(host, command)))}",
             WorkingDirectory = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile)
         };
 
         return RemoteSession.RunProcess(info, timeout, RemoteSession.AresOrigin(owner), $"remote shell to {host}", command, "winrm", host);
+    }
+
+    //The script that runs a command on a host. The command reaches it base64-encoded, which has no quotes: as an escaped string literal,
+    //a quote PowerShell reads besides the ASCII one, such as ’, could end the literal and run the rest on the Pro-test server.
+    //The host is a valid hostname or address, which has none either.
+    internal static string RunScript(string host, string command) {
+        if (!IsValidHost(host)) throw new ArgumentException("Invalid hostname", nameof(host));
+        string encoded = Convert.ToBase64String(Encoding.Unicode.GetBytes(command ?? String.Empty));
+        return $"$ErrorActionPreference = 'Stop'; try {{ Invoke-Command -ComputerName '{host}' -ScriptBlock ([scriptblock]::Create([Text.Encoding]::Unicode.GetString([Convert]::FromBase64String('{encoded}')))); exit 0 }} catch {{ Write-Error $_; exit 1 }}";
+    }
+
+    private const string SERVER_ITSELF = "The remote shell connects to other hosts, not to the Pro-test server itself.";
+
+    //The remote shell is for other hosts. To the Pro-test server itself, it would be a shell on the server as the account Pro-test runs as,
+    //which only the Terminal gives, to the users who can use it. A host is the server's when it is a loopback name or address, an unspecified
+    //address, or resolves to one of these or to one of the server's addresses. A name that does not resolve reaches no host.
+    internal static bool IsServerItself(string host) {
+        host = host?.Trim();
+        if (String.IsNullOrEmpty(host)) return false;
+        if (String.Equals(host, "localhost", StringComparison.OrdinalIgnoreCase) || host.EndsWith(".localhost", StringComparison.OrdinalIgnoreCase)) return true;
+
+        IPAddress[] addresses;
+        if (IPAddress.TryParse(host, out IPAddress address)) {
+            addresses = [address];
+        }
+        else {
+            try {
+                addresses = Dns.GetHostAddresses(host);
+            }
+            catch (Exception ex) when (ex is SocketException or ArgumentException) {
+                return false;
+            }
+        }
+
+        HashSet<IPAddress> local = NetworkInterface.GetAllNetworkInterfaces()
+            .SelectMany(adapter => adapter.GetIPProperties().UnicastAddresses)
+            .Select(unicast => Unscoped(unicast.Address))
+            .ToHashSet();
+
+        return addresses.Select(Unscoped).Any(entry => IPAddress.IsLoopback(entry) || entry.Equals(IPAddress.Any) || entry.Equals(IPAddress.IPv6Any) || local.Contains(entry));
+    }
+
+    //An address as a plain IPv4 or IPv6 one, without an IPv6 scope, to compare it with the server's own.
+    private static IPAddress Unscoped(IPAddress address) {
+        if (address.IsIPv4MappedToIPv6) address = address.MapToIPv4();
+        return new IPAddress(address.GetAddressBytes());
     }
 }

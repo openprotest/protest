@@ -200,7 +200,7 @@ public class AresDesktopTests {
         SignIn(Auth.PopulateAccessPath(["ares:write", "rdp:write"]));
         await using Desktop desktop = await Desktop.OpenAsync(sessionId, 1920, 0, 1920, 1080, 960, 540);
 
-        List<JsonDocument> payloads = await ChatAsync("ollama", null,
+        List<JsonDocument> payloads = await ChatAsync("ollama", AllowEach,
             Call("ollama", new { action = "left_click", x = 100, y = 100 }),
             Call("ollama", new { action = "screenshot" }),
             Call("ollama", new { action = "double_click", x = 480, y = 270, wait = 0 }),
@@ -660,7 +660,7 @@ public class AresDesktopTests {
         SignIn(Auth.PopulateAccessPath(["ares:write", "rdp:write"]));
         await using Desktop desktop = await Desktop.OpenAsync(sessionId, 0, 0, 1920, 1080, 960, 540);
 
-        List<JsonDocument> payloads = await ChatAsync("ollama", null,
+        List<JsonDocument> payloads = await ChatAsync("ollama", AllowEach,
             Call("ollama", new { action = "screenshot" }),
             Call("ollama", new { action = "drag", x = 100, y = 100, to_x = 200, to_y = 150, wait = 0 }),
             ANSWER);
@@ -693,7 +693,7 @@ public class AresDesktopTests {
         SignIn(Auth.PopulateAccessPath(["ares:write", "rdp:write"]));
         await using Desktop desktop = await Desktop.OpenAsync(sessionId, 0, 0, 1920, 1080, 1920, 1080);
 
-        List<JsonDocument> pasted = await ChatAsync("ollama", null,
+        List<JsonDocument> pasted = await ChatAsync("ollama", AllowEach,
             Call("ollama", new { action = "paste", text = "Get-Service | Where Status -eq 'Running'", wait = 0 }),
             Call("ollama", new { action = "paste", text = "on a Mac", keys = "cmd+v", wait = 0 }),
             ANSWER);
@@ -721,7 +721,7 @@ public class AresDesktopTests {
         desktop.Outline = () => desktop.Session.Written.Count > 0 ? after : before; //the click opens something
 
         System.Diagnostics.Stopwatch watch = System.Diagnostics.Stopwatch.StartNew();
-        List<JsonDocument> changed = await ChatAsync("ollama", null, Call("ollama", new { action = "screenshot" }), Call("ollama", new { action = "left_click", x = 10, y = 10, wait = 10 }), ANSWER);
+        List<JsonDocument> changed = await ChatAsync("ollama", AllowEach, Call("ollama", new { action = "screenshot" }), Call("ollama", new { action = "left_click", x = 10, y = 10, wait = 10 }), ANSWER);
         long settled = watch.ElapsedMilliseconds;
 
         desktop.Outline = () => before;
@@ -737,7 +737,31 @@ public class AresDesktopTests {
         });
     }
 
-    //With the user's 0 to 1000 setting, x and y are thousandths of the screenshot's width and height, which the tool says.
+    //The screen is outside content, which could try to steer the model. After a response's first screenshot, its actions wait for the user
+    //even when the conversation runs tools without asking, while a screenshot, which only looks, still does not.
+    [Test]
+    public async Task ActionsAfterAScreenshotWaitForTheUser() {
+        SignIn(Auth.PopulateAccessPath(["ares:write", "rdp:write"]));
+        await using Desktop desktop = await Desktop.OpenAsync(sessionId, 0, 0, 1920, 1080, 1920, 1080);
+        List<Ares.ToolApproval> asked = new List<Ares.ToolApproval>();
+
+        await ChatAsync("ollama", approvals => {
+                asked.AddRange(approvals);
+                return Task.FromResult(approvals.Select(_ => (bool?)false).ToArray());
+            },
+            Call("ollama", new { action = "screenshot" }),
+            Call("ollama", new { action = "screenshot" }),
+            Call("ollama", new { action = "left_click", x = 10, y = 10, wait = 0 }),
+            ANSWER);
+
+        Assert.Multiple(() => {
+            Assert.That(asked.Select(approval => (approval.Name, approval.Always)), Is.EqualTo(new[] { ("remote_desktop", true) }));
+            Assert.That(asked.FirstOrDefault()?.Reason, Is.EqualTo("This response read outside content, from remote_desktop, which could try to steer its next calls."));
+            Assert.That(desktop.Session.Written, Is.Empty);
+        });
+    }
+
+    //For a model that gives points from 0 to 1000, x and y are thousandths of the screenshot's width and height, which the tool says.
     [Test]
     public async Task CoordinatesCanBeThousandths() {
         SignIn(Auth.PopulateAccessPath(["ares:write", "rdp:write"]));
@@ -745,7 +769,7 @@ public class AresDesktopTests {
 
         thousandths = true;
         try {
-            List<JsonDocument> payloads = await ChatAsync("ollama", null,
+            List<JsonDocument> payloads = await ChatAsync("ollama", AllowEach,
                 Call("ollama", new { action = "screenshot" }),
                 Call("ollama", new { action = "left_click", x = 500, y = 500, wait = 0 }),
                 Call("ollama", new { action = "left_click", x = 1000, y = 1000, wait = 0 }),
@@ -762,6 +786,19 @@ public class AresDesktopTests {
             thousandths = false;
         }
     }
+
+    //Gemini, and Qwen's vision models since Qwen3-VL, give points from 0 to 1000. Others, Qwen2.5-VL too, give pixels.
+    [TestCase("google", "gemini-3.5-flash", true)]
+    [TestCase("ollama", "gemini-3-pro-preview:cloud", true)]
+    [TestCase("ollama", "qwen3-vl:8b", true)]
+    [TestCase("ollama", "Qwen3.5:27b", true)]
+    [TestCase("ollama", "qwen2.5vl:7b", false)]
+    [TestCase("ollama", "llava:13b", false)]
+    [TestCase("anthropic", "claude-opus-5-5", false)]
+    [TestCase("openai", "gpt-5", false)]
+    [TestCase("xai", "grok-4", false)]
+    public void ModelsGivePointsOnTheirOwnScale(string type, string model, bool thousandths) =>
+        Assert.That(Ares.PointsInThousandths(type, model), Is.EqualTo(thousandths));
 
     //A session for the tests: what it writes is described, and its window answers with an image of the given size, which shows the
     //host's screen at x, y, of width by height.
@@ -892,6 +929,10 @@ public class AresDesktopTests {
         };
     }
 
+    //A user who allows every call. The screen is outside content, so after a response's first screenshot, each action waits for the user
+    //in either mode, and without anyone to ask, it does not run.
+    private static Task<bool?[]> AllowEach(Ares.ToolApproval[] approvals) => Task.FromResult(approvals.Select(_ => (bool?)true).ToArray());
+
     private Task<List<JsonDocument>> ChatAsync(string type, Func<Ares.ToolApproval[], Task<bool?[]>>? approve, params string[] replies) => ChatAsync(type, approve, true, null, replies);
 
     private Task<List<JsonDocument>> ChatAsync(string type, Func<Ares.ToolApproval[], Task<bool?[]>>? approve, bool vision, params string[] replies) => ChatAsync(type, approve, vision, null, replies);
@@ -899,7 +940,7 @@ public class AresDesktopTests {
     private Task<List<JsonDocument>> ChatAsync(string type, Func<Ares.ToolApproval[], Task<bool?[]>>? approve, bool vision, Func<object, Task>? notify, params string[] replies) =>
         ChatAsync(type, approve, vision, notify, null, false, replies);
 
-    private bool thousandths; //the coordinates the user set for the model, for the next chat
+    private bool thousandths; //whether the model of the next chat gives points from 0 to 1000
 
     //Sends a chat request with the session cookie, and answers each provider request with the next reply.
     //notify takes what the call tells the user's A.R.E.S. window. streaming asks the provider to stream its replies.

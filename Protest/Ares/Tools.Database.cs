@@ -48,6 +48,23 @@ internal static partial class Core {
         return null;
     }
 
+    //Whether a host is an address the devices database has for a device: one of the values of a device's ip or hostname, as written there.
+    //It is compared as text and as a whole, never resolved: a name that only starts like a device's, such as dc01.example.net for dc01, is not one.
+    private static bool IsDeviceAddress(string host) {
+        host = host?.Trim();
+        if (String.IsNullOrEmpty(host) || DatabaseInstances.devices is null) return false;
+
+        foreach (Database.Entry entry in DatabaseInstances.devices.dictionary.Values) {
+            foreach (string name in new[] { "ip", "hostname" }) {
+                if (entry.attributes.TryGetValue(name, out Database.Attribute attribute) && attribute?.value is string values
+                    && values.Split(';', StringSplitOptions.TrimEntries).Any(value => String.Equals(value, host, StringComparison.OrdinalIgnoreCase))) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
     private static (string file, Database.Entry entry) RequireDevice(HttpListenerContext ctx, string device) {
         string file = FindDeviceFile(ctx, device);
         Database.Entry entry = file is null ? null : DatabaseInstances.devices?.GetEntry(file);

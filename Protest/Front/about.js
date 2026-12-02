@@ -133,7 +133,7 @@ class About extends Tabs {
 				const versionBox = document.createElement("span");
 				versionBox.textContent = ` ${version}`;
 				versionBox.style.marginLeft = "4px";
-				versionBox.style.color = "rgb(64,64,64)"
+				versionBox.style.color = "rgb(64,64,64)";
 				versionBox.style.fontSize = "small";
 				nameBox.appendChild(versionBox);
 			}

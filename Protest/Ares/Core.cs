@@ -285,10 +285,6 @@ internal static partial class Core {
         if (root.TryGetProperty("reasoning", out JsonElement reasoningValue) && reasoningValue.ValueKind is not (JsonValueKind.String or JsonValueKind.Null)) return Data.CODE_INVALID_ARGUMENT.Array;
         if (reasoning?.Length > 64 || reasoning?.Any(Char.IsControl) == true) return Data.CODE_INVALID_ARGUMENT.Array;
 
-        //how the model gives a screenshot's points, as the user set for it: pixels, or thousandths of its width and height
-        string coordinates = GetString(root, "coordinates");
-        if (coordinates is not (null or "pixels" or "thousandths")) return Data.CODE_INVALID_ARGUMENT.Array;
-
         HistoryTurn turn;
         Message[] messages;
         try {
@@ -347,12 +343,14 @@ internal static partial class Core {
         }
 
         //The conversation's mode can change while it answers: autonomous runs the calls without asking, but for the ones that wait for the user in either mode.
+        //Once the user allowed the rest of the response, its calls run without asking, but for the ones that send a credential.
         async Task<bool?[]> AskUserAsync(ToolApproval[] approvals) {
             Task<bool>[] answers = new Task<bool>[approvals.Length];
             for (int i = 0; i < approvals.Length; i++) {
                 if (turn.Autonomous && !approvals[i].Always) continue;
                 answers[i] = history.RequestApproval(turn, approvals[i]);
-                await SendEvent(new { type = "approval", id = approvals[i].Id, name = approvals[i].Name, arguments = approvals[i].Arguments, kind = approvals[i].Kind, always = approvals[i].Always }, generation);
+                if (answers[i] is null) continue;
+                await SendEvent(new { type = "approval", id = approvals[i].Id, name = approvals[i].Name, arguments = approvals[i].Arguments, kind = approvals[i].Kind, always = approvals[i].Always, reason = approvals[i].Reason, credential = approvals[i].Credential }, generation);
             }
 
             return await Task.WhenAll(approvals.Select(async (approval, i) => {
@@ -366,10 +364,11 @@ internal static partial class Core {
             }));
         }
 
-        //After every MAX_TOOL_ROUNDS rounds of tools the response waits for the user's go-ahead, in either mode: a model can call tools
-        //without end. The answer takes the question's place as a card, kept in the history, which never goes to the model.
-        async Task<bool> KeepGoingAsync(int rounds) {
-            ToolApproval question = new ToolApproval(Guid.NewGuid().ToString(), KEEP_GOING, JsonSerializer.Serialize(new { rounds }));
+        //After every MAX_TOOL_ROUNDS rounds of tools, and every MAX_TOOL_CALLS_PER_ROUND calls a model asks for at once, the response waits
+        //for the user's go-ahead, in either mode: a model can call tools without end. progress says how far it got, as the card's arguments.
+        //The answer takes the question's place as a card, kept in the history, which never goes to the model.
+        async Task<bool> KeepGoingAsync(object progress) {
+            ToolApproval question = new ToolApproval(Guid.NewGuid().ToString(), KEEP_GOING, JsonSerializer.Serialize(progress));
             Task<bool> answer = history.RequestApproval(turn, question);
             await SendEvent(new { type = "approval", id = question.Id, name = question.Name, arguments = question.Arguments }, generation);
 
@@ -381,7 +380,7 @@ internal static partial class Core {
                 continued = !history.Answer(turn, question.Id, false) && await answer; //answered in the meantime
             }
 
-            ToolResult card = new ToolResult(KEEP_GOING, question.Arguments, JsonSerializer.Serialize(new { rounds, continued }), question.Id);
+            ToolResult card = new ToolResult(KEEP_GOING, question.Arguments, JsonSerializer.Serialize(new { continued }), question.Id);
             history.AppendTool(turn, card);
             await SendEvent(new { type = "tool", id = card.Id, name = card.Name, arguments = card.Arguments, result = card.Result }, generation);
             return continued;
@@ -433,7 +432,7 @@ internal static partial class Core {
                 await SendEvent(new { type = "tool", id = tool.Id, name = tool.Name, arguments = tool.Arguments, result = tool.Result, image, kind = tool.Kind }, generation);
             }, usedTools: turn.Conversation.Messages.Where(message => message.Tools is not null).SelectMany(message => message.Tools).Select(tool => tool.Name).ToArray(), approve: AskUserAsync,
             persona: frames.Length > 0 ? GUIDANCE_PERSONA : null, frames: frames, vision: blind is null, notify: value => SendEvent(value, generation), keepGoing: KeepGoingAsync,
-            thousandths: coordinates == "thousandths");
+            thousandths: PointsInThousandths(agent.Type, model));
 
             lock (mutex) {
                 current = ReadAgent(agent.Id) == agent;
@@ -461,7 +460,9 @@ internal static partial class Core {
         catch (HttpListenerException) {
             error = "The response was interrupted because the browser disconnected.";
         }
-        catch (IOException) {
+        catch (IOException ex) {
+            //the provider's stream broke off: logged whole, as it says where
+            Logger.Error($"A.R.E.S. response from {ProviderLabel(agent.Type)} interrupted: {ex}");
             error = $"The response from {ProviderLabel(agent.Type)} was interrupted. Try again.";
         }
         catch (Exception ex) {
@@ -530,7 +531,7 @@ internal static partial class Core {
     //Chat Completions refuses function tools with a reasoning level for its newer models.
     private static bool IsOpenAiCompatible(string type) => type is "xai" or "google";
 
-    internal static async Task<string> FetchReplyAsync(string type, string key, string model, Message[] messages, HttpClient client, CancellationToken token = default, string endpoint = null, Func<string, Task> onText = null, string reasoning = null, Func<string, Task> onReasoning = null, HttpListenerContext ctx = null, Func<ToolResult, Task> onTool = null, string[] usedTools = null, Func<ToolApproval[], Task<bool?[]>> approve = null, string persona = null, Frame[] frames = null, bool vision = true, Func<object, Task> notify = null, Func<int, Task<bool>> keepGoing = null, bool thousandths = false) {
+    internal static async Task<string> FetchReplyAsync(string type, string key, string model, Message[] messages, HttpClient client, CancellationToken token = default, string endpoint = null, Func<string, Task> onText = null, string reasoning = null, Func<string, Task> onReasoning = null, HttpListenerContext ctx = null, Func<ToolResult, Task> onTool = null, string[] usedTools = null, Func<ToolApproval[], Task<bool?[]>> approve = null, string persona = null, Frame[] frames = null, bool vision = true, Func<object, Task> notify = null, Func<object, Task<bool>> keepGoing = null, bool thousandths = false) {
         string address = type switch {
             "openai"    => "https://api.openai.com/v1/responses",
             "xai"       => "https://api.x.ai/v1/chat/completions",
@@ -623,10 +624,16 @@ internal static partial class Core {
         //The messages with the screenshots of earlier rounds, and the same messages without them.
         List<(int index, object plain)> screenshots = new List<(int, object)>();
 
-        //Rounds that ran tools, and how many the user allowed. Past them the response asks to keep going, without keepGoing it stops.
-        //Stopped, the last calls get a result that says so, and the model answers once more, without tools.
+        //Rounds that ran tools, and how many the user allowed. Past them, and past MAX_TOOL_CALLS_PER_ROUND calls of one round, the response
+        //asks to keep going, without keepGoing it stops. Stopped, the calls that did not run get a result that says so, and the model answers
+        //once more, without tools.
         int toolRounds = 0, allowedRounds = MAX_TOOL_ROUNDS;
         bool stopped = false;
+
+        //What brought outside content into this response, which anyone could have written to steer the model: the images the user attached,
+        //then the tools of earlier rounds that read some. The calls of a round are chosen before any of them ran, so only the rounds before
+        //it count. Earlier responses reach the model only as the text it wrote, which the user read.
+        List<string> exposure = frames is { Length: > 0 } ? ["the attached images"] : [];
 
         //Separate the text of consecutive tool rounds, so it does not run together.
         bool separate = false;
@@ -678,7 +685,7 @@ internal static partial class Core {
             if (stopped) {
                 if (!String.IsNullOrWhiteSpace(reply.Text)) return reply.Text;
 
-                string note = $"I stopped after {toolRounds} rounds of tools, as you asked.";
+                string note = $"I stopped after {toolRounds} {(toolRounds == 1 ? "round" : "rounds")} of tools, as you asked.";
                 if (emit is not null) await emit(note);
                 return note;
             }
@@ -690,6 +697,7 @@ internal static partial class Core {
                 : reply.Calls.Where(call => !authorizedTools.Any(tool => tool.Name == call.Name))
                     .SelectMany(call => toolGroups.FirstOrDefault(group => group.Gateway == call.Name && groups.Contains(group.Name)) is ToolGroup group ? [group.Name] : groups)
                     .ToHashSet();
+
             wanted.ExceptWith(loaded);
 
             if (wanted.Count > 0) {
@@ -705,37 +713,56 @@ internal static partial class Core {
             }
 
             if (authorizedTools.Length == 0) throw new InvalidOperationException("The model requested a tool that is not available.");
-            if (reply.Calls.Count > MAX_TOOL_CALLS_PER_ROUND) {
-                throw new InvalidOperationException($"The model requested more than {MAX_TOOL_CALLS_PER_ROUND} tools in one response.");
-            }
 
             if (toolRounds == allowedRounds) {
-                if (keepGoing is not null && await keepGoing(toolRounds)) {
+                if (keepGoing is not null && await keepGoing(new { rounds = toolRounds })) {
                     allowedRounds += MAX_TOOL_ROUNDS;
                 }
                 else {
                     stopped = true;
-                    ToolResult[] unrun = reply.Calls.Select(call => new ToolResult(call.Name, call.Arguments, STOPPED_RESULT, Guid.NewGuid().ToString())).ToArray();
-                    AppendToolMessages(type, requestMessages, reply, unrun, screenshots);
-                    WithoutTools();
-                    if (!String.IsNullOrWhiteSpace(reply.Text)) separate = true;
-                    if (onTool is not null) {
-                        foreach (ToolResult result in unrun) await onTool(result);
-                    }
-                    continue;
                 }
             }
 
+            //The calls run MAX_TOOL_CALLS_PER_ROUND at a time: the user sees their results on their cards before being asked to keep going.
             //A call to a tool of a group that is not loaded yet runs directly, with the same authorization and approval.
-            ToolResult[] results = await RunToolsAsync(ctx, reply.Calls, approve, new ToolContext(notify, thousandths));
-            AppendToolMessages(type, requestMessages, reply, results, screenshots);
-            toolRounds++;
+            List<ToolResult> results = new List<ToolResult>();
+            List<string> read = new List<string>();
+            while (!stopped && results.Count < reply.Calls.Count) {
+                if (results.Count > 0 && (keepGoing is null || !await keepGoing(new { ran = results.Count, calls = reply.Calls.Count }))) {
+                    stopped = true;
+                    break;
+                }
 
-            //The groups of the tools that ran are loaded for the next round.
-            int count = loaded.Count;
-            Load(results.Select(result => authorizedTools.First(tool => tool.Name == result.Name).Group));
-            if (loaded.Count != count) {
-                OfferTools();
+                ToolResult[] batch = await RunToolsAsync(ctx, reply.Calls.Skip(results.Count).Take(MAX_TOOL_CALLS_PER_ROUND), approve, new ToolContext(notify, thousandths), exposure, read);
+                results.AddRange(batch);
+
+                if (onTool is not null) {
+                    foreach (ToolResult result in batch) await onTool(result);
+                }
+            }
+
+            if (results.Count > 0) toolRounds++;
+
+            foreach (string source in read) {
+                if (!exposure.Contains(source)) {
+                    exposure.Add(source);
+                }
+            }
+
+            //Stopped, the calls that did not run say so: providers want a result for every call of the round
+            ToolResult[] unrun = reply.Calls.Skip(results.Count).Select(call => new ToolResult(call.Name, call.Arguments, STOPPED_RESULT, Guid.NewGuid().ToString())).ToArray();
+            AppendToolMessages(type, requestMessages, reply, [.. results, .. unrun], screenshots);
+
+            if (stopped) {
+                WithoutTools();
+            }
+            else {
+                //The groups of the tools that ran are loaded for the next round.
+                int count = loaded.Count;
+                Load(results.Select(result => authorizedTools.First(tool => tool.Name == result.Name).Group));
+                if (loaded.Count != count) {
+                    OfferTools();
+                }
             }
 
             if (!String.IsNullOrWhiteSpace(reply.Text)) {
@@ -743,7 +770,7 @@ internal static partial class Core {
             }
 
             if (onTool is not null) {
-                foreach (ToolResult result in results) await onTool(result);
+                foreach (ToolResult result in unrun) await onTool(result);
             }
         }
     }

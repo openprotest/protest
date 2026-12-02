@@ -24,6 +24,7 @@ internal static partial class Core {
         internal CancellationTokenSource Generation { get; } = new CancellationTokenSource();
         internal bool Saved { get; set; }
         internal bool Autonomous { get; set; } //the conversation's mode, which can change while it answers
+        internal bool AllowRest { get; set; } //the user allowed the rest of this response: its calls run without asking, but for the ones that send a credential
     }
     internal sealed record PendingResponse(string RequestId, string Text, long Time, string Agent, string AgentName, string Model, string Reasoning, string Response, string ReasoningText, ToolResult[] Tools, ToolApproval[] Approvals, int? Screenshots = null);
     internal sealed record HistoryState(Conversation Conversation, PendingResponse Pending);
@@ -141,9 +142,11 @@ internal static partial class Core {
         }
 
         //The approval stays with the turn while the call waits for the user, so a reload shows it again.
+        //Returns null for a call the user already allowed with the rest of the response: nothing to ask.
         internal Task<bool> RequestApproval(HistoryTurn turn, ToolApproval approval) {
             lock (gate) {
                 RequireCurrent(turn);
+                if (turn.AllowRest && AllowsRest(approval)) return null;
                 TaskCompletionSource<bool> answer = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
                 turn.Approvals.Add(approval);
                 turn.Answers[approval.Id] = answer;
@@ -152,14 +155,26 @@ internal static partial class Core {
         }
 
         //Only the owner of the conversation can answer, and each approval only once.
-        internal bool Approve(string owner, string id, string requestId, string approvalId, bool allow) {
+        //rest allows the call and the rest of the response: the calls that wait and the ones to come, in either mode. Not whether to keep going
+        //after many rounds of tools, nor a call that sends a credential to a host outside the devices database, which the user sees one by one.
+        internal bool Approve(string owner, string id, string requestId, string approvalId, bool allow, bool rest = false) {
             if (String.IsNullOrEmpty(owner) || !Guid.TryParse(id, out Guid conversation) || !Guid.TryParse(requestId, out Guid request) || String.IsNullOrEmpty(approvalId)) return false;
 
             lock (gate) {
                 if (!active.TryGetValue(Key(owner, conversation.ToString()), out HistoryTurn turn) || turn.RequestId != request.ToString() || turn.Saved) return false;
-                return Answer(turn, approvalId, allow);
+                if (!rest) return Answer(turn, approvalId, allow);
+
+                ToolApproval answered = turn.Approvals.FirstOrDefault(approval => approval.Id == approvalId && approval.Allowed is null);
+                if (!allow || answered is null || !AllowsRest(answered)) return false;
+
+                turn.AllowRest = true;
+                foreach (ToolApproval approval in turn.Approvals.Where(approval => approval.Allowed is null && AllowsRest(approval)).ToArray()) Answer(turn, approval.Id, true);
+                return true;
             }
         }
+
+        //The calls that allowing the rest of a response allows.
+        internal static bool AllowsRest(ToolApproval approval) => approval.Name != KEEP_GOING && !approval.Credential;
 
         //A conversation's mode is saved with it, and applies to the response it is giving at once: autonomous answers the calls that wait,
         //but not whether to keep going after many rounds of tools, nor a call that waits for the user in either mode, such as one that sends
@@ -433,7 +448,10 @@ internal static partial class Core {
         string allow = ctx.Request.QueryString["allow"];
         if (allow is not ("true" or "false")) return Data.CODE_INVALID_ARGUMENT.Array;
 
-        return JsonSerializer.SerializeToUtf8Bytes(new { answered = history.Approve(owner, ctx.Request.QueryString["id"], ctx.Request.QueryString["requestId"], ctx.Request.QueryString["call"], allow == "true") });
+        string rest = ctx.Request.QueryString["rest"];
+        if (rest is not (null or "true" or "false") || (rest == "true" && allow != "true")) return Data.CODE_INVALID_ARGUMENT.Array;
+
+        return JsonSerializer.SerializeToUtf8Bytes(new { answered = history.Approve(owner, ctx.Request.QueryString["id"], ctx.Request.QueryString["requestId"], ctx.Request.QueryString["call"], allow == "true", rest == "true") });
     }
 
     public static byte[] SetHistoryMode(HttpListenerContext ctx) {

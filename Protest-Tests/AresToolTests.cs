@@ -178,6 +178,10 @@ public class AresToolTests {
     [TestCase(false, "You are not authorized to use the saved SNMP profiles.")]
     [TestCase(true, "No SNMP profile is named Core switches")]
     public async Task SnmpProfilesFollowTheirOwnRoute(bool readProfiles, string expected) {
+        //a device's address, as a profile's credentials go to one without asking
+        using Devices devices = new Devices();
+        devices.Add("local", ("name", "local"), ("ip", "127.0.0.1"));
+
         HashSet<string> access = Auth.PopulateAccessPath(["ares:write", "snmp polling:write"]);
         if (readProfiles) {
             access.Add("/config/snmpprofiles/list");
@@ -1034,8 +1038,136 @@ public class AresToolTests {
 
         Assert.Multiple(() => {
             Assert.That(asked.Select(approval => (approval.Name, approval.Always)), Is.EqualTo(new[] { ("ssh_command", true), ("ssh_session", true), ("telnet_command", true), ("ssh_command", false) }));
+            Assert.That(asked.Select(approval => approval.Credential), Is.EqualTo(new[] { true, true, true, false }), "allowing the rest does not allow them");
+            Assert.That(asked[0].Reason, Is.EqualTo("Sends the vault credential Lab login to 127.0.0.1:1, which is not in the devices database."));
+            Assert.That(asked[^1].Reason, Is.Null);
             Assert.That(results, Has.All.Contain("denied this tool call"));
             Assert.That(unattended, Does.Contain("the user can not be asked here"));
+        });
+    }
+
+    private const string SYSLOG_READ = "{\"limit\":1}";
+    private const string PING_HOST   = "{\"query\":\"127.0.0.1\"}";
+    private const string MAC_QUERY   = "{\"query\":\"00:1A:2B:3C:4D:5E\"}";
+
+    //Once a response read outside content, which anyone could have written to steer the model, the calls of its later rounds wait for the user
+    //in either mode, with why, and without anyone to ask, they do not run. The calls of the round that read it were chosen before it, and the
+    //tools that only read Pro-test's own records still run.
+    [Test]
+    public async Task OutsideContentMakesLaterCallsWaitForTheUser() {
+        SignIn(Auth.PopulateAccessPath(["ares:write", "network utilities:write", "syslog:write"]));
+        List<Ares.ToolApproval> asked = new List<Ares.ToolApproval>();
+
+        await ChatAsync(approvals => {
+            asked.AddRange(approvals);
+            return Task.FromResult(approvals.Select(approval => (bool?)(approval.Name != "ping")).ToArray());
+        }, LOAD_TOOLS, ToolCalls(("syslog", SYSLOG_READ), ("ping", PING_HOST)), ToolCalls(("ping", PING_HOST), ("mac_lookup", MAC_QUERY)), ANSWER);
+
+        string[] unattended = ToolResults((await ChatAsync(LOAD_TOOLS, ToolCall("syslog", SYSLOG_READ), ToolCalls(("ping", PING_HOST), ("mac_lookup", MAC_QUERY)), ANSWER))[^1]);
+
+        Assert.Multiple(() => {
+            Assert.That(asked.Select(approval => (approval.Name, approval.Always)), Is.EqualTo(new[] { ("syslog", false), ("ping", false), ("ping", true), ("mac_lookup", false) }));
+            Assert.That(asked[2].Reason, Is.EqualTo("This response read outside content, from syslog, which could try to steer its next calls."));
+            Assert.That(asked.Select(approval => approval.Credential), Has.All.False, "allowing the rest allows them");
+            Assert.That(unattended, Has.Length.EqualTo(3));
+            Assert.That(unattended.ElementAtOrDefault(1), Does.Contain("from syslog").And.Contain("the user can not be asked here"));
+            Assert.That(unattended.ElementAtOrDefault(2), Does.StartWith("[").And.Not.Contain("error"));
+        });
+    }
+
+    //A call that did not run read nothing, and results that hold nothing anyone could write, such as round trips, steer nothing.
+    [Test]
+    public async Task OnlyCallsThatReadOutsideContentExposeTheResponse() {
+        SignIn(Auth.PopulateAccessPath(["ares:write", "network utilities:write", "syslog:write"]));
+        List<Ares.ToolApproval> asked = new List<Ares.ToolApproval>();
+
+        await ChatAsync(approvals => {
+            asked.AddRange(approvals);
+            return Task.FromResult(approvals.Select(approval => (bool?)(approval.Name != "syslog")).ToArray());
+        }, LOAD_TOOLS, ToolCalls(("syslog", SYSLOG_READ), ("ping", PING_HOST)), ToolCall("ping", PING_HOST), ANSWER);
+
+        Assert.That(asked.Select(approval => (approval.Name, approval.Always)), Is.EqualTo(new[] { ("syslog", false), ("ping", false), ("ping", false) }));
+    }
+
+    //Images the user attached are outside content from the first round on: a screenshot of a page or a log can say anything.
+    [Test]
+    public async Task AttachedImagesAreOutsideContent() {
+        SignIn(Auth.PopulateAccessPath(["ares:write", "network utilities:write"]));
+        List<Ares.ToolApproval> asked = new List<Ares.ToolApproval>();
+
+        await ChatAsync(approvals => {
+            asked.AddRange(approvals);
+            return Task.FromResult(approvals.Select(_ => (bool?)false).ToArray());
+        }, null, [new Ares.Frame("image/png", [0x89, 0x50, 0x4E, 0x47])], LOAD_TOOLS, ToolCalls(("ping", PING_HOST), ("mac_lookup", MAC_QUERY)), ANSWER);
+
+        Assert.Multiple(() => {
+            Assert.That(asked.Select(approval => (approval.Name, approval.Always)), Is.EqualTo(new[] { ("ping", true), ("mac_lookup", false) }));
+            Assert.That(asked.FirstOrDefault()?.Reason, Is.EqualTo("This response read outside content, from the attached images, which could try to steer its next calls."));
+        });
+    }
+
+    //WMI and the remote shell log in with the account Pro-test runs as: to a host that is not a device's address, as the devices database
+    //writes it, the call waits for the user in either mode. A name that only starts like a device's is not one, nor is a device's name.
+    [Test]
+    [Platform(Include = "Win")]
+    public async Task ServerLoginsToOtherHostsWaitForTheUser() {
+        using Devices devices = new Devices();
+        devices.Add("lab1", ("name", "lab-1"), ("hostname", "LAB-1.corp.example"), ("ip", "192.0.2.10; 192.0.2.11"));
+
+        SignIn(Auth.PopulateAccessPath(["ares:write", "wmi:write", "remote shell:write", "devices:read"]));
+        List<Ares.ToolApproval> asked = new List<Ares.ToolApproval>();
+        async Task Call(string tool, object arguments) => await ChatAsync(approvals => {
+            asked.AddRange(approvals);
+            return Task.FromResult(approvals.Select(_ => (bool?)false).ToArray());
+        }, LOAD_TOOLS, ToolCall(tool, JsonSerializer.Serialize(arguments)), ANSWER);
+
+        const string QUERY = "SELECT Caption FROM Win32_OperatingSystem";
+        await Call("wmi_query", new { target = "192.0.2.99", query = QUERY });
+        await Call("wmi_query", new { target = "lab-1.corp.example.net", query = QUERY });
+        await Call("wmi_query", new { target = "lab-1", query = QUERY });
+        await Call("wmi_query", new { target = "lab-1.CORP.example", query = QUERY });
+        await Call("wmi_query", new { target = "192.0.2.11", query = QUERY });
+        await Call("winrm_command", new { host = "192.0.2.99", command = "hostname" });
+        await Call("winrm_command", new { device = "lab-1", command = "hostname" });
+        await Call("winrm_session", new { host = "192.0.2.99" });
+        string unattended = ToolResults((await ChatAsync(LOAD_TOOLS, ToolCall("wmi_query", JsonSerializer.Serialize(new { target = "192.0.2.99", query = QUERY })), ANSWER))[^1]).Single();
+
+        Assert.Multiple(() => {
+            Assert.That(asked.Select(approval => (approval.Name, approval.Always)), Is.EqualTo(new[] {
+                ("wmi_query", true), ("wmi_query", true), ("wmi_query", true), ("wmi_query", false), ("wmi_query", false),
+                ("winrm_command", true), ("winrm_command", false), ("winrm_session", true)
+            }));
+            Assert.That(asked.Select(approval => approval.Credential), Is.EqualTo(asked.Select(approval => approval.Always)), "allowing the rest does not allow them");
+            Assert.That(asked.FirstOrDefault()?.Reason, Is.EqualTo("Logs in to 192.0.2.99 with the Windows account Pro-test runs as, and 192.0.2.99 is not a device's address in the devices database."));
+            Assert.That(unattended, Does.Contain("the user can not be asked here"));
+        });
+    }
+
+    //A saved SNMP profile's credentials go to the target as given: to one that is not a device's address, the call waits for the user
+    //in either mode. A community the model gives is no saved credential.
+    [Test]
+    public async Task SnmpProfilesToOtherHostsWaitForTheUser() {
+        using Devices devices = new Devices();
+        devices.Add("sw1", ("name", "core-sw1"), ("ip", "192.0.2.20"));
+
+        HashSet<string> access = Auth.PopulateAccessPath(["ares:write", "snmp polling:write"]);
+        access.Add("/config/snmpprofiles/list");
+        SignIn(access);
+
+        List<Ares.ToolApproval> asked = new List<Ares.ToolApproval>();
+        async Task Call(string tool, object arguments) => await ChatAsync(approvals => {
+            asked.AddRange(approvals);
+            return Task.FromResult(approvals.Select(_ => (bool?)false).ToArray());
+        }, LOAD_TOOLS, ToolCall(tool, JsonSerializer.Serialize(arguments)), ANSWER);
+
+        await Call("snmp_get", new { target = "192.0.2.99", oid = "1.3.6.1.2.1.1.5.0", profile = "Core switches" });
+        await Call("snmp_walk", new { target = "192.0.2.20", oid = "1.3.6.1.2.1.1", profile = "Core switches" });
+        await Call("snmp_get", new { target = "192.0.2.99", oid = "1.3.6.1.2.1.1.5.0", community = "lab" });
+
+        Assert.Multiple(() => {
+            Assert.That(asked.Select(approval => (approval.Name, approval.Always)), Is.EqualTo(new[] { ("snmp_get", true), ("snmp_walk", false), ("snmp_get", false) }));
+            Assert.That(asked.Select(approval => approval.Credential), Is.EqualTo(new[] { true, false, false }), "allowing the rest does not allow it");
+            Assert.That(asked.FirstOrDefault()?.Reason, Is.EqualTo("Sends the credentials of the SNMP profile Core switches to 192.0.2.99, which is not a device's address in the devices database."));
         });
     }
 
@@ -1102,14 +1234,14 @@ public class AresToolTests {
     [Test]
     public async Task LongResponsesAskToKeepGoing() {
         SignIn(Auth.PopulateAccessPath(["ares:write", "network utilities:write"]));
-        List<int> asked = new List<int>();
+        List<string> asked = new List<string>();
 
         int rounds = Ares.MAX_TOOL_ROUNDS + 2;
         string[] replies = [.. Enumerable.Range(1, rounds).Select(n => MacLookupCall("ollama", n)), Answer("ollama", "Done.")];
-        (List<JsonDocument> payloads, string reply) = await RoundsAsync("ollama", count => { asked.Add(count); return Task.FromResult(true); }, replies);
+        (List<JsonDocument> payloads, string reply) = await RoundsAsync("ollama", progress => { asked.Add(JsonSerializer.Serialize(progress)); return Task.FromResult(true); }, replies);
 
         Assert.Multiple(() => {
-            Assert.That(asked, Is.EqualTo(new[] { Ares.MAX_TOOL_ROUNDS }), "once, after the first rounds");
+            Assert.That(asked, Is.EqualTo(new[] { $"{{\"rounds\":{Ares.MAX_TOOL_ROUNDS}}}" }), "once, after the first rounds");
             Assert.That(ToolResults(payloads[^1]), Has.Length.EqualTo(rounds), "every call ran");
             Assert.That(ToolResults(payloads[^1]), Has.None.Contain("stopped"));
             Assert.That(reply, Is.EqualTo("Done."));
@@ -1172,6 +1304,52 @@ public class AresToolTests {
         Assert.Multiple(() => {
             Assert.That(payloads, Has.Count.EqualTo(Ares.MAX_TOOL_ROUNDS + 2));
             Assert.That(reply, Is.EqualTo($"I stopped after {Ares.MAX_TOOL_ROUNDS} rounds of tools, as you asked."));
+        });
+    }
+
+    //More calls at once than MAX_TOOL_CALLS_PER_ROUND run as many at a time, and the response asks to keep going before each more.
+    [Test]
+    public async Task ManyCallsAtOnceAskToKeepGoing() {
+        SignIn(Auth.PopulateAccessPath(["ares:write", "network utilities:write"]));
+        List<string> asked = new List<string>();
+
+        int calls = Ares.MAX_TOOL_CALLS_PER_ROUND * 2 + 1;
+        (List<JsonDocument> payloads, string reply) = await RoundsAsync("ollama", progress => { asked.Add(JsonSerializer.Serialize(progress)); return Task.FromResult(true); },
+            MacLookupCalls(calls), Answer("ollama", "Done."));
+
+        Assert.Multiple(() => {
+            Assert.That(asked, Is.EqualTo(new[] {
+                $"{{\"ran\":{Ares.MAX_TOOL_CALLS_PER_ROUND},\"calls\":{calls}}}",
+                $"{{\"ran\":{Ares.MAX_TOOL_CALLS_PER_ROUND * 2},\"calls\":{calls}}}"
+            }), "before each more");
+            Assert.That(payloads, Has.Count.EqualTo(2), "one round, and the answer");
+            Assert.That(ToolResults(payloads[^1]), Has.Length.EqualTo(calls), "every call ran");
+            Assert.That(ToolResults(payloads[^1]), Has.None.Contain("stopped"));
+            Assert.That(reply, Is.EqualTo("Done."));
+        });
+    }
+
+    //Stopped, or without anyone to ask, the calls past the first MAX_TOOL_CALLS_PER_ROUND do not run: they say so, and the model
+    //answers once more, without tools.
+    [TestCase(true)]
+    [TestCase(false)]
+    public async Task StoppedCallsAtOnceAnswerWithoutTools(bool ask) {
+        SignIn(Auth.PopulateAccessPath(["ares:write", "network utilities:write"]));
+        int asked = 0;
+
+        int calls = Ares.MAX_TOOL_CALLS_PER_ROUND + 3;
+        (List<JsonDocument> payloads, string reply) = await RoundsAsync("ollama", ask ? _ => { asked++; return Task.FromResult(false); } : null,
+            MacLookupCalls(calls), Answer("ollama", "Found most of them."));
+        string[] results = ToolResults(payloads[^1]);
+
+        Assert.Multiple(() => {
+            Assert.That(asked, Is.EqualTo(ask ? 1 : 0));
+            Assert.That(payloads, Has.Count.EqualTo(2), "the calls, and the answer");
+            Assert.That(results, Has.Length.EqualTo(calls), "every call has its result");
+            Assert.That(results.Take(Ares.MAX_TOOL_CALLS_PER_ROUND), Has.None.Contain("\"stopped\":true"), "the first ones ran");
+            Assert.That(results.Skip(Ares.MAX_TOOL_CALLS_PER_ROUND), Has.All.Contain("The user stopped the tools for this response"));
+            Assert.That(payloads[^1].RootElement.TryGetProperty("tools", out _), Is.False);
+            Assert.That(reply, Is.EqualTo("Found most of them."));
         });
     }
 
@@ -1256,9 +1434,9 @@ public class AresToolTests {
 
     private Task<List<JsonDocument>> ChatAsync(params string[] replies) => ChatAsync(null, null, replies);
 
-    //A chat with a provider of the type, where keepGoing answers whether to keep going after many rounds of tools. Returns the provider
-    //requests, and the reply.
-    private async Task<(List<JsonDocument> payloads, string reply)> RoundsAsync(string type, Func<int, Task<bool>>? keepGoing, params string[] replies) {
+    //A chat with a provider of the type, where keepGoing answers whether to keep going after many rounds of tools, or many calls at once.
+    //Returns the provider requests, and the reply.
+    private async Task<(List<JsonDocument> payloads, string reply)> RoundsAsync(string type, Func<object, Task<bool>>? keepGoing, params string[] replies) {
         using HttpClient browser = new HttpClient();
         using HttpRequestMessage chat = new HttpRequestMessage(HttpMethod.Get, $"http://127.0.0.1:{port}/ares/chat");
         chat.Headers.Add("Cookie", $"{Auth.SESSION_COOKIE}={sessionId}");
@@ -1297,10 +1475,12 @@ public class AresToolTests {
 
     private Task<List<JsonDocument>> ChatAsync(Func<Ares.ToolApproval[], Task<bool?[]>>? approve, params string[] replies) => ChatAsync(approve, null, replies);
 
+    private Task<List<JsonDocument>> ChatAsync(Func<Ares.ToolApproval[], Task<bool?[]>>? approve, string[]? usedTools, params string[] replies) => ChatAsync(approve, usedTools, null, replies);
+
     //Sends a chat request with the session cookie, and answers each provider request with the next reply.
     //approve answers the tool calls when the user supervises them, without it they run without asking.
-    //usedTools are the tools of earlier turns.
-    private async Task<List<JsonDocument>> ChatAsync(Func<Ares.ToolApproval[], Task<bool?[]>>? approve, string[]? usedTools, params string[] replies) {
+    //usedTools are the tools of earlier turns, and frames the images the user attached.
+    private async Task<List<JsonDocument>> ChatAsync(Func<Ares.ToolApproval[], Task<bool?[]>>? approve, string[]? usedTools, Ares.Frame[]? frames, params string[] replies) {
         using HttpClient browser = new HttpClient();
         using HttpRequestMessage chat = new HttpRequestMessage(HttpMethod.Get, $"http://127.0.0.1:{port}/ares/chat");
         chat.Headers.Add("Cookie", $"{Auth.SESSION_COOKIE}={sessionId}");
@@ -1315,7 +1495,7 @@ public class AresToolTests {
         }));
 
         try {
-            await Ares.FetchReplyAsync("ollama", "", "test-model", [new("user", "Ping 127.0.0.1")], provider, endpoint: "http://127.0.0.1:11434", ctx: ctx, usedTools: usedTools, approve: approve);
+            await Ares.FetchReplyAsync("ollama", "", "test-model", [new("user", "Ping 127.0.0.1")], provider, endpoint: "http://127.0.0.1:11434", ctx: ctx, usedTools: usedTools, approve: approve, frames: frames);
             return payloads;
         }
         finally {
@@ -1335,6 +1515,14 @@ public class AresToolTests {
 
     private static string ToolCall(string name, string arguments) =>
         $"{{\"message\":{{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{{\"function\":{{\"name\":\"{name}\",\"arguments\":{arguments}}}}}]}},\"done\":true}}";
+
+    //An Ollama reply that calls the tools at once, in order.
+    private static string ToolCalls(params (string name, string arguments)[] calls) =>
+        $"{{\"message\":{{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{String.Join(",", calls.Select(call => $"{{\"function\":{{\"name\":\"{call.name}\",\"arguments\":{call.arguments}}}}}"))}]}},\"done\":true}}";
+
+    //An Ollama reply that calls mac_lookup count times at once.
+    private static string MacLookupCalls(int count) =>
+        $"{{\"message\":{{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{String.Join(",", Enumerable.Range(1, count).Select(n => $"{{\"function\":{{\"name\":\"mac_lookup\",\"arguments\":{{\"query\":\"00:1A:2B:3C:4D:{n:X2}\"}}}}}}"))}]}},\"done\":true}}";
 
     private static string[] ToolResults(JsonDocument payload) =>
         payload.RootElement.GetProperty("messages").EnumerateArray()

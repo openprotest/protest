@@ -658,12 +658,13 @@ public class ListenerTests {
         }
 
         try {
-            using JsonDocument created = JsonDocument.Parse(Send("/config/ares/save", HttpMethod.Post,
-                JsonSerializer.Serialize(new { type = "openai", name, key = apiKey, enabled = true })));
+            using JsonDocument created = JsonDocument.Parse(Send("/config/ares/save", HttpMethod.Post, JsonSerializer.Serialize(new { type = "openai", name, key = apiKey, enabled = true })));
             agentId = created.RootElement.GetProperty("id").GetString();
+
             string path = Path.Join(Data.DIR_ARES_AGENTS, $"{agentId}.json");
             string envelope = File.ReadAllText(path);
             Assert.That(envelope, Does.Not.Contain(apiKey));
+
             using JsonDocument stored = JsonDocument.Parse(envelope);
             Assert.That(stored.RootElement.TryGetProperty("description", out _), Is.False);
             Assert.That(File.Exists(Path.Join(Data.DIR_INTEGRATION, $"{agentId}.json")), Is.False);
@@ -679,12 +680,12 @@ public class ListenerTests {
 
             string fetched = Send($"/config/ares/get?id={agentId}", HttpMethod.Get);
             Assert.That(fetched, Does.Not.Contain(apiKey).And.Not.Contain("secret"));
+
             using JsonDocument opened = JsonDocument.Parse(fetched);
             Assert.That(opened.RootElement.GetProperty("name").GetString(), Is.EqualTo(name));
             Assert.That(opened.RootElement.TryGetProperty("description", out _), Is.False);
 
-            using JsonDocument staleChat = JsonDocument.Parse(Send($"/ares/chat?id={agentId}", HttpMethod.Post,
-                JsonSerializer.Serialize(new { model = "selected-model", revision = "stale", messages = new[] { new { role = "user", content = "Hello" } } })));
+            using JsonDocument staleChat = JsonDocument.Parse(Send($"/ares/chat?id={agentId}", HttpMethod.Post, JsonSerializer.Serialize(new { model = "selected-model", revision = "stale", messages = new[] { new { role = "user", content = "Hello" } } })));
             Assert.That(staleChat.RootElement.GetProperty("error").GetString(), Does.Contain("settings changed"));
 
             using JsonDocument available = JsonDocument.Parse(Send("/ares/agents", HttpMethod.Get));
@@ -697,47 +698,57 @@ public class ListenerTests {
             Assert.That(legacyAgent.TryGetProperty("description", out _), Is.False);
 
             string beforeInvalidUpdate = File.ReadAllText(path);
-            using JsonDocument invalidFlag = JsonDocument.Parse(Send("/config/ares/save", HttpMethod.Post,
-                JsonSerializer.Serialize(new { id = agentId, name, enabled = "false" })));
+            using JsonDocument invalidFlag = JsonDocument.Parse(Send("/config/ares/save", HttpMethod.Post, JsonSerializer.Serialize(new { id = agentId, name, enabled = "false" })));
             Assert.That(invalidFlag.RootElement.GetProperty("error").GetString(), Is.EqualTo("invalid argument"));
-            using JsonDocument invalidKey = JsonDocument.Parse(Send("/config/ares/save", HttpMethod.Post,
-                JsonSerializer.Serialize(new { id = agentId, name, key = 123 })));
-            Assert.That(invalidKey.RootElement.GetProperty("error").GetString(), Is.EqualTo("invalid argument"));
-            Assert.That(File.ReadAllText(path), Is.EqualTo(beforeInvalidUpdate));
+
+            using JsonDocument invalidKey = JsonDocument.Parse(Send("/config/ares/save", HttpMethod.Post, JsonSerializer.Serialize(new { id = agentId, name, key = 123 })));
+            Assert.Multiple(() => {
+                Assert.That(invalidKey.RootElement.GetProperty("error").GetString(), Is.EqualTo("invalid argument"));
+                Assert.That(File.ReadAllText(path), Is.EqualTo(beforeInvalidUpdate));
+            });
 
             string updated = Send("/config/ares/save", HttpMethod.Post, JsonSerializer.Serialize(new {
                 id = agentId, name, key = "", enabled = false
             }));
+
             Assert.That(updated, Does.Contain("\"status\":\"ok\""));
+
             using JsonDocument edited = JsonDocument.Parse(File.ReadAllText(path));
-            Assert.That(edited.RootElement.GetProperty("secret").GetString(), Is.EqualTo(secret));
-            Assert.That(edited.RootElement.TryGetProperty("description", out _), Is.False);
+            Assert.Multiple(() => {
+                Assert.That(edited.RootElement.GetProperty("secret").GetString(), Is.EqualTo(secret));
+                Assert.That(edited.RootElement.TryGetProperty("description", out _), Is.False);
+            });
 
             using JsonDocument listed = JsonDocument.Parse(Send("/config/ares/list", HttpMethod.Get));
             JsonElement agent = listed.RootElement.EnumerateArray().Single(entry => entry.GetProperty("id").GetString() == agentId);
             Assert.That(agent.GetProperty("enabled").GetBoolean(), Is.False);
+
             using JsonDocument disabled = JsonDocument.Parse(Send("/ares/agents", HttpMethod.Get));
             Assert.That(disabled.RootElement.EnumerateArray().Any(entry => entry.GetProperty("id").GetString() == agentId), Is.False);
+
             string models = Send($"/ares/models?id={agentId}", HttpMethod.Get);
             Assert.That(models, Does.Contain("disabled"));
-            string disabledChat = Send($"/ares/chat?id={agentId}", HttpMethod.Post,
-                JsonSerializer.Serialize(new { model = "selected-model", revision = "stale", messages = new[] { new { role = "user", content = "Hello" } } }));
+            string disabledChat = Send($"/ares/chat?id={agentId}", HttpMethod.Post, JsonSerializer.Serialize(new { model = "selected-model", revision = "stale", messages = new[] { new { role = "user", content = "Hello" } } }));
             Assert.That(disabledChat, Does.Contain("disabled"));
+
             string integration = Send($"/config/integration/get?id={agentId}", HttpMethod.Get);
             Assert.That(integration, Does.Contain("not found"));
 
             Send($"/config/ares/delete?id={agentId}", HttpMethod.Post);
             Assert.That(File.Exists(path), Is.False);
+
             using JsonDocument deleted = JsonDocument.Parse(Send($"/config/ares/get?id={agentId}", HttpMethod.Get));
             Assert.That(deleted.RootElement.GetProperty("error").GetString(), Is.EqualTo("not found"));
 
-            using JsonDocument ollama = JsonDocument.Parse(Send("/config/ares/save", HttpMethod.Post,
-                JsonSerializer.Serialize(new { type = "ollama", name = $"Ollama {Guid.NewGuid()}", enabled = true })));
+            using JsonDocument ollama = JsonDocument.Parse(Send("/config/ares/save", HttpMethod.Post, JsonSerializer.Serialize(new { type = "ollama", name = $"Ollama {Guid.NewGuid()}", enabled = true })));
             agentId = ollama.RootElement.GetProperty("id").GetString();
+
             using JsonDocument local = JsonDocument.Parse(Send($"/config/ares/get?id={agentId}", HttpMethod.Get));
             Assert.That(local.RootElement.GetProperty("endpoint").GetString(), Is.EqualTo("http://localhost:11434"));
+
             using JsonDocument localStored = JsonDocument.Parse(File.ReadAllText(Path.Join(Data.DIR_ARES_AGENTS, $"{agentId}.json")));
             Assert.That(localStored.RootElement.GetProperty("secret").GetString(), Is.Empty);
+
             string localName = local.RootElement.GetProperty("name").GetString()!;
 
             string ReadAgentRevision() {
@@ -747,19 +758,22 @@ public class ListenerTests {
 
             string localRevision = ReadAgentRevision();
             Assert.That(ReadAgentRevision(), Is.EqualTo(localRevision));
-            using JsonDocument invalidEndpoint = JsonDocument.Parse(Send("/config/ares/save", HttpMethod.Post,
-                JsonSerializer.Serialize(new { id = agentId, name = localName, endpoint = "file:///tmp/ollama" })));
+            using JsonDocument invalidEndpoint = JsonDocument.Parse(Send("/config/ares/save", HttpMethod.Post, JsonSerializer.Serialize(new { id = agentId, name = localName, endpoint = "file:///tmp/ollama" })));
             Assert.That(invalidEndpoint.RootElement.GetProperty("error").GetString(), Does.Contain("server URL"));
-            Send("/config/ares/save", HttpMethod.Post,
-                JsonSerializer.Serialize(new { id = agentId, name = localName, endpoint = "http://ollama-host:11434/", key = "optional-key" }));
+
+            Send("/config/ares/save", HttpMethod.Post, JsonSerializer.Serialize(new { id = agentId, name = localName, endpoint = "http://ollama-host:11434/", key = "optional-key" }));
             string updatedRevision = ReadAgentRevision();
             Assert.That(updatedRevision, Is.Not.EqualTo(localRevision));
-            Send("/config/ares/save", HttpMethod.Post,
-                JsonSerializer.Serialize(new { id = agentId, name = localName, key = "" }));
+
+            Send("/config/ares/save", HttpMethod.Post, JsonSerializer.Serialize(new { id = agentId, name = localName, key = "" }));
             Assert.That(ReadAgentRevision(), Is.EqualTo(updatedRevision));
+
             using JsonDocument updatedLocal = JsonDocument.Parse(Send($"/config/ares/get?id={agentId}", HttpMethod.Get));
-            Assert.That(updatedLocal.RootElement.GetProperty("endpoint").GetString(), Is.EqualTo("http://ollama-host:11434"));
-            Assert.That(updatedLocal.RootElement.TryGetProperty("secret", out _), Is.False);
+            Assert.Multiple(() => {
+                Assert.That(updatedLocal.RootElement.GetProperty("endpoint").GetString(), Is.EqualTo("http://ollama-host:11434"));
+                Assert.That(updatedLocal.RootElement.TryGetProperty("secret", out _), Is.False);
+            });
+
             using JsonDocument keyedLocal = JsonDocument.Parse(File.ReadAllText(Path.Join(Data.DIR_ARES_AGENTS, $"{agentId}.json")));
             string localKey = Encoding.UTF8.GetString(Cryptography.Decrypt(Convert.FromBase64String(keyedLocal.RootElement.GetProperty("secret").GetString()!), Configuration.DB_KEY, Configuration.DB_KEY_IV));
             Assert.That(localKey, Is.EqualTo("optional-key"));

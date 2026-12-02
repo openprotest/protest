@@ -24,12 +24,11 @@ class Ares extends Window {
 		this.agents = [];
 		this.modelCatalog = null;
 		this.reasoningPreferences = new Map();
-		this.coordinatePreferences = new Map();
 		this.modelPreferences = new Map();
+		delete this.args.coordinates; //the server picks the scale of a model's points
 
 		if (this.args.agent && this.args.model) {
 			this.reasoningPreferences.set(JSON.stringify([this.args.agent, this.args.model]), this.args.reasoning ?? "");
-			if (this.args.coordinates) this.coordinatePreferences.set(JSON.stringify([this.args.agent, this.args.model]), this.args.coordinates);
 			this.modelPreferences.set(this.args.agent, this.args.model);
 		}
 
@@ -251,16 +250,6 @@ class Ares extends Window {
 		reasoningSetting.append(reasoningCaption, reasoningSlider, this.reasoningSpinner, this.reasoningValue);
 		this.settingsPanel.appendChild(reasoningSetting);
 
-		//how the model gives a point on a remote desktop's screenshot: most give pixels, some, such as Qwen's vision models, 0 to 1000 across it
-		this.coordinatesSelect = AddSelect("Coordinates");
-		this.coordinatesSelect.title = "How this model gives a point on a remote desktop's screenshot";
-		for (const [value, text] of [["pixels", "Pixels"], ["thousandths", "0\u20131000"]]) {
-			const option = doc.createElement("option");
-			option.value = value;
-			option.textContent = text;
-			this.coordinatesSelect.appendChild(option);
-		}
-
 		this.settingsError = doc.createElement("div");
 		this.settingsError.className = "ares-error";
 		this.settingsError.setAttribute("role", "alert");
@@ -299,10 +288,6 @@ class Ares extends Window {
 
 		this.agentSelect.onchange = ()=> this.LoadModels(this.agentSelect.value);
 		this.modelSelect.onchange = ()=> this.SelectModel(this.modelSelect.value);
-		this.coordinatesSelect.onchange = ()=> {
-			this.args.coordinates = this.coordinatesSelect.value;
-			if (this.connection) this.coordinatePreferences.set(this.ConnectionKey(), this.coordinatesSelect.value);
-		};
 
 		this.reasoningRange.oninput = ()=> {
 			this.UpdateReasoningLabel();
@@ -665,7 +650,14 @@ class Ares extends Window {
 		}
 	}
 
-	async AnswerApproval(id, allow) {
+	//the calls that allowing the rest of a response allows: not whether to keep going, nor one that sends a credential to a host outside
+	//the devices database, which the user sees one by one
+	static AllowsRest(approval) {
+		return approval.name !== "keep_going" && approval.credential !== true;
+	}
+
+	//rest allows the call and the rest of the response, in either mode: the calls that wait, which the server answers too, and the ones to come
+	async AnswerApproval(id, allow, rest = false) {
 		const pending = this.pendingResponse;
 		const conversationId = this.args.conversationId;
 		if (this.isClosed || !this.canUse || !pending || this.approvalsInFlight.has(id) || this.approvalAnswers.has(id)) return;
@@ -680,12 +672,19 @@ class Ares extends Window {
 		Render();
 
 		try {
-			const response = await fetch(`ares/history/approve?id=${encodeURIComponent(conversationId)}&requestId=${encodeURIComponent(pending.requestId)}&call=${encodeURIComponent(id)}&allow=${allow}`, {method:"POST"});
+			const response = await fetch(`ares/history/approve?id=${encodeURIComponent(conversationId)}&requestId=${encodeURIComponent(pending.requestId)}&call=${encodeURIComponent(id)}&allow=${allow}${rest ? "&rest=true" : ""}`, {method:"POST"});
 			if (response.status !== 200) LOADER.HttpErrorHandler(response.status);
 			const result = await response.json();
 			if (result.error) throw new Error(result.error);
 
 			this.approvalAnswers.set(id, result.answered ? allow : undefined);
+			if (rest && result.answered) {
+				for (const approval of pending.approvals ?? []) {
+					if ((approval.allowed ?? null) === null && !this.approvalAnswers.has(approval.id) && Ares.AllowsRest(approval)) {
+						this.approvalAnswers.set(approval.id, true);
+					}
+				}
+			}
 		}
 		catch (ex) {
 			if (!this.isClosed && this.pendingResponse === pending) {
@@ -793,8 +792,7 @@ class Ares extends Window {
 		for (const [control, value] of [
 			[this.agentSelect, disabled || this.agents.length === 0],
 			[this.modelSelect, disabled || !this.modelCatalog || this.modelCatalog.agent.id !== this.agentSelect.value],
-			[this.reasoningRange, disabled || !this.connection || this.reasoningLevels.length <= 1],
-			[this.coordinatesSelect, disabled || !this.connection]
+			[this.reasoningRange, disabled || !this.connection || this.reasoningLevels.length <= 1]
 		]) {
 			if (control.disabled !== value) control.disabled = value;
 		}
@@ -932,8 +930,6 @@ class Ares extends Window {
 
 			this.ConfigureReasoningLevels();
 			this.args.reasoning = this.GetReasoningLevel();
-			this.coordinatesSelect.value = this.coordinatePreferences.get(this.ConnectionKey()) ?? "pixels";
-			this.args.coordinates = this.coordinatesSelect.value;
 		}
 		catch (ex) {
 			if (this.IsCurrentSettings(controller)) {
@@ -1368,14 +1364,11 @@ class Ares extends Window {
 			content.className = "ares-reasoning-text";
 			section.append(summary, content);
 
-			const incoming = reply.parentElement;
 			if (reply.classList.contains("ares-thinking")) {
 				Ares.RenderMarkdown(reply, "Reasoning...");
-				incoming.after(section);
+				Ares.SetPendingStatus(response, "Reasoning...");
 			}
-			else {
-				(response.querySelector(":scope > .ares-tools") ?? incoming).before(section);
-			}
+			(response.querySelector(":scope > .ares-tools") ?? reply.parentElement).before(section);
 		}
 
 		const followReasoning = content.scrollTop + content.clientHeight >= content.scrollHeight - 32;
@@ -1404,25 +1397,21 @@ class Ares extends Window {
 			section = doc.createElement("div");
 			section.className = "ares-tools";
 
-			const incoming = reply.parentElement;
-			const reasoning = response.querySelector(":scope > .ares-reasoning");
-			if (reasoning) {
-				reasoning.after(section);
-			}
-			else if (reply.classList.contains("ares-thinking")) {
-				incoming.after(section);
-			}
-			else {
-				incoming.before(section);
-			}
+			//below the reasoning, above the reply, so that while it thinks, "Thinking..." stays below the cards
+			reply.parentElement.before(section);
 		}
 
+		//the section counts the calls it shows, as next to each other, the calls of a terminal session share one card
 		const firstPending = section.querySelector(":scope > .ares-tool-pending");
-		for (const tool of (tools ?? []).slice(section.querySelectorAll(":scope > .ares-tool").length)) {
-			const card = Ares.CreateToolCard(doc, tool);
+		for (const tool of (tools ?? []).slice(section._toolCount ?? 0)) {
+			const previous = firstPending ? firstPending.previousElementSibling : section.lastElementChild;
+			if (Ares.JoinSessionCard(doc, previous, tool)) continue;
+
+			const card = Ares.SessionCallKey(tool) ? Ares.CreateSessionCard(doc, [tool]) : Ares.CreateToolCard(doc, tool);
 			if (tool.image) card.querySelector(":scope > .ares-tool-body")?.prepend(this.CreateImageThumbnail(tool.image, "The remote desktop's screenshot"));
 			section.insertBefore(card, firstPending);
 		}
+		section._toolCount = Math.max(section._toolCount ?? 0, tools?.length ?? 0);
 
 		const waiting = new Set(approvals.map(approval=> approval.id));
 		for (const entry of section.querySelectorAll(":scope > .ares-tool-pending")) {
@@ -1479,15 +1468,33 @@ class Ares extends Window {
 			box.appendChild(button);
 		}
 
+		//between allow and deny: allows this call and the rest of the response, in either mode
+		if (Ares.AllowsRest(approval)) {
+			const button = doc.createElement("button");
+			button.type = "button";
+			button.className = "ares-approval-rest";
+			button.title = "Allow this call and the rest of this response.";
+
+			const icon = doc.createElement("span");
+			icon.className = "ares-approval-icon";
+			icon.style.maskImage = "url(mono/fastforward.svg)";
+
+			const caption = doc.createElement("span");
+			caption.textContent = "Allow all";
+			button.append(icon, caption);
+			button.onclick = ()=> this.AnswerApproval(approval.id, true, true);
+			box.insertBefore(button, box.querySelector(":scope > .ares-approval-deny"));
+		}
+
 		const card = Ares.CreateToolCard(doc, {name:approval.name, arguments:approval.arguments, result:null, kind:approval.kind});
 
-		//a call that sends a vault credential to a host outside the devices database says which and where, on a line that wraps,
-		//as the one-line header may cut it short. It is asked in either mode
+		//a call that is asked in either mode says why, as the server tells it, such as which credential goes where or what outside content
+		//the response read, on a line that wraps, as the one-line header may cut it short
 		if (approval.always === true) {
-			const args = Ares.ParseToolJson(approval.arguments) ?? {};
+			const reason = typeof approval.reason === "string" && approval.reason.length > 0 ? `${approval.reason} ` : "";
 			const body = doc.createElement("div");
 			body.className = "ares-tool-body";
-			body.appendChild(Ares.CreateToolNote(doc, `Sends the vault credential ${args.credential ?? ""} to ${args.host ?? "a host"}, which is not in the devices database. Asked even when autonomous.`, "ares-tool-caution"));
+			body.appendChild(Ares.CreateToolNote(doc, `${reason}Asked even when autonomous.`, "ares-tool-caution"));
 			card.appendChild(body);
 		}
 
@@ -1501,12 +1508,18 @@ class Ares extends Window {
 		const busy = this.approvalsInFlight.has(approval.id);
 		const label = Ares.ToolLabel(approval.name, Ares.ParseToolJson(approval.arguments) ?? {}, null, approval);
 		const answers = Ares.TOOL_VIEWS[approval.name]?.answers; //a question, rather than a call to allow
+		const disabled = String(busy || allowed !== null || this.approvalAnswers.has(approval.id));
 
 		for (const button of entry.querySelectorAll(".ares-approval > button")) {
+			button.setAttribute("aria-disabled", disabled);
+			if (button.classList.contains("ares-approval-rest")) {
+				button.hidden = allowed !== null;
+				continue;
+			}
+
 			const allow = button.classList.contains("ares-approval-allow");
 			const caption = allowed === null ? (allow ? answers?.allow ?? "Allow" : answers?.deny ?? "Deny") : (allow ? answers?.allowed ?? "Allowed" : answers?.denied ?? "Denied");
 			button.hidden = allowed !== null && allow !== allowed;
-			button.setAttribute("aria-disabled", String(busy || allowed !== null || this.approvalAnswers.has(approval.id)));
 			button.lastChild.textContent = caption;
 			button.title = allowed === null && !answers ? `${caption} ${label}` : "";
 		}
@@ -1526,20 +1539,42 @@ class Ares extends Window {
 
 		const follow = this.IsScrolledToBottom();
 		const response = reply.closest(".ares-response");
-		if (thinking) {
-			reply.classList.remove("ares-thinking");
-			const details = response.querySelector(":scope > .ares-tools") ?? response.querySelector(":scope > .ares-reasoning");
-			if (details) {
-				const incoming = reply.parentElement;
-				const focused = incoming === incoming.ownerDocument.activeElement;
-				details.after(incoming);
-				if (focused) incoming.focus({preventScroll:true});
-			}
-		}
+		reply.classList.remove("ares-thinking"); //the reply takes its place, below the reasoning and the tools
 
 		Ares.RenderMarkdown(reply, text);
+		if (thinking) Ares.SetPendingStatus(response, "Thinking...");
 		this.UpdateResponseButtons(response);
 		if (follow) this.chatBox.scrollTop = this.chatBox.scrollHeight;
+	}
+
+	//A pending response's "Thinking...", right after the response in the chat box, so that it sticks to the bottom of the whole chat box,
+	//which an element within the response can not. It shows once the response has more than the placeholder bubble, which sticks itself
+	//until then: reasoning, tools or text, as the model can go on reasoning and calling tools after the text of a round.
+	//The reply keeps its busy status for screen readers, so this one is only seen
+	static CreatePendingStatus(response) {
+		Ares.PendingStatus(response)?.remove();
+
+		const doc = response.ownerDocument;
+		const wrapper = doc.createElement("div");
+		wrapper.className = "ares-pending-status";
+		wrapper.setAttribute("aria-hidden", "true");
+
+		const status = doc.createElement("div");
+		status.className = "ares-bubble ares-thinking";
+		Ares.RenderMarkdown(status, "Thinking...");
+
+		wrapper.appendChild(status);
+		response.after(wrapper);
+	}
+
+	static PendingStatus(response) {
+		const next = response?.nextElementSibling;
+		return next?.classList.contains("ares-pending-status") ? next : null;
+	}
+
+	static SetPendingStatus(response, text) {
+		const status = Ares.PendingStatus(response)?.firstElementChild;
+		if (status && status._markdownText !== text) Ares.RenderMarkdown(status, text);
 	}
 
 	CompletePendingResponse(text = null) {
@@ -1549,6 +1584,7 @@ class Ares extends Window {
 		reply.classList.remove("ares-thinking");
 		reply.removeAttribute("aria-busy");
 		reply.removeAttribute("role");
+		Ares.PendingStatus(response)?.remove();
 
 		if (text !== null) {
 			//an interrupted turn is saved without its reasoning and tool results
@@ -1905,7 +1941,7 @@ class Ares extends Window {
 			const response = await fetch(`ares/chat?id=${encodeURIComponent(connection.agent)}`, {
 				method: "POST",
 				headers: {"Content-Type":"application/json"},
-				body: JSON.stringify({model:connection.model, revision:connection.revision, text, conversationId, conversationRevision, requestId, reasoning:reasoning || undefined, coordinates:this.args.coordinates === "thousandths" ? "thousandths" : undefined, autonomous:this.args.autonomous === true, frames:images.length ? images : undefined}),
+				body: JSON.stringify({model:connection.model, revision:connection.revision, text, conversationId, conversationRevision, requestId, reasoning:reasoning || undefined, autonomous:this.args.autonomous === true, frames:images.length ? images : undefined}),
 				signal: controller.signal
 			});
 
@@ -1946,7 +1982,8 @@ class Ares extends Window {
 				}
 				else if (event.type === "approval" && request.accepted && typeof event.id === "string" && typeof event.name === "string" && typeof event.arguments === "string") {
 					const kind = typeof event.kind === "string" ? event.kind : undefined;
-					request.approvals = [...request.approvals, {id:event.id, name:event.name, arguments:event.arguments, allowed:null, kind, always:event.always === true}];
+					const reason = typeof event.reason === "string" ? event.reason : undefined;
+					request.approvals = [...request.approvals, {id:event.id, name:event.name, arguments:event.arguments, allowed:null, kind, always:event.always === true, reason, credential:event.credential === true}];
 					if (IsVisible() && renderFrame === null) renderFrame = requestAnimationFrame(RenderReply);
 					this.UpdateHistoryControls();
 				}
@@ -2021,7 +2058,9 @@ class Ares extends Window {
 		reply.setAttribute("role", "status");
 		reply.setAttribute("aria-busy", "true");
 
-		this.UpdateResponseButtons(reply.closest(".ares-response"));
+		const response = reply.closest(".ares-response");
+		Ares.CreatePendingStatus(response);
+		this.UpdateResponseButtons(response);
 		return reply;
 	}
 
@@ -2250,11 +2289,15 @@ class Ares extends Window {
 			target : args=> [args.device ?? args.user, `${args.days ?? 90} days`].filter(Boolean).join(" \u00b7 "),
 			render : (doc, body, args, result)=> Ares.RenderChangeResult(doc, body, result)
 		},
-		//after many rounds of tools a response asks whether to keep going, its answer stays as the card
+		//after many rounds of tools, or many of the calls a model asked for at once, a response asks whether to keep going,
+		//its answer stays as the card
 		keep_going : {
 			label   : (args, result)=> !result ? "Keep going?" : result.continued ? "Continued" : "Stopped",
 			icon    : "mono/ares.svg",
-			target  : (args, result)=> result ? `after ${args.rounds} rounds of tools` : `${args.rounds} rounds of tools so far`,
+			target  : (args, result)=> {
+				const progress = args.calls !== undefined ? `${args.ran} of ${args.calls} tools called at once` : `${args.rounds} rounds of tools`;
+				return result ? `after ${progress}` : `${progress} so far`;
+			},
 			oneLine : result=> !!result,
 			render  : ()=> {},
 			answers : {allow:"Continue", deny:"Stop", allowed:"Continued", denied:"Stopped"}
@@ -2741,10 +2784,62 @@ class Ares extends Window {
 		return {
 			label,
 			icon,
-			wide   : true,
-			target : args=> Ares.RemoteTarget(args, !!TakeOver),
-			render : (doc, body, args, result)=> Ares.RenderRemoteResult(doc, body, args, result, TakeOver)
+			wide    : true,
+			session : !!TakeOver,
+			target  : args=> Ares.RemoteTarget(args, !!TakeOver),
+			render  : (doc, body, args, result)=> Ares.RenderRemoteResult(doc, body, args, result, TakeOver)
 		};
+	}
+
+	//The calls of one terminal session that follow each other, with nothing between them, share one card. A session's read returns the
+	//output that came since the one before, so the card's output goes on where the last call's left off. A call that failed, or anything
+	//else between them, splits the card. Null for a call that does not join.
+	static SessionCallKey(tool) {
+		if (!Ares.TOOL_VIEWS[tool.name]?.session) return null;
+		const result = Ares.ParseToolJson(tool.result);
+		if (!result || result.error || typeof result.output !== "string") return null;
+		const session = result.session ?? Ares.ParseToolJson(tool.arguments)?.session;
+		return session ? `${tool.name}:${session}` : null;
+	}
+
+	//One card for calls of a session, in order: where the first went, what the latest did, and the output of all of them, with the latest's
+	//state and buttons. Its tooltip says what each call did
+	static CreateSessionCard(doc, calls) {
+		const parsed = calls.map(call=> ({args:Ares.ParseToolJson(call.arguments) ?? {}, result:Ares.ParseToolJson(call.result) ?? {}}));
+		const first = parsed[0].args, latest = parsed.at(-1);
+		const args = {...latest.args, device:first.device ?? latest.args.device, host:first.host ?? latest.args.host, port:first.port ?? latest.args.port};
+		const result = {...latest.result, output:parsed.map(call=> call.result.output).join("")};
+
+		const card = Ares.CreateToolCard(doc, {...calls.at(-1), arguments:JSON.stringify(args), result:JSON.stringify(result)});
+		const target = card.querySelector(":scope > .ares-tool-header > .ares-tool-target");
+		if (target) target.title = parsed.map(call=> Ares.RemoteTarget(call.args, true)).join("\n");
+
+		//whether the user scrolled back from the end of the output, which stays so when the next call joins
+		const output = card.querySelector(".ares-tool-output");
+		output?.addEventListener("scroll", ()=> output._scrolledBack = output.scrollTop + output.clientHeight < output.scrollHeight - 2, {passive:true});
+
+		card._sessionCalls = calls;
+		card._sessionKey = Ares.SessionCallKey(calls[0]);
+		return card;
+	}
+
+	//Joins a call to the card right before it when both are of the same session, in place of a card of its own. The output shows its end,
+	//where the new output is, unless the user scrolled back in it
+	static JoinSessionCard(doc, previous, tool) {
+		const key = Ares.SessionCallKey(tool);
+		if (!key || !previous?._sessionCalls || previous._sessionKey !== key) return false;
+
+		const oldOutput = previous.querySelector(".ares-tool-output");
+		const kept = oldOutput?._scrolledBack ? oldOutput.scrollTop : null;
+		const focused = previous.contains(doc.activeElement) ? doc.activeElement.dataset?.action : undefined;
+
+		const card = Ares.CreateSessionCard(doc, [...previous._sessionCalls, tool]);
+		previous.replaceWith(card);
+
+		const output = card.querySelector(".ares-tool-output");
+		if (output) output.scrollTop = kept ?? output.scrollHeight;
+		if (focused) card.querySelector(`button[data-action="${focused}"]`)?.focus({preventScroll:true});
+		return true;
 	}
 
 	static DESKTOP_PROTOCOLS = {
@@ -2822,6 +2917,8 @@ class Ares extends Window {
 
 		if (!session || result.closed) {
 			body.appendChild(note);
+			//the session's earlier cards lose their buttons too
+			if (session && result.session) queueMicrotask(()=> Ares.ApplySessionStateToAll(doc, result.session, "closed"));
 			return;
 		}
 
@@ -2844,7 +2941,7 @@ class Ares extends Window {
 			return button;
 		};
 
-		//the session stays open and shared, so it can still be closed from here. Every card of the session shows the same
+		//the session stays open and shared, so it can still be closed from here. Only its newest card shows the buttons
 		AddButton("Take over", "takeover", ()=> {
 			TakeOver(result.session, args);
 			Ares.ApplySessionStateToAll(doc, result.session, "takenover");
@@ -2868,6 +2965,17 @@ class Ares extends Window {
 
 		//a session A.R.E.S. reused may be in a window already
 		if (result.takenOver) Ares.ApplySessionState(actions, "takenover");
+
+		//once the card is in the chat, which follows its rendering
+		queueMicrotask(()=> Ares.ShowNewestSessionActions(actions));
+	}
+
+	//a session's buttons show on its newest card in the chat only: the same buttons on every card of the session add nothing
+	static ShowNewestSessionActions(actions) {
+		if (!actions.isConnected) return;
+		const chat = actions.closest(".ares-box") ?? actions.ownerDocument;
+		const cards = Array.from(chat.querySelectorAll(".ares-tool-actions[data-session]")).filter(other=> other.dataset.session === actions.dataset.session);
+		cards.forEach((other, i)=> other.hidden = i < cards.length - 1);
 	}
 
 	static ApplySessionStateToAll(doc, session, state) {

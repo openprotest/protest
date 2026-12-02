@@ -249,6 +249,42 @@ public class AresHistoryTests {
         }
     }
 
+    //Allowing the rest of a response allows the call, the other calls that wait and the ones to come, in either mode, outside content read or not.
+    //Not whether to keep going, nor a call that sends a credential to a host outside the devices database, which can not allow the rest either.
+    [Test]
+    public void AllowingTheRestAnswersAllButCredentials() {
+        string owner = "rest-" + Guid.NewGuid();
+        string requestId = Guid.NewGuid().ToString();
+        Ares.HistoryTurn turn = Ares.history.Begin(owner, null!, 0, requestId, "Fix the printer");
+        try {
+            string conversation = turn.Conversation.Id;
+            Ares.ToolApproval first = new Ares.ToolApproval(Guid.NewGuid().ToString(), "ping", "{}");
+            Ares.ToolApproval exposed = new Ares.ToolApproval(Guid.NewGuid().ToString(), "terminal_command", "{}", Always: true, Reason: "This response read outside content, from syslog, which could try to steer its next calls.");
+            Ares.ToolApproval credential = new Ares.ToolApproval(Guid.NewGuid().ToString(), "ssh_command", "{\"host\":\"10.0.0.5\",\"credential\":\"Lab login\"}", Always: true, Credential: true);
+            Task<bool> firstAnswer = Ares.history.RequestApproval(turn, first);
+            Task<bool> exposedAnswer = Ares.history.RequestApproval(turn, exposed);
+            Task<bool> credentialAnswer = Ares.history.RequestApproval(turn, credential);
+            Task<bool> keepGoing = Ares.history.RequestApproval(turn, new Ares.ToolApproval(Guid.NewGuid().ToString(), Ares.KEEP_GOING, "{\"rounds\":16}"));
+
+            Assert.Multiple(() => {
+                Assert.That(Ares.history.Approve(owner, conversation, requestId, credential.Id, true, rest: true), Is.False, "a credential's card allows only itself");
+                Assert.That(Ares.history.Approve(owner, conversation, requestId, first.Id, false, rest: true), Is.False, "the rest is only allowed");
+                Assert.That(Ares.history.Approve(owner, conversation, requestId, first.Id, true, rest: true), Is.True);
+
+                Assert.That(firstAnswer.IsCompletedSuccessfully && firstAnswer.Result, Is.True);
+                Assert.That(exposedAnswer.IsCompletedSuccessfully && exposedAnswer.Result, Is.True);
+                Assert.That(credentialAnswer.IsCompleted, Is.False);
+                Assert.That(keepGoing.IsCompleted, Is.False);
+
+                Assert.That(Ares.history.RequestApproval(turn, new Ares.ToolApproval(Guid.NewGuid().ToString(), "wmi_query", "{}", Always: true)), Is.Null, "nothing to ask");
+                Assert.That(Ares.history.RequestApproval(turn, new Ares.ToolApproval(Guid.NewGuid().ToString(), "wmi_query", "{}", Always: true, Credential: true)), Is.Not.Null);
+            });
+        }
+        finally {
+            Ares.history.Release(turn);
+        }
+    }
+
     [Test, NonParallelizable]
     public void ScheduledRetentionPurgesTheRegisteredHistoryCategory() {
         string owner = "retention-" + Guid.NewGuid();

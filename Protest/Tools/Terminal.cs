@@ -82,13 +82,15 @@ internal static partial class Terminal {
 
     internal static PtyOptions LocalShellOptions(Dictionary<string, string> environment = null) {
         string app = LocalShell();
-        Dictionary<string, string> env = OperatingSystem.IsWindows() ? new Dictionary<string, string>() : new Dictionary<string, string> {
-            ["TERM"] = "xterm-256color",
-            ["LANG"] = Environment.GetEnvironmentVariable("LANG") ?? "en_US.UTF-8"
-        };
+        Dictionary<string, string> env = OperatingSystem.IsWindows()
+            ? new Dictionary<string, string>()
+            : new Dictionary<string, string> {
+                ["TERM"] = "xterm-256color",
+                ["LANG"] = Environment.GetEnvironmentVariable("LANG") ?? "en_US.UTF-8"
+            };
 
-        if (!OperatingSystem.IsWindows()) {
-            foreach (KeyValuePair<string, string> pair in environment ?? []) {
+        if (!OperatingSystem.IsWindows() && environment is not null) {
+            foreach (KeyValuePair<string, string> pair in environment) {
                 env[pair.Key] = pair.Value;
             }
         }
@@ -99,7 +101,7 @@ internal static partial class Terminal {
             Cwd         = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
             Cols        = DEFAULT_COLS,
             Rows        = DEFAULT_ROWS,
-            Environment = env.Count == 0 ? null : env
+            Environment = env
         };
     }
 
