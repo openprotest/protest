@@ -24,6 +24,7 @@ public class AresToolTests {
 
     private HttpListener listener = null!;
     private int port;
+    private Func<Protest.Ares.TokenUsage, Task>? onUsage; //for the next chat
     private bool backdoor;
     private string sessionId = String.Empty;
 
@@ -63,6 +64,30 @@ public class AresToolTests {
             Assert.That(OfferedTools(payloads[0]), Is.EqualTo(new[] { "load_network" }));
             Assert.That(GatewayDescription(payloads[0]), Does.Contain(String.Join(", ", NETWORK_TOOLS)));
             Assert.That(OfferedTools(payloads[1]), Is.EquivalentTo(NETWORK_TOOLS));
+        });
+    }
+
+    //Every API call of a response is counted on its own: the one that only asked for tools, each round of tools, and the answer.
+    [Test]
+    public async Task UsageIsCountedForEveryCall() {
+        SignIn(Auth.PopulateAccessPath(["ares:write", "network utilities:write"]));
+        List<Protest.Ares.TokenUsage> usages = [];
+        onUsage = usage => { usages.Add(usage); return Task.CompletedTask; };
+
+        static string Counted(string reply, int input, int output) => reply[..^1] + $",\"prompt_eval_count\":{input},\"eval_count\":{output}}}";
+        try {
+            await ChatAsync(Counted(LOAD_TOOLS, 120, 8), Counted(ToolCall("dns_lookup", "{\"query\":\"localhost\"}"), 300, 15), ANSWER);
+        }
+        finally {
+            onUsage = null;
+        }
+
+        Assert.Multiple(() => {
+            Assert.That(usages, Has.Count.EqualTo(3), "one for each call");
+            Assert.That(usages[0], Is.EqualTo(new Protest.Ares.TokenUsage(120, 8)));
+            Assert.That(usages[1], Is.EqualTo(new Protest.Ares.TokenUsage(300, 15)));
+            Assert.That(usages[2].Estimated, Is.True, "the answer reported no usage");
+            Assert.That(usages[2].Input, Is.GreaterThan(300), "the request carries the tool round");
         });
     }
 
@@ -1495,7 +1520,7 @@ public class AresToolTests {
         }));
 
         try {
-            await Ares.FetchReplyAsync("ollama", "", "test-model", [new("user", "Ping 127.0.0.1")], provider, endpoint: "http://127.0.0.1:11434", ctx: ctx, usedTools: usedTools, approve: approve, frames: frames);
+            await Ares.FetchReplyAsync("ollama", "", "test-model", [new("user", "Ping 127.0.0.1")], provider, endpoint: "http://127.0.0.1:11434", ctx: ctx, usedTools: usedTools, approve: approve, frames: frames, onUsage: onUsage);
             return payloads;
         }
         finally {

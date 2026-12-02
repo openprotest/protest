@@ -432,7 +432,10 @@ internal static partial class Core {
                 await SendEvent(new { type = "tool", id = tool.Id, name = tool.Name, arguments = tool.Arguments, result = tool.Result, image, kind = tool.Kind }, generation);
             }, usedTools: turn.Conversation.Messages.Where(message => message.Tools is not null).SelectMany(message => message.Tools).Select(tool => tool.Name).ToArray(), approve: AskUserAsync,
             persona: frames.Length > 0 ? GUIDANCE_PERSONA : null, frames: frames, vision: blind is null, notify: value => SendEvent(value, generation), keepGoing: KeepGoingAsync,
-            thousandths: PointsInThousandths(agent.Type, model));
+            thousandths: PointsInThousandths(agent.Type, model), onUsage: async usage => {
+                RecordUsage(owner, agent.Name, agent.Type, model, usage);
+                await SendEvent(new { type = "usage", usage = history.AddUsage(turn, usage) }); //a stopped response's too, it runs as its call ends
+            });
 
             lock (mutex) {
                 current = ReadAgent(agent.Id) == agent;
@@ -531,7 +534,7 @@ internal static partial class Core {
     //Chat Completions refuses function tools with a reasoning level for its newer models.
     private static bool IsOpenAiCompatible(string type) => type is "xai" or "google";
 
-    internal static async Task<string> FetchReplyAsync(string type, string key, string model, Message[] messages, HttpClient client, CancellationToken token = default, string endpoint = null, Func<string, Task> onText = null, string reasoning = null, Func<string, Task> onReasoning = null, HttpListenerContext ctx = null, Func<ToolResult, Task> onTool = null, string[] usedTools = null, Func<ToolApproval[], Task<bool?[]>> approve = null, string persona = null, Frame[] frames = null, bool vision = true, Func<object, Task> notify = null, Func<object, Task<bool>> keepGoing = null, bool thousandths = false) {
+    internal static async Task<string> FetchReplyAsync(string type, string key, string model, Message[] messages, HttpClient client, CancellationToken token = default, string endpoint = null, Func<string, Task> onText = null, string reasoning = null, Func<string, Task> onReasoning = null, HttpListenerContext ctx = null, Func<ToolResult, Task> onTool = null, string[] usedTools = null, Func<ToolApproval[], Task<bool?[]>> approve = null, string persona = null, Frame[] frames = null, bool vision = true, Func<object, Task> notify = null, Func<object, Task<bool>> keepGoing = null, bool thousandths = false, Func<TokenUsage, Task> onUsage = null) {
         string address = type switch {
             "openai"    => "https://api.openai.com/v1/responses",
             "xai"       => "https://api.x.ai/v1/chat/completions",
@@ -606,6 +609,7 @@ internal static partial class Core {
         }
         else if (type is "xai" or "google") {
             payload["max_tokens"] = 4096;
+            if (onText is not null) payload["stream_options"] = new { include_usage = true }; //streamed, the usage comes only when asked for
             if (!String.IsNullOrEmpty(reasoning)) {
                 payload["reasoning_effort"] = reasoning;
             }
@@ -660,25 +664,34 @@ internal static partial class Core {
                 throw new HttpRequestException(ReadProviderError(type, response.StatusCode, body, key), null, response.StatusCode);
             }
 
-            ProviderReply reply;
-            if (onText is not null) {
-                using Stream stream = await response.Content.ReadAsStreamAsync(token);
-                using StreamReader reader = new StreamReader(stream, Encoding.UTF8);
-                reply = await ReadReplyStreamAsync(type, reader, emit, token, key, onReasoning);
-            }
-            else {
-                string responseBody = await response.Content.ReadAsStringAsync(token);
-                using JsonDocument doc = JsonDocument.Parse(responseBody);
-                JsonElement root = doc.RootElement;
-                if (root.ValueKind != JsonValueKind.Object) throw new JsonException("Invalid provider response");
-                if (IsProviderError(root)) throw new InvalidOperationException(ReadProviderError(type, null, root, key));
-#if DEBUG
-                LogProviderChatJson(responseBody, true);
-#endif
-                reply = ParseProviderReply(type, root);
-                if (onReasoning is not null && !String.IsNullOrEmpty(reply.Thinking)) {
-                    await onReasoning(reply.Thinking);
+            //Every call that got a response counts, the rounds of tools and the ones asked again among them, and one cut short too:
+            //what its provider reported before it broke off, or an estimate.
+            UsageReader usage = new UsageReader(type);
+            ProviderReply reply = null;
+            try {
+                if (onText is not null) {
+                    using Stream stream = await response.Content.ReadAsStreamAsync(token);
+                    using StreamReader reader = new StreamReader(stream, Encoding.UTF8);
+                    reply = await ReadReplyStreamAsync(type, reader, emit, token, key, onReasoning, usage);
                 }
+                else {
+                    string responseBody = await response.Content.ReadAsStringAsync(token);
+                    using JsonDocument doc = JsonDocument.Parse(responseBody);
+                    JsonElement root = doc.RootElement;
+                    if (root.ValueKind != JsonValueKind.Object) throw new JsonException("Invalid provider response");
+                    if (IsProviderError(root)) throw new InvalidOperationException(ReadProviderError(type, null, root, key));
+#if DEBUG
+                    LogProviderChatJson(responseBody, true);
+#endif
+                    usage.Read(root);
+                    reply = ParseProviderReply(type, root);
+                    if (onReasoning is not null && !String.IsNullOrEmpty(reply.Thinking)) {
+                        await onReasoning(reply.Thinking);
+                    }
+                }
+            }
+            finally {
+                if (onUsage is not null) await onUsage(CallUsage(usage, requestBody, reply));
             }
 
             //A model that calls tools after it was stopped is not run again.
@@ -897,7 +910,7 @@ internal static partial class Core {
         return null;
     }
 
-    private static async Task<ProviderReply> ReadReplyStreamAsync(string type, StreamReader reader, Func<string, Task> onText, CancellationToken token, string key, Func<string, Task> onReasoning) {
+    private static async Task<ProviderReply> ReadReplyStreamAsync(string type, StreamReader reader, Func<string, Task> onText, CancellationToken token, string key, Func<string, Task> onReasoning, UsageReader usage = null) {
         StringBuilder text = new StringBuilder();
         StringBuilder thinking = new StringBuilder();
         StringBuilder eventData = new StringBuilder();
@@ -955,6 +968,7 @@ internal static partial class Core {
 #if DEBUG
             LogProviderChatJson(data, true);
 #endif
+            usage?.Read(root);
 
             string delta = null;
             string reasoningDelta = null;

@@ -191,6 +191,7 @@ internal static class Router {
         ["/config/ares/save"]                    = new Route((ctx, username) => new(Ares.Core.Save(ctx, username)), "POST"),
         ["/config/ares/delete"]                  = new Route((ctx, username) => new(Ares.Core.Delete(ctx, username)), "POST"),
         ["/config/ares/test"]                    = new Route(async (ctx, username) => await Ares.Core.TestAsync(ctx, username), "POST"),
+        ["/config/ares/usage"]                   = new Route((ctx, username) => new(Ares.Core.GetUsage(ctx))),
 
         ["/ares/history/list"]                   = new Route((ctx, username) => new(Ares.Core.ListHistory(ctx))),
         ["/ares/history/get"]                    = new Route((ctx, username) => new(Ares.Core.GetHistory(ctx))),

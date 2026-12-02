@@ -1554,6 +1554,25 @@ class Window {
 	}
 
 	//The gateway refuses A.R.E.S.'s input while the window is in view only.
+	//A token count in short: 842, 1.5K, 12M, 1.25G.
+	static FormatTokens(count) {
+		if (count < 1_000) return String(count);
+		if (count < 1_000_000) return `${(count / 1_000).toFixed(count < 10_000 ? 1 : 0)}K`;
+		if (count < 1_000_000_000) return `${(count / 1_000_000).toFixed(count < 10_000_000 ? 1 : 0)}M`;
+		return `${(count / 1_000_000_000).toFixed(count < 10_000_000_000 ? 2 : 1)}G`;
+	}
+
+	//The parts of a token usage, a line each, for a tooltip.
+	static DescribeTokens(usage) {
+		const number = value=> Number(value ?? 0).toLocaleString();
+		const lines = [
+			`Input: ${number(usage.input)}${usage.cachedInput ? `, ${number(usage.cachedInput)} cached` : ""}${usage.cacheWrite ? `, ${number(usage.cacheWrite)} written to the cache` : ""}`,
+			`Output: ${number(usage.output)}${usage.reasoning ? `, ${number(usage.reasoning)} reasoning` : ""}`
+		];
+		if (usage.estimated) lines.push("Some of it is estimated: the provider did not report it.");
+		return lines;
+	}
+
 	static SendViewOnly(socket, viewOnly) {
 		if (socket && socket.readyState === socket.OPEN) {
 			socket.send(JSON.stringify({ares:"viewOnly", viewOnly}));

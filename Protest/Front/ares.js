@@ -34,6 +34,8 @@ class Ares extends Window {
 
 		this.canUse = false;
 		this.messages = [];
+		this.savedUsage = null;   //the tokens of the conversation's saved responses
+		this.pendingUsage = null; //and of the response it is giving
 		this.historyLoading = false;
 		this.historyDeleting = false;
 		this.historyNeedsReload = false;
@@ -139,6 +141,12 @@ class Ares extends Window {
 		this.chatBox = document.createElement("div");
 		this.chatBox.className = "ares-box";
 		this.chatPane.appendChild(this.chatBox);
+
+		this.tokenCounter = document.createElement("span");
+		this.tokenCounter.className = "ares-tokens";
+		this.tokenCounter.setAttribute("role", "status");
+		this.tokenCounter.hidden = true;
+		this.chatPane.appendChild(this.tokenCounter);
 
 		this.input = document.createElement("div");
 		this.input.contentEditable = "true";
@@ -256,14 +264,12 @@ class Ares extends Window {
 		this.settingsError.hidden = true;
 		this.settingsPanel.appendChild(this.settingsError);
 
-		//supervised asks before each tool runs, autonomous runs them without asking
 		this.modeButton = doc.createElement("button");
 		this.modeButton.type = "button";
 		this.modeButton.className = "ares-mode";
 		this.modeButton.onclick = ()=> this.SetAutonomous(this.args.autonomous !== true);
 		this.UpdateModeButton();
 
-		//the shared screen stays in the browser, its video only a source for screenshots
 		this.shareButton = doc.createElement("button");
 		this.shareButton.type = "button";
 		this.shareButton.className = "ares-composer-icon ares-share";
@@ -706,7 +712,10 @@ class Ares extends Window {
 		this.input.style.bottom = `${height + 16}px`;
 		this.stopButton.style.bottom = `${height + 24}px`;
 		this.input.style.maxHeight = `${Math.max(60, this.content.clientHeight - height - 56)}px`;
-		this.chatBox.style.bottom = `${height + this.input.offsetHeight + 24}px`;
+
+		const counter = this.tokenCounter.hidden ? 0 : this.tokenCounter.offsetHeight + 4;
+		this.tokenCounter.style.bottom = `${height + this.input.offsetHeight + 20}px`;
+		this.chatBox.style.bottom = `${height + this.input.offsetHeight + 24 + counter}px`;
 	}
 
 	ConnectionKey() {
@@ -1181,6 +1190,8 @@ class Ares extends Window {
 		this.messages = [];
 		this.lastBubble = null;
 		this.historyNeedsReload = false;
+		this.savedUsage = this.pendingUsage = null;
+		this.UpdateTokenCounter();
 
 		delete this.args.conversationId;
 		delete this.args.conversationRevision;
@@ -1315,6 +1326,7 @@ class Ares extends Window {
 				this.LoadHistoryList();
 			}
 			else if (saved.pending) {
+				if (saved.pending.usage) this.SetPendingUsage(saved.pending.usage);
 				this.RenderPendingReasoning(saved.pending.reasoningText ?? "");
 				this.RenderPendingTools(saved.pending.tools ?? [], saved.pending.approvals ?? []);
 				this.RenderPendingResponse(saved.pending.response ?? "");
@@ -1578,6 +1590,10 @@ class Ares extends Window {
 	}
 
 	CompletePendingResponse(text = null) {
+		this.savedUsage = Ares.SumUsage([this.savedUsage, this.pendingUsage]);
+		this.pendingUsage = null;
+		this.UpdateTokenCounter();
+
 		const reply = this.pendingResponse.bubble;
 		const response = reply.closest(".ares-response");
 		const follow = this.IsScrolledToBottom();
@@ -1665,6 +1681,8 @@ class Ares extends Window {
 			}
 
 			this.pendingResponse = saved.pending ?? null;
+			this.savedUsage = Ares.SumUsage(saved.messages.map(message=> message.usage));
+			this.pendingUsage = null;
 
 			if (this.pendingResponse) {
 				const pending = this.pendingResponse;
@@ -1686,6 +1704,7 @@ class Ares extends Window {
 				const reasoningText = request?.requestId === pending.requestId && request.reasoningText.length > (pending.reasoningText?.length ?? 0) ? request.reasoningText : pending.reasoningText;
 				const tools = request?.requestId === pending.requestId && request.tools.length > (pending.tools?.length ?? 0) ? request.tools : pending.tools;
 				const approvals = request?.requestId === pending.requestId ? request.approvals : pending.approvals;
+				this.pendingUsage = (request?.requestId === pending.requestId ? request.usage : null) ?? pending.usage ?? null;
 				this.RenderPendingReasoning(reasoningText ?? "");
 				this.RenderPendingTools(tools ?? [], approvals ?? []);
 				this.RenderPendingResponse(text ?? "");
@@ -1696,6 +1715,7 @@ class Ares extends Window {
 		}
 		finally {
 			this.restoringHistory = false;
+			this.UpdateTokenCounter();
 		}
 
 		this.args.conversationId = saved.id;
@@ -1999,6 +2019,10 @@ class Ares extends Window {
 					const kind = typeof event.kind === "string" ? event.kind : undefined;
 					request.tools.push({id:event.id, name:event.name, arguments:event.arguments, result:event.result, image, kind});
 					if (IsVisible() && renderFrame === null) renderFrame = requestAnimationFrame(RenderReply);
+				}
+				else if (event.type === "usage" && request.accepted && event.usage && typeof event.usage === "object") {
+					request.usage = event.usage;
+					if (IsVisible()) this.SetPendingUsage(event.usage);
 				}
 				else if (event.type === "delta" && request.accepted && typeof event.text === "string") {
 					request.responseText += event.text;
@@ -3715,6 +3739,50 @@ class Ares extends Window {
 	//grown is how much the content grew since the chat was last placed, which does not count as scrolling away
 	IsScrolledToBottom(grown = 0) {
 		return this.chatBox.scrollTop + this.chatBox.clientHeight - this.chatBox.scrollHeight + grown >= -96;
+	}
+
+	SetPendingUsage(usage) {
+		this.pendingUsage = usage;
+		this.UpdateTokenCounter();
+	}
+
+	//Token usage added up: every count, estimated when any part was.
+	static SumUsage(list) {
+		const parts = list.filter(usage=> usage && typeof usage === "object");
+		if (parts.length === 0) return null;
+
+		const sum = {input:0, output:0, cachedInput:0, cacheWrite:0, reasoning:0, calls:0, estimated:false};
+		for (const usage of parts) {
+			for (const key of ["input", "output", "cachedInput", "cacheWrite", "reasoning", "calls"]) {
+				if (Number.isFinite(usage[key])) sum[key] += usage[key];
+			}
+			sum.estimated ||= usage.estimated === true;
+		}
+		sum.total = sum.input + sum.output;
+		return sum;
+	}
+
+	UpdateTokenCounter() {
+		if (!this.tokenCounter) return;
+
+		const usage = Ares.SumUsage([this.savedUsage, this.pendingUsage]);
+		const hidden = !usage || usage.total === 0;
+		if (this.tokenCounter.hidden !== hidden) {
+			this.tokenCounter.hidden = hidden;
+			this.LayoutComposer(); //the chat makes room for it
+		}
+		if (hidden) return;
+
+		const text = `${usage.estimated ? "~" : ""}${Ares.FormatTokens(usage.total)} tokens`;
+		if (this.tokenCounter.textContent !== text) {
+			this.tokenCounter.textContent = text;
+		}
+
+		const title = [
+			`${usage.total.toLocaleString()} tokens in this conversation, in ${usage.calls.toLocaleString()} ${usage.calls === 1 ? "call" : "calls"}`,
+			...Ares.DescribeTokens(usage)
+		].join("\n");
+		if (this.tokenCounter.title !== title) this.tokenCounter.title = title;
 	}
 
 	static FormatTimestamp(time) {

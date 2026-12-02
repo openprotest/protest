@@ -220,7 +220,7 @@ public class AresScreenshotTests {
             Ares.Conversation imageOnly = Ares.history.Get(owner, conversations[^1]);
 
             Assert.Multiple(() => {
-                Assert.That(events, Is.EqualTo(new[] { "accepted", "delta", "delta", "done" }));
+                Assert.That(events, Is.EqualTo(new[] { "accepted", "delta", "delta", "usage", "done" }));
                 Assert.That(chats, Has.Count.EqualTo(4), "the vision model with the screenshot, the other one without, then the image alone and its question");
                 Assert.That(chats[0].GetProperty("messages")[0].GetProperty("content").GetString(), Is.EqualTo(Ares.GUIDANCE_PERSONA));
                 Assert.That(chats[0].GetProperty("messages")[1].GetProperty("images")[0].GetString(), Is.EqualTo(Convert.ToBase64String(JPEG)));

@@ -1173,7 +1173,7 @@ class Infrastructure extends Tabs {
 		this.aresAgentList.style.left = "20px";
 		this.aresAgentList.style.right = "20px";
 		this.aresAgentList.style.top = "80px";
-		this.aresAgentList.style.bottom = "20px";
+		this.aresAgentList.style.bottom = "276px";
 		this.aresAgentList.style.border = "rgb(82,82,82) solid 2px";
 		this.aresAgentList.addEventListener("keydown", event=> this.aresAgentListBox.Keydown(event));
 		this.tabsPanel.appendChild(this.aresAgentList);
@@ -1246,9 +1246,138 @@ class Infrastructure extends Tabs {
 			}
 		};
 
+		this.CreateAresUsage();
+
 		this.UpdateAuthorization();
 		this.GetAresAgents();
+		this.GetAresUsage();
 		this.AfterResize();
+	}
+
+	//Each user's tokens over a period, below the providers: a bar a user, and its parts on hover.
+	CreateAresUsage() {
+		const panel = document.createElement("div");
+		panel.style.position = "absolute";
+		panel.style.left = "20px";
+		panel.style.right = "20px";
+		panel.style.bottom = "20px";
+		panel.style.height = "240px";
+		panel.style.display = "flex";
+		panel.style.flexDirection = "column";
+		panel.style.gap = "8px";
+		this.tabsPanel.appendChild(panel);
+
+		const header = document.createElement("div");
+		header.style.display = "flex";
+		header.style.alignItems = "center";
+		header.style.gap = "8px";
+		panel.appendChild(header);
+
+		const title = document.createElement("div");
+		title.textContent = "Token usage by user";
+		title.style.fontWeight = "600";
+		title.style.flex = "1";
+		header.appendChild(title);
+
+		this.aresUsageDays = document.createElement("select");
+		this.aresUsageDays.setAttribute("aria-label", "Period");
+		for (const days of [1, 7, 30, 90, 365]) {
+			const option = document.createElement("option");
+			option.value = String(days);
+			option.textContent = days === 1 ? "Today" : `Last ${days} days`;
+			this.aresUsageDays.appendChild(option);
+		}
+		this.aresUsageDays.value = "30";
+		this.aresUsageDays.onchange = ()=> this.GetAresUsage();
+		header.appendChild(this.aresUsageDays);
+
+		this.aresUsageChart = document.createElement("div");
+		this.aresUsageChart.setAttribute("role", "list");
+		this.aresUsageChart.setAttribute("aria-label", "Token usage by user");
+		this.aresUsageChart.style.flex = "1";
+		this.aresUsageChart.style.overflowY = "auto";
+		this.aresUsageChart.style.border = "rgb(82,82,82) solid 2px";
+		this.aresUsageChart.style.borderRadius = "4px";
+		this.aresUsageChart.style.padding = "8px";
+		panel.appendChild(this.aresUsageChart);
+	}
+
+	async GetAresUsage() {
+		if (this.isClosed || this.args !== "ares" || !this.aresUsageChart?.isConnected) return;
+		const chart = this.aresUsageChart;
+		const request = this.aresUsageRequest = (this.aresUsageRequest ?? 0) + 1;
+
+		try {
+			const response = await fetch(`config/ares/usage?days=${encodeURIComponent(this.aresUsageDays.value)}`, {cache:"no-store"});
+			if (response.status !== 200) LOADER.HttpErrorHandler(response.status);
+			const json = await response.json();
+			if (json.error) throw json.error;
+			if (this.isClosed || this.aresUsageChart !== chart || request !== this.aresUsageRequest) return;
+			this.RenderAresUsage(json);
+		}
+		catch (ex) {
+			if (this.isClosed || this.aresUsageChart !== chart || request !== this.aresUsageRequest) return;
+			chart.textContent = String(ex);
+		}
+	}
+
+	RenderAresUsage(data) {
+		const chart = this.aresUsageChart;
+		chart.textContent = "";
+
+		const users = Array.isArray(data.users) ? data.users : [];
+		if (users.length === 0) {
+			const empty = document.createElement("div");
+			empty.textContent = "No tokens were used in this period.";
+			empty.style.opacity = ".7";
+			empty.style.padding = "8px";
+			chart.appendChild(empty);
+			return;
+		}
+
+		const max = Math.max(...users.map(user=> user.total), 1);
+
+		for (const user of users) {
+			const row = document.createElement("div");
+			row.setAttribute("role", "listitem");
+			row.style.display = "grid";
+			row.style.gridTemplateColumns = "minmax(80px, 160px) 1fr minmax(80px, max-content)";
+			row.style.alignItems = "center";
+			row.style.gap = "8px";
+			row.style.padding = "4px";
+			row.style.borderRadius = "4px";
+			row.onmouseenter = ()=> row.style.backgroundColor = "rgba(128,128,128,.15)";
+			row.onmouseleave = ()=> row.style.backgroundColor = "";
+
+			const name = document.createElement("div");
+			name.textContent = user.user;
+			name.style.overflow = "hidden";
+			name.style.textOverflow = "ellipsis";
+			name.style.whiteSpace = "nowrap";
+
+			const track = document.createElement("div");
+			track.style.height = "12px";
+			const bar = document.createElement("div");
+			bar.style.height = "100%";
+			bar.style.minWidth = "2px";
+			bar.style.width = `${user.total / max * 100}%`;
+			bar.style.borderRadius = "0 4px 4px 0";
+			bar.style.backgroundColor = "var(--clr-accent)";
+			track.appendChild(bar);
+
+			const value = document.createElement("div");
+			value.style.whiteSpace = "nowrap";
+			value.style.fontVariantNumeric = "tabular-nums";
+			value.textContent = `${user.estimated ? "~" : ""}${Window.FormatTokens(user.total)} tokens`;
+
+			row.title = [
+				`${user.user}: ${user.total.toLocaleString()} tokens in ${user.calls.toLocaleString()} ${user.calls === 1 ? "call" : "calls"}`,
+				...Window.DescribeTokens(user)
+			].join("\n");
+
+			row.append(name, track, value);
+			chart.appendChild(row);
+		}
 	}
 
 	async GetAresAgents() {

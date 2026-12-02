@@ -188,11 +188,18 @@ public class AresStreamingTests {
                 Assert.That(await Stop(Guid.NewGuid().ToString()), Is.False);
                 Assert.That(await Stop(requestId), Is.True);
 
+                //a call that got its response is counted, stopped or not
+                if (stopAt == "streaming") {
+                    using JsonDocument usage = JsonDocument.Parse((await reader.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds(5)))!);
+                    Assert.That(usage.RootElement.GetProperty("type").GetString(), Is.EqualTo("usage"));
+                }
+
                 using JsonDocument stopped = JsonDocument.Parse((await reader.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds(5)))!);
                 Assert.That(stopped.RootElement.GetProperty("type").GetString(), Is.EqualTo("error"));
                 Assert.That(stopped.RootElement.GetProperty("error").GetString(), Is.EqualTo("Response stopped."));
                 Assert.That(stopped.RootElement.GetProperty("historySaved").GetBoolean(), Is.True);
                 Assert.That(Ares.history.Get(owner, conversationId).Messages.Single().Status, Is.EqualTo("interrupted"));
+                Assert.That(Ares.history.Get(owner, conversationId).Messages.Single().Usage?.Calls, stopAt == "streaming" ? Is.EqualTo(1) : Is.Null, "a stopped response keeps the tokens it spent");
                 Assert.That(await Stop(requestId), Is.False, "The completed cancellation must release the active turn");
             }
 
@@ -226,11 +233,16 @@ public class AresStreamingTests {
             using JsonDocument lastDelta = JsonDocument.Parse((await reader.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds(5)))!);
             Assert.That(lastDelta.RootElement.GetProperty("text").GetString(), Is.EqualTo("!"));
 
+            using JsonDocument usage = JsonDocument.Parse((await reader.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds(5)))!);
+            Assert.That(usage.RootElement.GetProperty("type").GetString(), Is.EqualTo("usage"), "the call's tokens, as it ends");
+            Assert.That(usage.RootElement.GetProperty("usage").GetProperty("calls").GetInt32(), Is.EqualTo(1));
+
             using JsonDocument done = JsonDocument.Parse((await reader.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds(5)))!);
             Assert.That(done.RootElement.GetProperty("type").GetString(), Is.EqualTo("done"));
             Assert.That(await reader.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds(5)), Is.Null);
             await generation;
             Assert.That(Ares.history.Get(owner, conversationId).Messages.Last().ReasoningText, Is.EqualTo("Inspecting the input."));
+            Assert.That(Ares.history.Get(owner, conversationId).Messages.Last().Usage?.Calls, Is.EqualTo(1), "the reply keeps its tokens");
         }
         finally {
             headers.TrySetResult();
@@ -330,8 +342,13 @@ public class AresStreamingTests {
             return (new StreamReader(await response.Content.ReadAsStreamAsync()), conversationId, requestId);
         }
 
-        static async Task<JsonElement> Next(StreamReader reader) =>
-            JsonDocument.Parse((await reader.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds(10)))!).RootElement;
+        //the events of the response, without the tokens of its calls
+        static async Task<JsonElement> Next(StreamReader reader) {
+            while (true) {
+                JsonElement next = JsonDocument.Parse((await reader.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds(10)))!).RootElement;
+                if (next.GetProperty("type").GetString() != "usage") return next;
+            }
+        }
 
         try {
             (StreamReader supervised, string conversationId, string requestId) = await Chat(false);

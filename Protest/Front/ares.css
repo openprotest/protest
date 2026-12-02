@@ -1335,6 +1335,23 @@ A single entry's icon takes the place of the card's title, and its attributes ha
 	color: var(--clr-dark);
 }
 
+.ares-tokens {
+	position: absolute; /*its bottom follows the input's top*/
+	right: min(64px, 10%);
+	color: var(--clr-contrast);
+	max-width: 30%;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+	font-variant-numeric: tabular-nums;
+	opacity: .8;
+	cursor: default;
+}
+
+.ares-tokens[hidden] {
+	display: none;
+}
+
 .ares-mode {
 	flex: none;
 	display: inline-flex;
