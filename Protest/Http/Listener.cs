@@ -306,11 +306,6 @@ internal sealed class Listener {
     }
 
     private async Task<bool> CacheHandler(HttpListenerContext ctx, string path) {
-        string filePath = ctx.Request.Url.AbsolutePath;
-        if (filePath.EndsWith(".js", StringComparison.Ordinal) && ctx.Request.Url.Query.StartsWith("?v=", StringComparison.Ordinal)) {
-            path = filePath;
-        }
-
         if (!cache.cache.TryGetValue(path, out Cache.Entry entry)) return false;
 
         if (String.Equals(path, "/", StringComparison.Ordinal)) {
@@ -320,6 +315,17 @@ internal sealed class Listener {
             else {
                 entry = cache.cache.TryGetValue("/login", out Cache.Entry value) ? value : default;
             }
+        }
+
+        for (int i = 0; i < entry.headers.Length; i++) {
+            ctx.Response.AddHeader(entry.headers[i].Key, entry.headers[i].Value);
+        }
+
+        if (entry.etag is not null && IfNoneMatch(ctx.Request, entry.etag)) {
+            ctx.Response.StatusCode = (int)HttpStatusCode.NotModified;
+            ctx.Response.ContentLength64 = 0;
+            ctx.Response.Close();
+            return true;
         }
 
         string acceptEncoding = ctx.Request.Headers.Get("Accept-Encoding")?.ToLower() ?? String.Empty;
@@ -357,10 +363,6 @@ internal sealed class Listener {
         ctx.Response.ContentType = entry.contentType;
         ctx.Response.ContentLength64 = buffer?.Length ?? 0;
 
-        for (int i = 0; i < entry.headers.Length; i++) {
-            ctx.Response.AddHeader(entry.headers[i].Key, entry.headers[i].Value);
-        }
-
         try {
             if (buffer is not null) {
                 await ctx.Response.OutputStream.WriteAsync(buffer);
@@ -373,6 +375,24 @@ internal sealed class Listener {
 
         ctx.Response.Close();
         return true;
+    }
+
+    //weak comparison, a browser only sends back tags this server gave it
+    private static bool IfNoneMatch(HttpListenerRequest request, string etag) {
+        if (request.HttpMethod != "GET" && request.HttpMethod != "HEAD") return false;
+
+        string header = request.Headers.Get("If-None-Match");
+        if (String.IsNullOrEmpty(header)) return false;
+
+        string opaque = etag.StartsWith("W/", StringComparison.Ordinal) ? etag[2..] : etag;
+
+        foreach (string part in header.Split(',', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries)) {
+            if (part == "*") return true;
+            string candidate = part.StartsWith("W/", StringComparison.Ordinal) ? part[2..] : part;
+            if (String.Equals(candidate, opaque, StringComparison.Ordinal)) return true;
+        }
+
+        return false;
     }
 
     private static async Task<bool> DynamicHandler(HttpListenerContext ctx) {

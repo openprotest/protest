@@ -3,14 +3,20 @@
 #define BROTLI
 #endif
 
+#if DEBUG
+#define WATCHER
+#endif
+
 //#define SVG_TO_SVGZ
 #define SVG_TO_LIGHT
+
 
 using System.Collections.Concurrent;
 using System.Collections.Frozen;
 using System.Collections.Generic;
 using System.IO;
 using System.IO.Compression;
+using System.Security.Cryptography;
 using System.Text;
 using System.Threading.Tasks;
 
@@ -27,14 +33,13 @@ internal sealed class Cache {
         public byte[] brotli;
 #endif
         public string contentType;
+        public string etag;
         public KeyValuePair<string, string>[] headers;
     }
 
 #if DEBUG
     private long _raw = 0, _brotli = 0, _deflate = 0, _gzip = 0;
 #endif
-
-    public const uint CACHE_CONTROL_MAX_AGE = 14_400; //4h
 
     private readonly static FrozenDictionary<string, string> CONTENT_TYPE = new Dictionary<string, string>() {
         {"htm",  "text/html; charset=utf-8"},
@@ -74,18 +79,16 @@ internal sealed class Cache {
         //{"rar",  "application/x-rar-compressed"}
     }.ToFrozenDictionary();
 
-    private string birthdate;
     private readonly string path;
 
     public readonly ConcurrentDictionary<string, Entry> cache = new ConcurrentDictionary<string, Entry>();
 
-#if DEBUG
+#if WATCHER
     private FileSystemWatcher watcher;
     private readonly ConcurrentDictionary<string, byte> pendingReload = new ConcurrentDictionary<string, byte>();
 #endif
 
     public Cache(string path) {
-        birthdate = DateTime.UtcNow.ToString(Data.DATETIME_FORMAT);
         this.path = path;
 #if !DEBUG
         LoadStatic();
@@ -98,12 +101,14 @@ internal sealed class Cache {
         if (_deflate > 0) { Console.WriteLine($"  Deflate : {100 * _deflate / (_raw + 1),5}% {_raw,10} -> {_deflate,8}"); }
         if (_brotli > 0)  { Console.WriteLine($"  Brotli  : {100 * _brotli / (_raw + 1),5}% {_raw,10} -> {_brotli,8}"); }
         Console.WriteLine();
+#endif
 
+#if WATCHER
         InitializeWatcher();
 #endif
     }
 
-#if DEBUG
+#if WATCHER
     private void InitializeWatcher() {
         if (!Directory.Exists(path)) return;
 
@@ -200,7 +205,6 @@ internal sealed class Cache {
 
             HandleFile(GetRelativeName(file.FullName), bytes, false);
 
-            birthdate = DateTime.UtcNow.ToString(Data.DATETIME_FORMAT);
             KeepAlive.Broadcast(KeepAlive.MSG_FORCE_RELOAD.ToArray(), "/");
 
             Console.WriteLine($"Reloaded: {fullPath}");
@@ -214,7 +218,6 @@ internal sealed class Cache {
         cache.TryRemove($"{name}?light", out _);
 
         if (removed) {
-            birthdate = DateTime.UtcNow.ToString(Data.DATETIME_FORMAT);
             KeepAlive.Broadcast(KeepAlive.MSG_FORCE_RELOAD.ToArray(), "/");
             Console.WriteLine($"Removed: {fullPath}");
         }
@@ -339,8 +342,8 @@ internal sealed class Cache {
         byte[] pattern = "\"#202020\""u8.ToArray();
         byte[] target = "\"#c0c0c0\""u8.ToArray();
         if (name.StartsWith("/mono/") && name.EndsWith(".svg") && Data.ContainsBytesSequence(entry.bytes, pattern)) {
-            Data.ReplaceAllBytesSequence(entry.bytes, Encoding.UTF8.GetBytes("\"#202020\""), target);
             byte[] lightBytes = entry.bytes.ToArray();
+            Data.ReplaceAllBytesSequence(lightBytes, pattern, target);
             string lightName = $"{name}?light";
             Entry lightEntry = ConstructEntry(lightName, lightBytes, false, "svg");
             cache.AddOrUpdate(lightName, key => lightEntry, (key, existingValue) => lightEntry);
@@ -378,18 +381,17 @@ internal sealed class Cache {
             headers.Add(new KeyValuePair<string, string>("X-Content-Type-Options", "nosniff"));
         }
 
-        headers.Add(new KeyValuePair<string, string>("Last-Modified", birthdate));
         headers.Add(new KeyValuePair<string, string>("Referrer-Policy", "same-origin"));
+        headers.Add(new KeyValuePair<string, string>("Vary", "Accept-Encoding"));
 
+        string etag = null;
         if (name == "/" || name == "/login") {
             headers.Add(new KeyValuePair<string, string>("Cache-Control", "no-store"));
         }
         else {
-#if DEBUG
-            headers.Add(new KeyValuePair<string, string>("Cache-Control", "no-store"));
-#else
-            headers.Add(new KeyValuePair<string, string>("Cache-Control", $"max-age={CACHE_CONTROL_MAX_AGE}"));
-#endif
+            etag = $"W/\"{Convert.ToHexStringLower(SHA256.HashData(raw).AsSpan(0, 16))}\"";
+            headers.Add(new KeyValuePair<string, string>("Cache-Control", "no-cache"));
+            headers.Add(new KeyValuePair<string, string>("ETag", etag));
         }
 
         Entry entry = new Entry() {
@@ -402,6 +404,7 @@ internal sealed class Cache {
             brotli = brotli,
 #endif
             contentType = CONTENT_TYPE.TryGetValue(extension, out string value) ? value : "text/html; charset=utf-8",
+            etag = etag,
             headers = headers.ToArray()
         };
 

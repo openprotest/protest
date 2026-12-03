@@ -1,6 +1,8 @@
 global using NUnit.Framework;
 using System.Collections.Concurrent;
+using System.IO.Compression;
 using System.Net;
+using System.Net.Http.Headers;
 using System.Net.Sockets;
 using System.Text;
 using System.Text.Json;
@@ -99,16 +101,97 @@ public class ListenerTests {
         }
     }
 
+    //the urls stay the same between releases, the browser must revalidate a static file instead of keeping it for a while
     [TestCase("loader.js")]
-    [TestCase("ui.js")]
-    public async Task Listener_VersionedScript_ReturnsTheStaticAsset(string file) {
+    [TestCase("ui.css")]
+    [TestCase("mono/user.svg?light")]
+    public async Task StaticAsset_WithItsEtag_ReturnsNotModified(string file) {
         using HttpClient client = new HttpClient();
-        using HttpResponseMessage response = await client.GetAsync($"{baseUrl}/{file}?v=2");
+        using HttpResponseMessage first = await client.GetAsync($"{baseUrl}/{file}");
+        byte[] expected = await first.Content.ReadAsByteArrayAsync();
+        EntityTagHeaderValue? etag = first.Headers.ETag;
+
+        Assert.Multiple(() => {
+            Assert.That(first.StatusCode, Is.EqualTo(HttpStatusCode.OK));
+            Assert.That(first.Headers.CacheControl?.NoCache, Is.True);
+            Assert.That(first.Headers.CacheControl?.MaxAge, Is.Null);
+            Assert.That(first.Headers.Vary, Does.Contain("Accept-Encoding"));
+            Assert.That(etag, Is.Not.Null);
+        });
+
+        using HttpRequestMessage revalidate = new HttpRequestMessage(HttpMethod.Get, $"{baseUrl}/{file}");
+        revalidate.Headers.IfNoneMatch.Add(etag!);
+        using HttpResponseMessage notModified = await client.SendAsync(revalidate);
+        byte[] notModifiedBody = await notModified.Content.ReadAsByteArrayAsync();
+
+        Assert.Multiple(() => {
+            Assert.That(notModified.StatusCode, Is.EqualTo(HttpStatusCode.NotModified));
+            Assert.That(notModified.Headers.ETag, Is.EqualTo(etag));
+            Assert.That(notModified.Headers.CacheControl?.NoCache, Is.True);
+            Assert.That(notModifiedBody, Is.Empty);
+        });
+
+        //the 304 left the connection clean for the next request
+        Assert.That(await client.GetByteArrayAsync($"{baseUrl}/{file}"), Is.EqualTo(expected));
+    }
+
+    [Test]
+    public async Task StaticAsset_WithAnotherEtag_ReturnsTheFile() {
+        using HttpClient client = new HttpClient();
+        using HttpRequestMessage request = new HttpRequestMessage(HttpMethod.Get, $"{baseUrl}/loader.js");
+        request.Headers.IfNoneMatch.Add(new EntityTagHeaderValue("\"from-an-older-release\"", true));
+        using HttpResponseMessage response = await client.SendAsync(request);
 
         Assert.That(response.StatusCode, Is.EqualTo(HttpStatusCode.OK));
-        byte[] expected = await client.GetByteArrayAsync($"{baseUrl}/{file}");
-        byte[] actual = await response.Content.ReadAsByteArrayAsync();
-        Assert.That(actual, Is.EqualTo(expected));
+        Assert.That(await response.Content.ReadAsByteArrayAsync(), Is.Not.Empty);
+    }
+
+    //one weak tag covers the raw and compressed bodies, so they must hold the same content
+    [TestCase("loader.js")]
+    [TestCase("mono/user.svg", Description = "the dark icon a light one is made from")]
+    public async Task StaticAsset_EveryEncoding_HasTheSameContentAndEtag(string file) {
+        using HttpClient client = new HttpClient();
+        using HttpRequestMessage gzipRequest = new HttpRequestMessage(HttpMethod.Get, $"{baseUrl}/{file}");
+        gzipRequest.Headers.AcceptEncoding.ParseAdd("gzip");
+        using HttpResponseMessage gzip = await client.SendAsync(gzipRequest);
+        using HttpResponseMessage raw = await client.GetAsync($"{baseUrl}/{file}");
+
+        using GZipStream unzip = new GZipStream(await gzip.Content.ReadAsStreamAsync(), CompressionMode.Decompress);
+        using MemoryStream unzipped = new MemoryStream();
+        await unzip.CopyToAsync(unzipped);
+        byte[] rawBody = await raw.Content.ReadAsByteArrayAsync();
+
+        Assert.Multiple(() => {
+            Assert.That(gzip.Content.Headers.ContentEncoding, Does.Contain("gzip"));
+            Assert.That(raw.Content.Headers.ContentEncoding, Is.Empty);
+            Assert.That(raw.Headers.ETag?.IsWeak, Is.True);
+            Assert.That(gzip.Headers.ETag, Is.EqualTo(raw.Headers.ETag));
+            Assert.That(rawBody, Is.EqualTo(unzipped.ToArray()));
+        });
+    }
+
+    [Test]
+    public async Task StaticAsset_DarkAndLightIcon_HaveDifferentEtags() {
+        using HttpClient client = new HttpClient();
+        using HttpResponseMessage dark = await client.GetAsync($"{baseUrl}/mono/user.svg");
+        using HttpResponseMessage light = await client.GetAsync($"{baseUrl}/mono/user.svg?light");
+
+        Assert.That(light.Headers.ETag, Is.Not.EqualTo(dark.Headers.ETag));
+    }
+
+    //the root page is the app or the login page depending on the session, it is never stored or revalidated
+    [Test]
+    public async Task RootPage_IfNoneMatch_IsIgnored() {
+        using HttpClient client = new HttpClient();
+        using HttpRequestMessage request = new HttpRequestMessage(HttpMethod.Get, $"{baseUrl}/");
+        request.Headers.TryAddWithoutValidation("If-None-Match", "*");
+        using HttpResponseMessage response = await client.SendAsync(request);
+
+        Assert.Multiple(() => {
+            Assert.That(response.StatusCode, Is.EqualTo(HttpStatusCode.OK));
+            Assert.That(response.Headers.CacheControl?.NoStore, Is.True);
+            Assert.That(response.Headers.ETag, Is.Null);
+        });
     }
 
     [Test]
