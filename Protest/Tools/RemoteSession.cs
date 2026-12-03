@@ -14,9 +14,10 @@ using Porta.Pty;
 
 namespace Protest.Tools;
 
-//The sessions A.R.E.S. opens for a user: a local shell, SSH, a remote shell, telnet or a serial console. A session stays open until
-//A.R.E.S. or the user closes it, or the other end does. The user can take it over in its window and type in it too: A.R.E.S. keeps
-//its access and reads what they typed. Closing the window closes the session.
+//The sessions of a user's shells: a local shell, SSH, a remote shell, telnet or a serial console. A.R.E.S. opens some, the user
+//opens the others in their windows, and A.R.E.S. can use those too. A session stays open until A.R.E.S. or the user closes it, or
+//the other end does, and only the user closes one they opened. The user can take one A.R.E.S. opened over in its window and type
+//in it too: A.R.E.S. keeps its access and reads what they typed. Closing the window closes the session.
 //Credentials never pass through the model, each kind of session finds its own on the server.
 //The logs have a session's connection alone: opening it, or failing to, and closing it. What is done in it goes to its recording,
 //while session recording is on.
@@ -26,7 +27,7 @@ internal static partial class RemoteSession {
     private const int QUIET_MILLISECONDS = 800;      //a read ends once the output stops this long at a prompt
     private const int PAUSE_MILLISECONDS = 3000;     //or this long anywhere else, as a command can pause before it prints
 
-    internal enum State : byte { Open, TakenOver, Closed } //TakenOver: open, and in a window too
+    internal enum State : byte { Open, TakenOver, Closed } //TakenOver: open, and in a window too, as a session the user opened always is
 
     internal sealed record CommandResult(int? ExitCode, bool TimedOut, string Output);
 
@@ -42,7 +43,8 @@ internal static partial class RemoteSession {
     }
 
     //Kind is the window that takes it over: terminal, ssh, winrm, telnet or serial. Target names it in the log.
-    internal sealed class Session(string kind, string target, string owner, Channel channel, Protocols.SessionRecording recording) {
+    //Window is a session the user opened in their window, which A.R.E.S. found there.
+    internal sealed class Session(string kind, string target, string owner, Channel channel, Protocols.SessionRecording recording, bool window = false) {
         internal readonly string Id = Guid.NewGuid().ToString();
         internal readonly long Opened = Environment.TickCount64;
         internal readonly string Kind = kind;
@@ -50,6 +52,7 @@ internal static partial class RemoteSession {
         internal readonly string Owner = owner;
         internal readonly Channel Channel = channel;
         internal readonly Protocols.SessionRecording Recording = recording;
+        internal readonly bool Window = window;
         internal readonly Lock Gate = new Lock();
         internal readonly SemaphoreSlim SendLock = new SemaphoreSlim(1, 1); //output to the taking over window, in order
         internal readonly List<byte> Output = new List<byte>(); //the newest output, at most MAX_REPLAY_BYTES
@@ -58,7 +61,10 @@ internal static partial class RemoteSession {
         internal long LastOutput; //Environment.TickCount64
         internal State State;
         internal WebSocket Attached;
+        internal HttpListenerContext WindowContext; //the window's request, whose user has to stay signed in to see the output
+        internal int Controllers;    //the A.R.E.S. responses that work in the session now
         internal byte[] Carry = [];  //the start of a character split between chunks, for the window
+        internal volatile int Cols = Terminal.DEFAULT_COLS, Rows = Terminal.DEFAULT_ROWS; //the screen its output is laid out on, as the window resizes it
         internal TaskCompletionSource Changed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
 
         internal State CurrentState {
@@ -128,6 +134,7 @@ internal static partial class RemoteSession {
                 session.Recording?.WriteVideo(buffer, count);
 
                 WebSocket attached;
+                HttpListenerContext window;
                 lock (session.Gate) {
                     session.Output.AddRange(new ArraySegment<byte>(buffer, 0, count));
                     if (session.Output.Count > MAX_REPLAY_BYTES) {
@@ -138,10 +145,13 @@ internal static partial class RemoteSession {
 
                     session.LastOutput = Environment.TickCount64;
                     attached = session.Attached;
+                    window = session.WindowContext;
                     Signal(session);
                 }
 
                 if (attached is not null) {
+                    //the window's user signed out, or lost the permission: the session ends, as the window's connection did on its own
+                    if (window is not null && !Auth.IsAuthenticatedAndAuthorized(window, WindowPath(session.Kind))) break;
                     await SendToWindowAsync(session, attached, buffer.AsSpan(0, count).ToArray());
                 }
             }
@@ -155,7 +165,7 @@ internal static partial class RemoteSession {
         }
     }
 
-    //A window drops a connection on a text message that is not valid UTF-8: a character split between chunks waits for the rest.
+    //A character split between chunks waits for the rest.
     private static async Task SendToWindowAsync(Session session, WebSocket ws, byte[] data) {
         await session.SendLock.WaitAsync();
         try {
@@ -164,13 +174,57 @@ internal static partial class RemoteSession {
             session.Carry = bytes[length..];
 
             if (length > 0 && ws.State == WebSocketState.Open) {
-                await ws.SendAsync(new ArraySegment<byte>(bytes, 0, length), WebSocketMessageType.Text, true, CancellationToken.None);
+                await SendTextAsync(ws, bytes, 0, length);
             }
         }
         catch (Exception ex) when (ex is WebSocketException or ObjectDisposedException) { }
         finally {
             session.SendLock.Release();
         }
+    }
+
+    //A window drops its connection on a text message that is not valid UTF-8, which a host or a serial port at the wrong speed can send:
+    //such bytes show as the replacement character.
+    private static Task SendTextAsync(WebSocket ws, byte[] bytes, int start, int length) {
+        ReadOnlyMemory<byte> text = bytes.AsMemory(start, length);
+        if (!System.Text.Unicode.Utf8.IsValid(text.Span)) text = Encoding.UTF8.GetBytes(Encoding.UTF8.GetString(text.Span));
+        return ws.SendAsync(text, WebSocketMessageType.Text, true, CancellationToken.None).AsTask();
+    }
+
+    //A window's messages of its own go as binary, as the session's output is all text.
+    private static readonly byte[] CONTROLLED = "{\"ares\":\"control\",\"controlled\":true}"u8.ToArray();
+    private static readonly byte[] RELEASED   = "{\"ares\":\"control\",\"controlled\":false}"u8.ToArray();
+
+    //An A.R.E.S. response that works in the session counts as one of its controllers, from its first call to it until it ends. While it
+    //has any, its window shows "Controlled by A.R.E.S.".
+    internal static void Control(Session session, bool take) {
+        lock (session.Gate) {
+            session.Controllers = Math.Max(0, session.Controllers + (take ? 1 : -1));
+        }
+        _ = SendControlAsync(session);
+    }
+
+    //The window is told the state as it is when the message goes, so two changes that cross leave it right.
+    private static async Task SendControlAsync(Session session) {
+        try {
+            await session.SendLock.WaitAsync();
+            try {
+                WebSocket ws;
+                bool controlled;
+                lock (session.Gate) {
+                    ws = session.Attached;
+                    controlled = session.Controllers > 0;
+                }
+
+                if (ws?.State == WebSocketState.Open) {
+                    await ws.SendAsync(controlled ? CONTROLLED : RELEASED, WebSocketMessageType.Binary, true, CancellationToken.None);
+                }
+            }
+            finally {
+                session.SendLock.Release();
+            }
+        }
+        catch (Exception ex) when (ex is WebSocketException or ObjectDisposedException) { }
     }
 
     //Callers hold the gate.
@@ -182,6 +236,7 @@ internal static partial class RemoteSession {
 
     //Closes the connection, once, however it ends: A.R.E.S., the user, the other end, or the taking over window closing.
     //It is logged once, as the user when they close it, else as A.R.E.S.: the window that took it over logs nothing of its own.
+    //A session the user opened in their window is logged by the window's gateway, which logged its opening.
     internal static void End(Session session, string principal = null) {
         WebSocket attached;
         lock (session.Gate) {
@@ -201,7 +256,7 @@ internal static partial class RemoteSession {
             Logger.Debug(ex);
         }
 
-        Logger.Action(principal ?? AresOrigin(session.Owner), "Remote-access", $"Close {session.Target}");
+        if (!session.Window) Logger.Action(principal ?? AresOrigin(session.Owner), "Remote-access", $"Close {session.Target}");
 
         if (attached?.State == WebSocketState.Open) {
             _ = attached.CloseOutputAsync(WebSocketCloseStatus.NormalClosure, String.Empty, CancellationToken.None).ContinueWith(_ => { }, TaskScheduler.Default);
@@ -314,11 +369,14 @@ internal static partial class RemoteSession {
         if (session?.Kind == kind) {
             await session.SendLock.WaitAsync();
             try {
+                bool controlled = false;
                 lock (session.Gate) {
                     if (session.State == State.Open) {
                         session.State = State.TakenOver;
                         session.Attached = ws;
+                        session.WindowContext = ctx;
                         replay = session.Output.ToArray();
+                        controlled = session.Controllers > 0;
                         Signal(session);
                     }
                 }
@@ -331,9 +389,8 @@ internal static partial class RemoteSession {
                     session.Carry = replay[length..];
 
                     await WebSocketHelper.WsWriteText(ws, $"{{\"connected\":true,\"sessionRecording\":{(session.Recording is not null ? "true" : "false")}}}");
-                    if (length > start) {
-                        await ws.SendAsync(new ArraySegment<byte>(replay, start, length - start), WebSocketMessageType.Text, true, CancellationToken.None);
-                    }
+                    if (length > start) await SendTextAsync(ws, replay, start, length - start);
+                    if (controlled) await ws.SendAsync(CONTROLLED, WebSocketMessageType.Binary, true, CancellationToken.None);
                 }
             }
             catch (Exception ex) when (ex is WebSocketException or ObjectDisposedException) { }
@@ -349,7 +406,36 @@ internal static partial class RemoteSession {
         }
 
         Logger.Action(principal, "Remote-access", $"Take over {session.Target} from A.R.E.S.");
+        await ServeWindowAsync(ctx, ws, session, principal, wsPath);
+    }
 
+    //A connection the user opens in their window is a session of theirs, in the window from the start, which A.R.E.S. can find and use
+    //like one of its own, as the user sees. The window's gateway has connected it, and logs it as the user: it is not logged here.
+    //opened ties the session to how its connection ends, such as a shell's process exiting. Returns once the session is closed.
+    internal static async Task RunWindowAsync(HttpListenerContext ctx, WebSocket ws, string kind, string target, string owner, Channel channel, Protocols.SessionRecording recording, Action<Session> opened = null) {
+        Session session = new Session(kind, target, owner, channel, recording, true) {
+            State         = State.TakenOver,
+            Attached      = ws,
+            WindowContext = ctx
+        };
+
+        //before anything else is sent: the output, and A.R.E.S.'s control, which can come once the session is listed
+        try {
+            await WebSocketHelper.WsWriteText(ws, $"{{\"connected\":true,\"sessionRecording\":{(recording is not null ? "true" : "false")}}}");
+        }
+        catch (Exception ex) when (ex is WebSocketException or ObjectDisposedException) {
+            End(session, owner);
+            return;
+        }
+
+        sessions[session.Id] = session;
+        opened?.Invoke(session);
+        _ = Task.Run(() => PumpAsync(session));
+        await ServeWindowAsync(ctx, ws, session, owner, WindowPath(kind));
+    }
+
+    //What the window types goes to the connection, alongside A.R.E.S., and its size lays the output out. Closing it closes the session.
+    private static async Task ServeWindowAsync(HttpListenerContext ctx, WebSocket ws, Session session, string principal, string wsPath) {
         byte[] buffer = new byte[4096];
         try {
             while (ws.State == WebSocketState.Open) {
@@ -362,7 +448,7 @@ internal static partial class RemoteSession {
                 await session.Channel.Write(buffer.AsMemory(0, result.Count));
             }
         }
-        catch (Exception ex) when (ex is WebSocketException or ObjectDisposedException or IOException or OperationCanceledException or InvalidOperationException) { }
+        catch (Exception ex) when (ex is WebSocketException or ObjectDisposedException or IOException or OperationCanceledException or InvalidOperationException or TimeoutException) { }
 
         End(session, principal);
         await Terminal.CloseWebSocket(ws);
@@ -374,7 +460,12 @@ internal static partial class RemoteSession {
         try {
             using JsonDocument document = JsonDocument.Parse(buffer.AsMemory(0, count));
             if (!document.RootElement.TryGetProperty("cols", out JsonElement cols) || !document.RootElement.TryGetProperty("rows", out JsonElement rows)) return false;
-            session.Channel.Resize?.Invoke(Math.Max(1, cols.GetInt32()), Math.Max(1, rows.GetInt32()));
+            int width = Math.Max(1, cols.GetInt32()), height = Math.Max(1, rows.GetInt32());
+            session.Channel.Resize?.Invoke(width, height);
+            if (session.Channel.Resize is not null) {
+                session.Cols = width;
+                session.Rows = height;
+            }
             return true;
         }
         catch {
@@ -404,18 +495,18 @@ internal static partial class RemoteSession {
         return JsonSerializer.SerializeToUtf8Bytes(new { closed });
     }
 
-    //The chat asks once, when it shows a conversation, which of its sessions are still open: open, takenover,
-    //or closed for one that ended, or that is not the user's.
+    //The chat asks once, when it shows a conversation, which of its sessions are still open: open, takenover, window for one the user
+    //opened in their window, or closed for one that ended, or that is not the user's.
     public static byte[] StateHandler(HttpListenerContext ctx) {
         string principal = Auth.GetPrincipal(ctx);
         if (principal is null) return Data.CODE_NOT_FOUND.Array;
 
         string[] ids = (ctx.Request.QueryString["ids"] ?? String.Empty).Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
-        Dictionary<string, string> states = ids.Distinct().Take(200).ToDictionary(id => id, id => Find(id, principal)?.CurrentState switch {
+        Dictionary<string, string> states = ids.Distinct().Take(200).ToDictionary(id => id, id => Find(id, principal) is Session session ? session.CurrentState switch {
             State.Open      => "open",
-            State.TakenOver => "takenover",
+            State.TakenOver => session.Window ? "window" : "takenover",
             _               => "closed"
-        });
+        } : "closed");
 
         return JsonSerializer.SerializeToUtf8Bytes(states);
     }
@@ -477,34 +568,6 @@ internal static partial class RemoteSession {
         recording.MarkInteracted();
         recording.WriteVideo(transcript, transcript.Length);
         recording.Stop();
-    }
-
-    //The text as a terminal would show it: without escape sequences, with backspaces applied, the part of a line a carriage return
-    //wrote over left out, and without the other control characters.
-    [GeneratedRegex(@"\x1B\][^\x07\x1B]*(?:\x07|\x1B\\)|\x1B\[[0-?]*[ -/]*[@-~]|\x1B[ -/]*[0-~]")]
-    private static partial Regex EscapeSequences();
-
-    [GeneratedRegex(@"[\x00-\x07\x0B\x0C\x0E-\x1F\x7F]")]
-    private static partial Regex ControlCharacters();
-
-    internal static string PlainText(string text) {
-        string[] lines = EscapeSequences().Replace(text, String.Empty).Split('\n');
-        StringBuilder builder = new StringBuilder();
-
-        for (int i = 0; i < lines.Length; i++) {
-            string line = lines[i].TrimEnd('\r');
-            int carriage = line.LastIndexOf('\r');
-            if (carriage >= 0) line = line[(carriage + 1)..];
-
-            builder.Clear();
-            foreach (char c in line) {
-                if (c != '\b') builder.Append(c);
-                else if (builder.Length > 0) builder.Length--;
-            }
-
-            lines[i] = ControlCharacters().Replace(builder.ToString(), String.Empty);
-        }
-        return String.Join('\n', lines);
     }
 
     //Keeps the start and the end of long output, and says how much was left out between them.

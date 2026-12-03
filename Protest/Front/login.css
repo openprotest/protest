@@ -114,12 +114,40 @@ input[type="button"]:active {
 	animation: otp-in .8s 1 forwards;
 }
 
-#otpInput {
-	font-size: 16px;
+.otp-digits {
+	display: inline-flex;
+	justify-content: space-between;
+	width: 196px; /* same as the username and password inputs */
+	margin: 4px 40px 4px 0;
+}
+
+.otp-digits > input[type="text"] {
+	box-sizing: border-box;
+	width: 28px;
+	height: 34px;
+	margin: 0;
+	padding: 0;
+	border-radius: 4px;
+	font-size: 18px;
 	font-weight: bold;
 	font-family: monospace;
 	text-align: center;
-	letter-spacing: 12px;
+	transition: filter .4s, box-shadow .2s, transform .2s;
+}
+
+.glow:focus-within > .otp-digits > input {
+	filter: brightness(130%) drop-shadow(0 0 2px rgba(255,255,255,.6));
+}
+
+.otp-digits.light > input[type="text"] {
+	color: #202020;
+	background-color: rgb(224,224,224);
+	box-shadow: #202020 0 0 0 2px;
+}
+
+.otp-digits.light > input[type="text"]:focus {
+	filter: none;
+	box-shadow: #E87600 0 0 0 2px, rgba(232,118,0,.5) 0 0 8px 2px;
 }
 
 .noscript-warning {

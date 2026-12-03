@@ -115,7 +115,7 @@ class Telnet extends PtyHost {
 			if (json.connected) {
 				this.SetTitle(`Telnet - ${target}`);
 				this.statusBox.style.display = "none";
-				this.ws.onmessage = event=> this.HandleMessage(event.data);
+				this.AttachSession(this.ws, {tool:"telnet_session", target});
 
 				this.content.focus();
 				if (json.sessionRecording === true) this.ShowToast("This session is being recorded");

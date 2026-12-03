@@ -22,6 +22,7 @@ internal static class Issues {
     private const double RTT_STANDARD_DEVIATION_MULTIPLIER = 20.0;
 
     private const int CPU_UTILIZATION_THRESHOLD = 60;
+    private const int GPU_UTILIZATION_THRESHOLD = 80; //rendering, video and CAD keep a workstation's GPU busy, so the bar is higher and the issue a warning
     private const int MEMORY_USAGE_THRESHOLD    = 80;
     private const int DISK_SPACE_THRESHOLD      = 85;
     private const int DISK_IO_THRESHOLD         = 60;
@@ -252,6 +253,10 @@ internal static class Issues {
                 issues.Add(cpuIssue.Value);
             }
 
+            if (CheckGpuLifeline(device, ipString, out Issue? gpuIssue) && gpuIssue.HasValue) {
+                issues.Add(gpuIssue.Value);
+            }
+
             if (CheckMemoryLifeline(device, ipString, out Issue? memoryIssue) && memoryIssue.HasValue) {
                 issues.Add(memoryIssue.Value);
             }
@@ -432,11 +437,12 @@ internal static class Issues {
         return false;
     }
 
-    public static bool CheckCpuLifeline(Database.Entry device, string host, out Issue? cpuIssue) {
-        byte[] lifeline = Lifeline.LoadFile(device.filename, 3, "cpu");
+    //The mean of a percent record, [time][percent, 1 byte], over the last 3 days. A sample that barely moved within 5 minutes of the one before is left out.
+    private static bool LifelinePercentMean(string file, string type, out double mean) {
+        mean = 0;
+        byte[] lifeline = Lifeline.LoadFile(file, 3, type);
 
         if (lifeline is null || lifeline.Length < 9 * MIN_LIFELINE_ENTRIES) {
-            cpuIssue = null;
             return false;
         }
 
@@ -466,13 +472,15 @@ internal static class Issues {
         }
 
         if (count < MIN_LIFELINE_ENTRIES) {
-            cpuIssue = null;
             return false;
         }
 
-        double mean = (double)sum / count;
+        mean = (double)sum / count;
+        return true;
+    }
 
-        if (mean >= CPU_UTILIZATION_THRESHOLD) {
+    public static bool CheckCpuLifeline(Database.Entry device, string host, out Issue? cpuIssue) {
+        if (LifelinePercentMean(device.filename, "cpu", out double mean) && mean >= CPU_UTILIZATION_THRESHOLD) {
             device.attributes.TryGetValue("name", out Database.Attribute nameAttribute);
 
             cpuIssue = new Issue {
@@ -489,6 +497,27 @@ internal static class Issues {
         }
 
         cpuIssue = null;
+        return false;
+    }
+
+    public static bool CheckGpuLifeline(Database.Entry device, string host, out Issue? gpuIssue) {
+        if (LifelinePercentMean(device.filename, "gpu", out double mean) && mean >= GPU_UTILIZATION_THRESHOLD) {
+            device.attributes.TryGetValue("name", out Database.Attribute nameAttribute);
+
+            gpuIssue = new Issue {
+                severity   = SeverityLevel.warning,
+                message    = $"GPU utilization averaged {mean:F1}% over the last 3 days",
+                name       = nameAttribute?.value ?? String.Empty,
+                identifier = host,
+                category   = "GPU utilization",
+                source     = "Lifeline",
+                file       = device.filename,
+                isUser     = false,
+            };
+            return true;
+        }
+
+        gpuIssue = null;
         return false;
     }
 

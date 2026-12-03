@@ -647,6 +647,83 @@ public class AresToolTests {
         }
     }
 
+    //A Telnet window the user opened is a session of theirs that A.R.E.S. finds and uses, as the user sees: the loader names it, the session
+    //tool lists it as the user's own, and only the user closes it. Its window is told when A.R.E.S. controls it, apart from the output.
+    [Test]
+    public async Task TheUsersTelnetWindowIsASessionToUse() {
+        using FakeTelnetServer server = new FakeTelnetServer();
+        int appPort = FreePort();
+        Listener app = new Listener("127.0.0.1", (ushort)appPort, Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "../../../../Protest/Front")));
+        _ = app.StartAsync();
+        using ClientWebSocket window = new ClientWebSocket();
+
+        try {
+            SignIn(Auth.PopulateAccessPath(["ares:write", "telnet:write"]));
+            window.Options.SetRequestHeader("Cookie", $"{Auth.SESSION_COOKIE}={sessionId}");
+            window.Options.SetRequestHeader("Origin", $"http://127.0.0.1:{appPort}");
+            await window.ConnectAsync(new Uri($"ws://127.0.0.1:{appPort}/ws/telnet"), CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(10));
+            await window.SendAsync(Encoding.UTF8.GetBytes($"127.0.0.1:{server.Port}"), WebSocketMessageType.Text, true, CancellationToken.None);
+
+            StringBuilder shown = new StringBuilder();
+            List<string> told = new List<string>();
+            byte[] buffer = new byte[8192];
+            async Task Until(Func<bool> done) {
+                using CancellationTokenSource timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+                while (!done()) {
+                    WebSocketReceiveResult result = await window.ReceiveAsync(buffer, timeout.Token);
+                    if (result.MessageType == WebSocketMessageType.Close) return;
+                    string text = Encoding.UTF8.GetString(buffer, 0, result.Count);
+                    if (result.MessageType == WebSocketMessageType.Binary) told.Add(text); else shown.Append(text);
+                }
+            }
+            async Task Type(string text) => await window.SendAsync(Encoding.UTF8.GetBytes(text), WebSocketMessageType.Text, true, CancellationToken.None);
+
+            //the user logs in by hand
+            await Until(() => shown.ToString().Contains("Username: "));
+            await Type("admin\r");
+            await Until(() => shown.ToString().Contains("Password: "));
+            await Type("s3cret\r");
+            await Until(() => shown.ToString().Contains("switch# "));
+
+            RemoteSession.Session session = RemoteSession.List(sessionId, "telnet").Single();
+            string target = $"telnet 127.0.0.1:{server.Port}";
+
+            List<JsonDocument> payloads = await ChatAsync(LOAD_TOOLS, ToolCall("telnet_session", JsonSerializer.Serialize(new { session = session.Id, input = "echo from-ares", wait = 3 })), ANSWER);
+            using JsonDocument used = JsonDocument.Parse(ToolResults(payloads[^1]).Single());
+            await Until(() => shown.ToString().Contains("from-ares\r\n") && told.Count > 0);
+
+            string closing = ToolResults((await ChatAsync(LOAD_TOOLS, ToolCall("telnet_session", JsonSerializer.Serialize(new { session = session.Id, close = true })), ANSWER))[^1]).Single();
+
+            Assert.Multiple(() => {
+                Assert.That(session.Window, Is.True);
+                Assert.That(session.Target, Is.EqualTo(target));
+                Assert.That(ToolDescription(payloads[0], "load_remote_access"), Does.Contain($"{target} (in the user's window, with telnet_session)"), "the loader names the window");
+                Assert.That(ToolDescription(payloads[1], "telnet_session"), Does.Contain($"{session.Id} ({target}, the user's own, open in their window)"));
+                Assert.That(used.RootElement.GetProperty("output").GetString(), Does.Contain("from-ares"));
+                Assert.That(used.RootElement.GetProperty("window").GetBoolean(), Is.True);
+                Assert.That(used.RootElement.GetProperty("takenOver").GetBoolean(), Is.True);
+                Assert.That(shown.ToString(), Does.Contain("echo from-ares"), "the user sees what A.R.E.S. typed");
+                Assert.That(told, Does.Contain("{\"ares\":\"control\",\"controlled\":true}"), "the window shows that A.R.E.S. controls it");
+                Assert.That(closing, Does.Contain("only they close it"));
+                Assert.That(session.CurrentState, Is.EqualTo(RemoteSession.State.TakenOver), "the window stays connected");
+            });
+
+            //the response's end releases it
+            RemoteSession.Control(session, false);
+            await Until(() => told.Contains("{\"ares\":\"control\",\"controlled\":false}"));
+
+            await window.CloseAsync(WebSocketCloseStatus.NormalClosure, null, CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(10));
+            for (int i = 0; i < 50 && session.CurrentState != RemoteSession.State.Closed; i++) {
+                await Task.Delay(100);
+            }
+            Assert.That(session.CurrentState, Is.EqualTo(RemoteSession.State.Closed), "closing the window closes the session");
+        }
+        finally {
+            app.Stop();
+            foreach (RemoteSession.Session open in RemoteSession.List(sessionId, "telnet")) RemoteSession.End(open);
+        }
+    }
+
     //A device that names a vault credential logs in with it, before its saved username and password, like its page. With more than one,
     //the model is told their names and names the one to use. A credential that left the vault is reported. The login never reaches the model.
     [Test]
@@ -855,6 +932,35 @@ public class AresToolTests {
     [TestCase("Loading", false)]
     [TestCase("", false)]
     public void PromptsEndReads(string tail, bool prompt) => Assert.That(RemoteSession.EndsAtPrompt(tail), Is.EqualTo(prompt));
+
+    //Output reads as the terminal shows it: a line drawn again over itself is one line, as PSReadLine draws the input of a remote shell
+    //once for every piece of its echo, and so is a line that runs on past the edge of the screen.
+    [Test]
+    public void RedrawnLinesReadOnce() {
+        const string E = "\u001b";
+        string Redraw(string input, int end) => $"{E}[?25l{E}[9;27H{E}[93m{input}{E}[39;49m{E}[0m{E}[9;{end}H{E}[?25h";
+        string psReadLine = "PS C:\\Users\\it.assistant> " + Redraw("R", 28) + Redraw("Resolve-DnsName google.com", 53)
+            + Redraw($"Resolve-DnsName{E}[39;49m {E}[37mgoogle.com{E}[39;49m {E}[90m-Type{E}[39;49m {E}[37mA", 61) + "\r\n\r\nName\r\n";
+        string wrapping = "PS> " + $"{E}[5;5Habcdefghijklmnopqrstuvwxyz" + $"{E}[5;5Habcdefghijklmnopqrstuvwxyz!{E}[6;12H" + "\r\nok";
+
+        Assert.Multiple(() => {
+            Assert.That(RemoteSession.PlainText(psReadLine), Is.EqualTo("PS C:\\Users\\it.assistant> Resolve-DnsName google.com -Type A\n\nName\n"));
+            Assert.That(RemoteSession.PlainText(wrapping, 20, 10), Is.EqualTo("PS> abcdefghijklmnopqrstuvwxyz!\nok"));
+            Assert.That(RemoteSession.PlainText("$ lss\b\u001b[K\r\nfile"), Is.EqualTo("$ ls\nfile"), "readline backs over a character");
+            Assert.That(RemoteSession.PlainText("ab\bc"), Is.EqualTo("ac"));
+            Assert.That(RemoteSession.PlainText("Downloading 10%\rDownloading 100%\r\nDone"), Is.EqualTo("Downloading 100%\nDone"));
+            Assert.That(RemoteSession.PlainText($"{E}]0;title\u0007{E}[31mred{E}[0m {E}(Bplain\u0001"), Is.EqualTo("red plain"));
+            Assert.That(RemoteSession.PlainText("one\ntwo\r\n"), Is.EqualTo("one\ntwo\n"));
+            Assert.That(RemoteSession.PlainText($"old\r\n{E}[H{E}[2Jnew"), Is.EqualTo("old\nnew"), "a cleared screen keeps what it showed");
+            Assert.That(RemoteSession.PlainText($"cut {E}[3"), Is.EqualTo("cut"), "a sequence cut off at the end of a read");
+
+            //a read after input starts where the prompt of the read before it left the cursor
+            Assert.That(RemoteSession.PlainText($"{E}[?25l{E}[9;50Hping -n 4 1.1.1.1{E}[9;67H{E}[?25h\r\n\r\nPinging 1.1.1.1\r\n"), Is.EqualTo("ping -n 4 1.1.1.1\n\nPinging 1.1.1.1\n"));
+            Assert.That(RemoteSession.PlainText("Name    Type   \r\n----    ----   \r\nPS> "), Is.EqualTo("Name    Type\n----    ----\nPS>"), "a table's padding");
+            Assert.That(RemoteSession.PlainText("12345 789 abc", 10, 5), Is.EqualTo("12345 789 abc"), "the space a line runs on after");
+            Assert.That(RemoteSession.PlainText($"a\r\n{E}[5Gb"), Is.EqualTo("a\n    b"), "blanks between text");
+        });
+    }
 
     //A read after input waits for what the input printed: past a pause after the echo, and past older output that was not read yet,
     //which comes first. The commands print what their echo does not show.

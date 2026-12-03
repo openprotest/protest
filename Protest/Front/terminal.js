@@ -54,7 +54,7 @@ class Terminal extends PtyHost {
 			if (json.connected) {
 				this.SetTitle("Terminal");
 				this.statusBox.style.display = "none";
-				this.ws.onmessage = event=> this.HandleMessage(event.data);
+				this.AttachSession(this.ws, {tool:"terminal_session", target:null});
 
 				this.content.focus();
 				if (json.sessionRecording === true) this.ShowToast("This session is being recorded");

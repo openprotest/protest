@@ -1,0 +1,37 @@
+/*A.R.E.S.: the providers, and each user's token usage below them. A tab shorter than 480px fades the usage out, and the providers
+take its room, then give it back when it fades in. The tab is the query's container only while it shows A.R.E.S.*/
+.tabs-panel:has(> .infrastructure-ares-usage) {
+	container: infrastructure-ares / size;
+}
+
+/*over list.css's bottom for a list*/
+.list-listbox.infrastructure-ares-agents {
+	bottom: 276px;
+	transition: .2s;
+}
+
+.infrastructure-ares-usage {
+	position: absolute;
+	left: 20px;
+	right: 20px;
+	bottom: 20px;
+	height: 240px;
+	display: flex;
+	flex-direction: column;
+	gap: 8px;
+	transition: .2s;
+}
+
+/*a container's height is that of its content box: the tab's 480px, less its padding of 24px above and below*/
+@container infrastructure-ares (height < 432px) {
+	.list-listbox.infrastructure-ares-agents {
+		bottom: 20px;
+	}
+
+	/*hidden, it can not be reached, nor read, once it faded out*/
+	.infrastructure-ares-usage {
+		opacity: 0;
+		visibility: hidden;
+		transform: translateY(16px);
+	}
+}

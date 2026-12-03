@@ -171,6 +171,7 @@ class Vnc extends Window {
 						if (message.sessionRecording === true) sessionRecording = true;
 						if (message.ares === "screenshot") win.AnswerAresScreenshot(socket, message.id, message.outline === true);
 						if (message.ares === "clipboard") win.AnswerAresClipboard(socket, message.id, message.text);
+						if (message.ares === "control") win.SetAresControl(message.controlled === true);
 					}
 					catch {}
 				});
@@ -740,6 +741,12 @@ class Vnc extends Window {
 			this._lastClipboard = text;
 			this.rfb.clipboardPasteFrom(text);
 		}
+	}
+
+	//What the window is connected to, for the user to attach it to an A.R.E.S. message: the tool that works in it, its protocol and its host.
+	//Null while it is not connected. A recording is not a connection.
+	AresConnection() {
+		return this.rfb?._rfbConnectionState === "connected" && !this.args.isRecording ? {tool:"remote_desktop", kind:"vnc", target:this.args.host} : null;
 	}
 
 	//the selected screen, as it is shown, like a saved screenshot

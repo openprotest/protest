@@ -22,6 +22,7 @@ internal static partial class Core {
     private const int MAX_CHANGE_VALUE = 200; //characters of a changed value, a long one is cut
 
     private const int CPU_THRESHOLD    = 60; //like the issues scan, the share of samples over it is reported
+    private const int GPU_THRESHOLD    = 60;
     private const int DISK_IO_THRESHOLD = 60;
 
     private static readonly JsonSerializerOptions monitoringJson = new JsonSerializerOptions { DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull };
@@ -67,13 +68,14 @@ internal static partial class Core {
 
         object[] ping = hosts.Select(host => PingHistory(host, from, since)).Where(summary => summary is not null).ToArray();
         object cpu    = PercentHistory(Lifeline.LoadSince("cpu", file, from), since, CPU_THRESHOLD);
+        object gpu    = PercentHistory(Lifeline.LoadSince("gpu", file, from), since, GPU_THRESHOLD);
         object diskIo = PercentHistory(Lifeline.LoadSince("diskio", file, from), since, DISK_IO_THRESHOLD);
         object memory = MemoryHistory(Lifeline.LoadSince("memory", file, from), since);
         object[] disks = DiskHistory(Lifeline.LoadSince("disk", file, from), since);
         object printer = PrinterHistory(Lifeline.LoadSince("printcount", file, from), since);
         object network = SwitchHistory(Lifeline.LoadSince("switchcount", file, from), Lifeline.LoadSince("switchstpchanges", file, from), since);
 
-        bool any = ping.Length > 0 || cpu is not null || diskIo is not null || memory is not null || disks.Length > 0 || printer is not null || network is not null;
+        bool any = ping.Length > 0 || cpu is not null || gpu is not null || diskIo is not null || memory is not null || disks.Length > 0 || printer is not null || network is not null;
 
         return JsonSerializer.SerializeToUtf8Bytes(new {
             device  = DeviceName(file),
@@ -81,6 +83,7 @@ internal static partial class Core {
             every   = $"{Lifeline.intervalHours} hours",
             ping    = ping.Length > 0 ? ping : null,
             cpu,
+            gpu,
             memory,
             disks   = disks.Length > 0 ? disks : null,
             diskIo,
@@ -111,7 +114,7 @@ internal static partial class Core {
         };
     }
 
-    //cpu and diskio: [time][percent, 1 byte]
+    //cpu, gpu and diskio: [time][percent, 1 byte]. The GPU's is its busiest engine, as Task Manager tells it.
     private static object PercentHistory(byte[] data, long since, int threshold) {
         (long time, byte percent)[] samples = LifelineRecords(data, 9, since).Select(record => (record.time, data[record.at])).ToArray();
         if (samples.Length == 0) return null;

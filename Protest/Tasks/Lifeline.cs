@@ -275,7 +275,7 @@ internal static partial class Lifeline {
 
     [SupportedOSPlatform("windows")]
     private static void WmiQuery(string file, string host) {
-        byte cpuIdle = 255, diskIo = 255;
+        byte cpuIdle = 255, gpuUsage = 255, diskIo = 255;
         ulong memoryFree = 0, memoryTotal = 0;
 
         List<byte> diskCaption = new List<byte>();
@@ -302,6 +302,18 @@ internal static partial class Lifeline {
             }
         }
         catch (Exception ex) when (ex.Message.Contains("invalid query", StringComparison.OrdinalIgnoreCase)) { }
+        catch (Exception ex) {
+            Logger.Debug(ex);
+        }
+
+        try {
+            using ManagementObjectSearcher searcher = new ManagementObjectSearcher(scope, new SelectQuery("SELECT Name, UtilizationPercentage FROM Win32_PerfFormattedData_GPUPerformanceCounters_GPUEngine WHERE UtilizationPercentage != 0"));
+            using ManagementObjectCollection engines = searcher.Get();
+            gpuUsage = GpuUsage(engines.Cast<ManagementObject>()
+                .Where(o => o is not null)
+                .Select(o => (o.GetPropertyValue("Name")?.ToString(), Convert.ToUInt64(o.GetPropertyValue("UtilizationPercentage")))));
+        }
+        catch (ManagementException ex) when (ex.ErrorCode is ManagementStatus.InvalidClass or ManagementStatus.InvalidQuery) { }
         catch (Exception ex) {
             Logger.Debug(ex);
         }
@@ -377,6 +389,21 @@ internal static partial class Lifeline {
                 }
             }
 
+            if (gpuUsage != 255) {
+                string dirGpu = Path.Join(Data.DIR_LIFELINE, "gpu", file);
+                if (!Directory.Exists(dirGpu)) { Directory.CreateDirectory(dirGpu); }
+
+                try {
+                    using FileStream stream = new FileStream(Path.Join(dirGpu, $"{now:yyyyMM}"), FileMode.Append);
+                    using BinaryWriter writer = new BinaryWriter(stream, Encoding.UTF8, false);
+                    writer.Write(((DateTimeOffset)now).ToUnixTimeMilliseconds()); //8 bytes
+                    writer.Write(gpuUsage); //1 byte
+                }
+                catch (Exception ex) {
+                    Logger.Debug(ex);
+                }
+            }
+
             if (diskIo != 255) {
                 string dirDiskIo = Path.Join(Data.DIR_LIFELINE, "diskio", file);
                 if (!Directory.Exists(dirDiskIo)) { Directory.CreateDirectory(dirDiskIo); }
@@ -429,6 +456,22 @@ internal static partial class Lifeline {
                 }
             }
         }
+    }
+
+    //The GPU usage as Task Manager tells it: each engine's utilization adds up over the processes that use it, and the busiest engine of any adapter is the usage.
+    //An engine instance is named pid_{process}_luid_{adapter}_phys_{n}_eng_{n}_engtype_{type}, the part from luid on names the engine.
+    internal static byte GpuUsage(IEnumerable<(string name, ulong percent)> engines) {
+        Dictionary<string, ulong> perEngine = new Dictionary<string, ulong>(StringComparer.OrdinalIgnoreCase);
+
+        foreach ((string name, ulong percent) in engines) {
+            if (String.IsNullOrEmpty(name)) continue;
+            int luid = name.IndexOf("luid_", StringComparison.OrdinalIgnoreCase);
+            string engine = luid >= 0 ? name[luid..] : name;
+            perEngine[engine] = perEngine.GetValueOrDefault(engine) + percent;
+        }
+
+        ulong busiest = perEngine.Count > 0 ? perEngine.Values.Max() : 0;
+        return (byte)Math.Min(busiest, 100);
     }
 
     private static void SnmpPrinterQuery(string file, string host, string _profile, SnmpProfiles.Profile[] snmpProfiles) {
@@ -646,7 +689,7 @@ internal static partial class Lifeline {
         }
     }
 
-    private static readonly string[] FILE_TYPES = ["cpu", "memory", "disk", "diskio", "printcount", "switchcount", "switchstpchanges"];
+    private static readonly string[] FILE_TYPES = ["cpu", "memory", "gpu", "disk", "diskio", "printcount", "switchcount", "switchstpchanges"];
 
     //the months that hold data, per type, for a device file and its ping host
     public static byte[] ListMonths(HttpListenerContext ctx) {

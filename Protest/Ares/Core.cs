@@ -242,6 +242,8 @@ internal static partial class Core {
             return frameError.Length == 0 ? Data.CODE_INVALID_ARGUMENT.Array : Error(frameError);
         }
 
+        if (ReadConnections(root, out AttachedConnection[] connections) is not null) return Data.CODE_INVALID_ARGUMENT.Array;
+
         //Older clients may start a new conversation with one user message, never supply saved history.
         if (text is null && ReadMessages(root) is Message[] legacy && legacy.Length == 1) text = legacy[0].Content;
 
@@ -288,7 +290,7 @@ internal static partial class Core {
         HistoryTurn turn;
         Message[] messages;
         try {
-            turn = history.Begin(owner, conversationId, conversationRevision, requestId, text, agent.Id, agent.Name, model, reasoning, frames.Length, autonomous);
+            turn = history.Begin(owner, conversationId, conversationRevision, requestId, text, agent.Id, agent.Name, model, reasoning, frames.Length, autonomous, connections);
         }
         catch (Exception ex) when (ex is InvalidOperationException or ArgumentException) {
             return Error(ex.Message);
@@ -305,7 +307,7 @@ internal static partial class Core {
             context.Add(new Message("assistant", turn.Conversation.Messages[++i].Content));
         }
 
-        context.Add(new Message("user", text));
+        context.Add(new Message("user", WithConnections(text, connections)));
         messages = context.ToArray();
 
         if (JsonSerializer.SerializeToUtf8Bytes(messages, jsonOptions).Length > MAX_CHAT_PAYLOAD) {
@@ -473,6 +475,9 @@ internal static partial class Core {
             error = "Unable to get a response from this agent";
         }
 
+        //the windows it worked in are no longer controlled by it
+        ReleaseControl(ctx);
+
         Conversation saved = null;
         try {
             saved = history.Complete(turn, reply.ToString(), complete ? "completed" : "interrupted", agent.Id, agent.Name, agent.Type, model, reasoning, error);
@@ -498,10 +503,10 @@ internal static partial class Core {
         return null;
     }
 
-    //An earlier message as the model reads it again. Its images are not kept: one that was only images says it had them,
-    //as providers refuse an empty message.
+    //An earlier message as the model reads it again, with the connections attached to it. Its images are not kept: one that was
+    //only images says it had them, as providers refuse an empty message.
     private static string ContextText(HistoryMessage message) =>
-        message.Content.Length > 0 || message.Screenshots is not > 0 ? message.Content : $"[{ImageCount(message.Screenshots.Value)}]";
+        WithConnections(message.Content.Length > 0 || message.Screenshots is not > 0 ? message.Content : $"[{ImageCount(message.Screenshots.Value)}]", message.Connections);
 
     private static string ImageCount(int count) => count == 1 ? "1 image" : $"{count} images";
 
@@ -578,7 +583,7 @@ internal static partial class Core {
             if (authorizedTools.Length == 0) return;
             payload["tools"] = ProviderTools(type, toolGroups.Where(group => groups.Contains(group.Name)).SelectMany(group => loaded.Contains(group.Name)
                 ? authorizedTools.Where(tool => tool.Group == group.Name).Select(tool => DescribeRemote(tool, ctx, authorizedTools, thousandths))
-                : [ToolGateway(group, authorizedTools)]));
+                : [ToolGateway(group, authorizedTools, ctx)]));
             if (type == "openai" || IsOpenAiCompatible(type)) payload["tool_choice"] = "auto";
         }
 

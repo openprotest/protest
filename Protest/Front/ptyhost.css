@@ -10,6 +10,11 @@
 	height: 100%;
 }
 
+/*"Controlled by A.R.E.S." over the terminal's layers, such as its search highlights*/
+.win-content.pty-content>.win-ares-badge {
+	z-index: 12;
+}
+
 .pty-content .xterm-viewport,
 .pty-content .xterm-scrollable-element {
 	background-color: transparent !important;

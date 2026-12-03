@@ -14,6 +14,7 @@ class Issues extends List {
 		"Password"          : "url(mono/lock.svg)",
 		"Network"           : "url(mono/portscan.svg)",
 		"CPU utilization"   : "url(mono/cpu.svg)",
+		"GPU utilization"   : "url(mono/videocard.svg)",
 		"Memory usage"      : "url(mono/ram.svg)",
 		"Disk space"        : "url(mono/hdd.svg)",
 		"Disk I/O"          : "url(mono/ssd.svg)",

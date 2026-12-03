@@ -109,7 +109,7 @@ internal static class WinRM {
 
     [SupportedOSPlatform("windows")]
     private static Task RunWindowsAsync(HttpListenerContext ctx, WebSocket ws, string origin, string host) =>
-        Terminal.RunPtyAsync(ctx, ws, origin, SessionOptions(host), "/ws/winrm", $"Open remote shell to {host}", "winrm", host, 0, null);
+        Terminal.RunPtyAsync(ctx, ws, origin, SessionOptions(host), "winrm", $"remote shell to {host}", host);
 
     //A.R.E.S.: the remote shell of the Remote shell window, as the account Pro-test runs as.
     [SupportedOSPlatform("windows")]

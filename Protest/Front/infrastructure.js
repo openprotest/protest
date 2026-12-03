@@ -1,6 +1,7 @@
 "use strict";
 class Infrastructure extends Tabs {
 	static SMTP_PROVIDERS = ["SMTP server", "Outlook", "Gmail"];
+	static ARES_USAGE_DAYS = [1, 7, 30, 90, 365];
 
 	constructor(args) {
 		super();
@@ -8,6 +9,7 @@ class Infrastructure extends Tabs {
 		this.args = args ?? "";
 
 		Window.AddCssDependencies("list.css");
+		Window.AddCssDependencies("infrastructure.css");
 
 		this.SetTitle("Infrastructure");
 		this.SetIcon("mono/infrastructure.svg");
@@ -253,7 +255,7 @@ class Infrastructure extends Tabs {
 		const categories = [
 			{ key: "devicetimeline", label: "Device timeline",    icon: "mono/timeline.svg",     endpoint: "config/dataretention/devicetimeline", defaultDays: 365, description: "Historical attribute snapshots kept whenever a device changes." },
 			{ key: "usertimeline",   label: "User timeline",      icon: "mono/timeline.svg",     endpoint: "config/dataretention/usertimeline",   defaultDays: 365, description: "Historical attribute snapshots kept whenever a user changes." },
-			{ key: "lifeline",       label: "Lifeline",           icon: "mono/lifeline.svg",     endpoint: "config/dataretention/lifeline",       defaultDays: 365, description: "Historical ping, CPU, memory, disk, and printer/switch counters." },
+			{ key: "lifeline",       label: "Lifeline",           icon: "mono/lifeline.svg",     endpoint: "config/dataretention/lifeline",       defaultDays: 365, description: "Historical ping, CPU, memory, GPU, disk, and printer/switch counters." },
 			{ key: "lastseen",       label: "Last seen",          icon: "mono/lastseen.svg",     endpoint: "config/dataretention/lastseen",       defaultDays: 365, description: "The most recent time each device responded." },
 			{ key: "watchdog",       label: "Watchdog",           icon: "mono/watchdog.svg",     endpoint: "config/dataretention/watchdog",       defaultDays: 90,  description: "Historical uptime results recorded by watchers." },
 			{ key: "syslog",         label: "Syslog",             icon: "mono/syslog.svg",       endpoint: "config/dataretention/syslog",         defaultDays: 90,  description: "Syslog messages received from devices." },
@@ -1169,13 +1171,19 @@ class Infrastructure extends Tabs {
 		this.tabsPanel.appendChild(this.aresAgentListBox.listTitleOuter);
 
 		this.aresAgentList = this.aresAgentListBox.list;
+		//its bottom, which makes room for the token usage, is in infrastructure.css, in place of the list's own
+		this.aresAgentList.classList.add("infrastructure-ares-agents");
+		this.aresAgentList.style.bottom = "";
 		this.aresAgentList.style.overflowY = "auto";
 		this.aresAgentList.style.left = "20px";
 		this.aresAgentList.style.right = "20px";
 		this.aresAgentList.style.top = "80px";
-		this.aresAgentList.style.bottom = "276px";
 		this.aresAgentList.style.border = "rgb(82,82,82) solid 2px";
 		this.aresAgentList.addEventListener("keydown", event=> this.aresAgentListBox.Keydown(event));
+		//the rows that come into view as it takes the token usage's room are drawn once it has grown
+		this.aresAgentList.addEventListener("transitionend", event=> {
+			if (event.target === this.aresAgentList && event.propertyName === "bottom") this.aresAgentListBox.UpdateViewport();
+		});
 		this.tabsPanel.appendChild(this.aresAgentList);
 
 		this.aresAgentListBox.SetupColumns([
@@ -1255,16 +1263,10 @@ class Infrastructure extends Tabs {
 	}
 
 	//Each user's tokens over a period, below the providers: a bar a user, and its parts on hover.
+	//Its layout is in infrastructure.css, which leaves it out of a short tab.
 	CreateAresUsage() {
 		const panel = document.createElement("div");
-		panel.style.position = "absolute";
-		panel.style.left = "20px";
-		panel.style.right = "20px";
-		panel.style.bottom = "20px";
-		panel.style.height = "240px";
-		panel.style.display = "flex";
-		panel.style.flexDirection = "column";
-		panel.style.gap = "8px";
+		panel.className = "infrastructure-ares-usage";
 		this.tabsPanel.appendChild(panel);
 
 		const header = document.createElement("div");
@@ -1274,22 +1276,20 @@ class Infrastructure extends Tabs {
 		panel.appendChild(header);
 
 		const title = document.createElement("div");
-		title.textContent = "Token usage by user";
+		title.textContent = "Usage by user";
 		title.style.fontWeight = "600";
 		title.style.flex = "1";
 		header.appendChild(title);
 
-		this.aresUsageDays = document.createElement("select");
-		this.aresUsageDays.setAttribute("aria-label", "Period");
-		for (const days of [1, 7, 30, 90, 365]) {
-			const option = document.createElement("option");
-			option.value = String(days);
-			option.textContent = days === 1 ? "Today" : `Last ${days} days`;
-			this.aresUsageDays.appendChild(option);
-		}
-		this.aresUsageDays.value = "30";
-		this.aresUsageDays.onchange = ()=> this.GetAresUsage();
-		header.appendChild(this.aresUsageDays);
+		//the period: today, or the last 7 to 365 days. In a tab too narrow for its buttons, the FewBox shows a select instead
+		this.aresUsageDays = new FewBox(Infrastructure.ARES_USAGE_DAYS.map(days=> days === 1 ? "Today" : `${days} days`));
+		this.aresUsageDays.Select(Infrastructure.ARES_USAGE_DAYS.indexOf(30));
+		this.aresUsageDays.container.style.margin = "2px 4px";
+		this.aresUsageDays.container.setAttribute("role", "group");
+		this.aresUsageDays.container.setAttribute("aria-label", "Period");
+		this.aresUsageDays.select.setAttribute("aria-label", "Period");
+		this.aresUsageDays.container.onchange = ()=> this.GetAresUsage();
+		header.appendChild(this.aresUsageDays.container);
 
 		this.aresUsageChart = document.createElement("div");
 		this.aresUsageChart.setAttribute("role", "list");
@@ -1308,7 +1308,7 @@ class Infrastructure extends Tabs {
 		const request = this.aresUsageRequest = (this.aresUsageRequest ?? 0) + 1;
 
 		try {
-			const response = await fetch(`config/ares/usage?days=${encodeURIComponent(this.aresUsageDays.value)}`, {cache:"no-store"});
+			const response = await fetch(`config/ares/usage?days=${Infrastructure.ARES_USAGE_DAYS[this.aresUsageDays.index]}`, {cache:"no-store"});
 			if (response.status !== 200) LOADER.HttpErrorHandler(response.status);
 			const json = await response.json();
 			if (json.error) throw json.error;
@@ -1361,8 +1361,9 @@ class Infrastructure extends Tabs {
 			bar.style.height = "100%";
 			bar.style.minWidth = "2px";
 			bar.style.width = `${user.total / max * 100}%`;
-			bar.style.borderRadius = "0 4px 4px 0";
 			bar.style.backgroundColor = "var(--clr-accent)";
+			bar.style.border = "1px solid color-mix(in srgb, var(--clr-accent) 80%, #000)";
+			bar.style.borderRadius = "0 4px 4px 0";
 			track.appendChild(bar);
 
 			const value = document.createElement("div");

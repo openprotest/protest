@@ -847,6 +847,42 @@ class PtyHost extends Window {
 		}
 	}
 
+	//Once a session is connected: its output comes as text, the gateway's own messages as binary, such as whether an A.R.E.S. response
+	//works in the session now.
+	//connection is what the window is connected to, for the user to attach it to an A.R.E.S. message: {tool, target}, such as
+	//{tool:"ssh_session", target:"root@10.0.0.1"}.
+	AttachSession(ws, connection) {
+		ws.binaryType = "arraybuffer";
+		this.sessionSocket = ws;
+		this.sessionConnection = connection;
+
+		ws.onmessage = event=> {
+			if (typeof event.data === "string") {
+				this.HandleMessage(event.data);
+				return;
+			}
+
+			try {
+				const message = JSON.parse(new TextDecoder().decode(event.data));
+				if (message.ares === "control") this.SetAresControl(message.controlled === true);
+			}
+			catch {}
+		};
+
+		//a reconnect's new session is not the old one's to clear
+		ws.addEventListener("close", ()=> {
+			if (this.sessionSocket !== ws) return;
+			this.sessionSocket = null;
+			this.SetAresControl(false);
+		});
+	}
+
+	//What the window is connected to, for the user to attach it to an A.R.E.S. message: the tool that works in it and its target.
+	//Null while it is not connected.
+	AresConnection() {
+		return this.sessionSocket?.readyState === WebSocket.OPEN ? this.sessionConnection : null;
+	}
+
 	HandleMessage(data) {
 		if (!this.term || data.length === 0) return;
 

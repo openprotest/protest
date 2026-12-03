@@ -4,7 +4,6 @@ using System.Net;
 using System.Net.Sockets;
 using System.Net.WebSockets;
 using System.Text;
-using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
 using Protest.Http;
@@ -78,32 +77,9 @@ internal static partial class Telnet {
             established = true;
 
             recording = SessionRecording.Start("telnet", host, port, null, origin);
-            await WebSocketHelper.WsWriteText(ws, $"{{\"connected\":true,\"sessionRecording\":{(recording is not null ? "true" : "false")}}}");
 
-            _ = Task.Run(() => HandleDownstream(ctx, ws, telnet, stream, recording));
-
-            bool nawsAnnounced = false;
-            byte[] buff = new byte[2048];
-            while (ws.State == WebSocketState.Open && telnet.Connected) { //handle upstream
-                WebSocketReceiveResult receiveResult = await ws.ReceiveAsync(buff, CancellationToken.None);
-
-                if (receiveResult.MessageType == WebSocketMessageType.Close) {
-                    await ws.CloseAsync(WebSocketCloseStatus.NormalClosure, String.Empty, CancellationToken.None);
-                    telnet.Close();
-                    break;
-                }
-
-                if (!Auth.IsAuthenticatedAndAuthorized(ctx, "/ws/telnet")) { //check session
-                    ctx.Response.Close();
-                    telnet.Close();
-                    return;
-                }
-
-                if (TryResizeTelnet(buff, receiveResult.Count, stream, ref nawsAnnounced)) continue;
-
-                recording?.MarkInteracted();
-                stream.Write(buff, 0, receiveResult.Count);
-            }
+            //A.R.E.S. can find the session and use it too
+            await Tools.RemoteSession.RunWindowAsync(ctx, ws, "telnet", $"telnet {host}:{port}", origin, Channel(telnet, stream), recording);
         }
         catch (SocketException ex) {
             if (!established) Logger.Action(origin, "Remote-access", $"Telnet connection to {host}:{port} failed: {ex.Message}");
@@ -141,34 +117,11 @@ internal static partial class Telnet {
         }
     }
 
-    //Telnet Negotiate About Window Size (RFC 1073). Best-effort: the client offers
-    //WILL NAWS once, then emits an SB NAWS update per resize. Servers that never
-    //agreed to NAWS ignore it; the frame is swallowed either way so it is never
-    //written into the session as text.
-    private static bool TryResizeTelnet(byte[] buffer, int count, Stream stream, ref bool nawsAnnounced) {
-        if (count >= 100 || count == 0 || buffer[0] != '{') return false;
-
-        try {
-            using JsonDocument document = JsonDocument.Parse(Encoding.UTF8.GetString(buffer, 0, count));
-            JsonElement root = document.RootElement;
-
-            if (!root.TryGetProperty("cols", out JsonElement cols) || !root.TryGetProperty("rows", out JsonElement rows)) {
-                return false;
-            }
-
-            SendWindowSize(stream, cols.GetInt32(), rows.GetInt32(), ref nawsAnnounced);
-            return true;
-        }
-        catch {
-            return false;
-        }
-    }
-
+    //Telnet Negotiate About Window Size (RFC 1073). Best-effort: the client offers WILL NAWS once, then sends an SB NAWS update
+    //per resize. Servers that never agreed to NAWS ignore it.
     internal static void SendWindowSize(Stream stream, int cols, int rows, ref bool nawsAnnounced) {
         int width  = Math.Clamp(cols, 1, 65535);
         int height = Math.Clamp(rows, 1, 65535);
-
-        const byte IAC = 255, WILL = 251, SB = 250, SE = 240, NAWS = 31;
 
         if (!nawsAnnounced) {
             stream.Write(new byte[] { IAC, WILL, NAWS }, 0, 3);
@@ -190,48 +143,5 @@ internal static partial class Telnet {
 
         stream.Write(payload.ToArray(), 0, payload.Count);
         stream.Flush();
-    }
-
-    private static async Task HandleDownstream(HttpListenerContext ctx, WebSocket ws, TcpClient telnet, Stream stream, SessionRecording recording) {
-        byte[] data = new byte[2048];
-
-        while (ws!.State == WebSocketState.Open && telnet.Connected) {
-            if (!Auth.IsAuthenticatedAndAuthorized(ctx, "/ws/telnet")) { //check session
-                ctx.Response.Close();
-                telnet.Close();
-                return;
-            }
-
-            try {
-                int count = await stream.ReadAsync(data);
-
-                if (count == 0) { //remote host closed the connection
-                    if (ws!.State == WebSocketState.Open) {
-                        try {
-                            await ws?.CloseAsync(WebSocketCloseStatus.NormalClosure, String.Empty, CancellationToken.None);
-                        }
-                        catch (Exception ex) {
-                            Logger.Debug(ex);
-                        }
-                    }
-                    return;
-                }
-
-                if (count == 1 && data[0] == 0) continue; //keep alive
-
-                for (int i = 0; i < count; i++) {
-                    if (data[i] > 127) data[i] = 46; //.
-                }
-
-                recording?.WriteVideo(data, count);
-                await ws!.SendAsync(new ArraySegment<byte>(data, 0, count), WebSocketMessageType.Text, true, CancellationToken.None);
-            }
-            catch (IOException) {
-                return;
-            }
-            catch {
-                return;
-            }
-        }
     }
 }

@@ -726,6 +726,11 @@ class RustDesk extends Window {
 			return;
 		}
 
+		if (message.ares === "control") {
+			this.SetAresControl(message.controlled === true);
+			return;
+		}
+
 		if ("encrypted" in message) {
 			this.sessionRetries = 0; //the host answers again
 			this.encrypted = message.encrypted === true;
@@ -2066,6 +2071,12 @@ class RustDesk extends Window {
 		};
 
 		setTimeout(()=> textInput.focus(), 200);
+	}
+
+	//What the window is connected to, for the user to attach it to an A.R.E.S. message: the tool that works in it, its protocol and its host.
+	//Null while it is not connected. A recording is not a connection.
+	AresConnection() {
+		return this.connected && !this.args.isRecording ? {tool:"remote_desktop", kind:"rustdesk", target:this.args.host} : null;
 	}
 
 	//the display shown, which sits at its offset on the host's desktop

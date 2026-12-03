@@ -28,8 +28,7 @@ internal static partial class SerialCom {
             WriteTimeout = 5000
         };
 
-        string settings = $"{baudRate},{dataBits}{parsedParity.ToString()[0]}{(parsedStopBits == StopBits.Two ? 2 : 1)}";
-        string target = $"serial port {portName} ({settings})";
+        string target = PortTarget(port);
 
         try {
             port.Open();
@@ -40,19 +39,24 @@ internal static partial class SerialCom {
             throw;
         }
 
-        RemoteSession.Channel channel = new RemoteSession.Channel {
-            Output = port.BaseStream,
-            Write  = async bytes => {
-                await port.BaseStream.WriteAsync(bytes);
-                await port.BaseStream.FlushAsync();
-            },
-            Close  = () => {
-                try { port.Close(); } catch { }
-                port.Dispose();
-            }
-        };
-
-        return RemoteSession.Open("serial", target, owner, channel,
+        return RemoteSession.Open("serial", target, owner, PortChannel(port),
             SessionRecording.Start("serial", portName, baudRate, null, RemoteSession.AresOrigin(owner)));
     }
+
+    //How the logs and A.R.E.S. name a port: serial port COM3 (9600,8N1).
+    internal static string PortTarget(SerialPort port) =>
+        $"serial port {port.PortName} ({port.BaudRate},{port.DataBits}{port.Parity.ToString()[0]}{(port.StopBits == StopBits.Two ? 2 : 1)})";
+
+    //An open port's session, of A.R.E.S. or of the RS-232 console window. Closing it closes the port.
+    internal static RemoteSession.Channel PortChannel(SerialPort port) => new RemoteSession.Channel {
+        Output = port.BaseStream,
+        Write  = async bytes => {
+            await port.BaseStream.WriteAsync(bytes);
+            await port.BaseStream.FlushAsync();
+        },
+        Close  = () => {
+            try { port.Close(); } catch { }
+            port.Dispose();
+        }
+    };
 }

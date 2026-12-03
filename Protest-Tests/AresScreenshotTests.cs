@@ -258,6 +258,121 @@ public class AresScreenshotTests {
         }
     }
 
+    //A message can come with the user's connected windows attached, by the tool that works in each: the model reads them after its text,
+    //also when the message comes back as context, and the conversation keeps them apart from the text. Each is read once. A tool that works
+    //in no window, a protocol on a tool that is not a remote desktop, or too many, refuse the message before anything is saved.
+    [Test, NonParallelizable]
+    public async Task ChatMessagesCarryAttachedConnections() {
+        int providerPort = FreePort();
+        int appPort = FreePort();
+
+        using HttpListener provider = new HttpListener();
+        provider.Prefixes.Add($"http://127.0.0.1:{providerPort}/");
+        provider.Start();
+
+        List<JsonElement> chats = new List<JsonElement>();
+        CancellationTokenSource stop = new CancellationTokenSource();
+
+        async Task Serve() {
+            while (!stop.IsCancellationRequested) {
+                HttpListenerContext ctx;
+                try { ctx = await provider.GetContextAsync(); } catch { return; }
+
+                using JsonDocument payload = await JsonDocument.ParseAsync(ctx.Request.InputStream);
+                lock (chats) chats.Add(payload.RootElement.Clone());
+                await ctx.Response.OutputStream.WriteAsync(Encoding.UTF8.GetBytes("{\"message\":{\"content\":\"Done.\"},\"done\":true}\n"));
+                ctx.Response.Close();
+            }
+        }
+
+        Task serving = Serve();
+
+        string agentId = Guid.NewGuid().ToString();
+        byte[] agent = JsonSerializer.SerializeToUtf8Bytes(new { id = agentId, type = "ollama", name = "Connections test", enabled = true, secret = "", endpoint = $"http://127.0.0.1:{providerPort}" });
+        Directory.CreateDirectory(Data.DIR_ARES_AGENTS);
+        string agentPath = Path.Combine(Data.DIR_ARES_AGENTS, agentId + ".json");
+        File.WriteAllBytes(agentPath, agent);
+        string agentRevision = Convert.ToHexString(SHA256.HashData(agent));
+
+        string owner = "connections-" + Guid.NewGuid();
+        Auth.sessions[owner] = new Auth.Session {
+            access    = new Auth.AccessControl { username = owner, authorization = ["ares:write"], accessPath = Auth.PopulateAccessPath(["ares:write"]) },
+            ip        = IPAddress.Loopback,
+            sessionId = owner,
+            loginDate = DateTime.UtcNow.Ticks,
+            ttl       = TimeSpan.FromHours(1).Ticks
+        };
+
+        Listener listener = new Listener("127.0.0.1", (ushort)appPort, Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "../../../../Protest/Front")));
+        _ = listener.StartAsync();
+        using HttpClient client = new HttpClient();
+        List<string> conversations = new List<string>();
+
+        async Task<string> Send(string text, object[] connections, string? conversation = null, int revision = 0) {
+            if (conversation is null) {
+                conversation = Guid.NewGuid().ToString();
+                conversations.Add(conversation);
+            }
+
+            using HttpRequestMessage request = new HttpRequestMessage(HttpMethod.Post, $"http://127.0.0.1:{appPort}/ares/chat?id={agentId}");
+            request.Headers.Add("Cookie", $"{Auth.SESSION_COOKIE}={owner}");
+            request.Headers.Add("Origin", $"http://127.0.0.1:{appPort}");
+            request.Content = new StringContent(JsonSerializer.Serialize(new {
+                model = "any", revision = agentRevision, text, conversationId = conversation, conversationRevision = revision, requestId = Guid.NewGuid().ToString(), connections
+            }));
+
+            using HttpResponseMessage response = await client.SendAsync(request).WaitAsync(TimeSpan.FromSeconds(20));
+            return await response.Content.ReadAsStringAsync();
+        }
+
+        try {
+            const string NOTE = "[The user attached their open windows for you to use: ssh_session to root@10.0.0.5; remote_desktop (RDP) to pc1]";
+            string attached = await Send("Restart nginx", [
+                new { tool = "ssh_session", target = " root@10.0.0.5 " },
+                new { tool = "ssh_session", target = "root@10.0.0.5" },
+                new { tool = "remote_desktop", kind = "rdp", target = "pc1" }
+            ]);
+            string follow = await Send("And then?", [], conversations[0], 1);
+            string terminal = await Send("List the files", [new { tool = "terminal_session", target = "" }]);
+
+            string unknown = await Send("Ping it", [new { tool = "ping", target = "pc1" }]);
+            string kind = await Send("Use it", [new { tool = "ssh_session", kind = "rdp", target = "pc1" }]);
+            string many = await Send("Use them", Enumerable.Range(1, Ares.MAX_ATTACHED_CONNECTIONS + 1).Select(i => (object)new { tool = "telnet_session", target = $"host{i}" }).ToArray());
+
+            Ares.Conversation saved = Ares.history.Get(owner, conversations[0]);
+
+            Assert.Multiple(() => {
+                Assert.That(attached, Does.Contain("\"type\":\"done\""));
+                Assert.That(follow, Does.Contain("\"type\":\"done\""));
+                Assert.That(terminal, Does.Contain("\"type\":\"done\""));
+                Assert.That(chats, Has.Count.EqualTo(3), "the refused messages reach no model");
+
+                Assert.That(chats[0].GetProperty("messages")[1].GetProperty("content").GetString(), Is.EqualTo($"Restart nginx\n\n{NOTE}"));
+                Assert.That(chats[1].GetProperty("messages")[1].GetProperty("content").GetString(), Is.EqualTo($"Restart nginx\n\n{NOTE}"), "as context too");
+                Assert.That(chats[1].GetProperty("messages")[3].GetProperty("content").GetString(), Is.EqualTo("And then?"));
+                Assert.That(chats[2].GetProperty("messages")[1].GetProperty("content").GetString(), Is.EqualTo("List the files\n\n[The user attached their open window for you to use: terminal_session]"));
+
+                Assert.That(saved.Messages[0].Content, Is.EqualTo("Restart nginx"), "the text alone");
+                Assert.That(saved.Messages[0].Connections, Is.EqualTo(new[] { new Ares.AttachedConnection("ssh_session", null, "root@10.0.0.5"), new Ares.AttachedConnection("remote_desktop", "rdp", "pc1") }));
+                Assert.That(saved.Messages[1].Connections, Is.Null);
+                Assert.That(saved.Messages[2].Connections, Is.Null);
+
+                Assert.That(unknown, Does.Contain("invalid argument"));
+                Assert.That(kind, Does.Contain("invalid argument"));
+                Assert.That(many, Does.Contain("invalid argument"));
+                foreach (string conversation in conversations.Skip(2)) Assert.That(Ares.history.Get(owner, conversation), Is.Null, "refused before it was saved");
+            });
+        }
+        finally {
+            stop.Cancel();
+            provider.Stop();
+            listener.Stop();
+            Auth.sessions.TryRemove(owner, out _);
+            File.Delete(agentPath);
+            foreach (string conversation in conversations) Ares.history.Delete(owner, conversation);
+        }
+    }
+
     private static int FreePort() {
         using TcpListener socket = new TcpListener(IPAddress.Loopback, 0);
         socket.Start();

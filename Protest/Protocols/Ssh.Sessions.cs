@@ -75,23 +75,24 @@ internal static partial class Ssh {
             throw;
         }
 
-        RemoteSession.Channel channel = new RemoteSession.Channel {
-            Output = shell,
-            Write  = bytes => {
-                shell.Write(bytes.ToArray(), 0, bytes.Length);
-                shell.Flush();
-                return Task.CompletedTask;
-            },
-            Resize = (cols, rows) => shell.ChangeWindowSize((uint)cols, (uint)rows, 0, 0),
-            Close  = () => {
-                shell.Dispose();
-                try { ssh.Disconnect(); } catch { }
-                ssh.Dispose();
-            },
-            Filter = (buffer, count) => count == 1 && buffer[0] == 0 ? 0 : count //keep-alive
-        };
-
-        return RemoteSession.Open("ssh", target, owner, channel,
+        return RemoteSession.Open("ssh", target, owner, ShellChannel(ssh, shell),
             SessionRecording.Start("ssh", host, port, device, RemoteSession.AresOrigin(owner)));
     }
+
+    //A shell's session, of A.R.E.S. or of the SSH window. Closing it disconnects.
+    internal static RemoteSession.Channel ShellChannel(SshClient ssh, ShellStream shell) => new RemoteSession.Channel {
+        Output = shell,
+        Write  = bytes => {
+            shell.Write(bytes.ToArray(), 0, bytes.Length);
+            shell.Flush();
+            return Task.CompletedTask;
+        },
+        Resize = (cols, rows) => shell.ChangeWindowSize((uint)cols, (uint)rows, 0, 0),
+        Close  = () => {
+            shell.Dispose();
+            try { ssh.Disconnect(); } catch { }
+            ssh.Dispose();
+        },
+        Filter = (buffer, count) => count == 1 && buffer[0] == 0 ? 0 : count //keep-alive
+    };
 }

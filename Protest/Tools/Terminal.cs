@@ -62,7 +62,7 @@ internal static partial class Terminal {
         }
 
         PtyOptions options = LocalShellOptions();
-        await RunPtyAsync(ctx, ws, origin, options, "/ws/terminal", $"Open local shell ({Path.GetFileName(options.App)})", "terminal", Environment.MachineName, 0, null);
+        await RunPtyAsync(ctx, ws, origin, options, "terminal", $"local shell ({Path.GetFileName(options.App)})", Environment.MachineName);
     }
 
     private static string ReadAttach(byte[] buffer, int count) {
@@ -105,103 +105,27 @@ internal static partial class Terminal {
         };
     }
 
-    internal static async Task PumpStreamToWebSocket(HttpListenerContext ctx, WebSocket ws, Stream stream, CancellationToken token, Protocols.SessionRecording recording = null) {
-        byte[] buffer = new byte[4096];
-
-        while (!token.IsCancellationRequested && ws.State == WebSocketState.Open) {
-            int count = await stream.ReadAsync(buffer, token);
-            if (count == 0) break;
-
-            recording?.WriteVideo(buffer, count);
-            await ws.SendAsync(new ArraySegment<byte>(buffer, 0, count), WebSocketMessageType.Text, true, token);
-        }
-    }
-
-    internal static async Task RunPtyAsync(HttpListenerContext ctx, WebSocket ws, string origin, PtyOptions options, string wsPath, string logMessage, string recordingProtocol = null, string recordingHost = null, int recordingPort = 0, string recordingDevice = null) {
-        using CancellationTokenSource cts = new();
-
+    //The shell of a window, the Terminal's or the remote shell's: a session of the user that A.R.E.S. can find and use too.
+    //Kind is the window's, target names the shell in the log, and the recording is of the host it runs on.
+    internal static async Task RunPtyAsync(HttpListenerContext ctx, WebSocket ws, string origin, PtyOptions options, string kind, string target, string recordingHost) {
         IPtyConnection pty;
         try {
             pty = await PtyProvider.SpawnAsync(options, CancellationToken.None);
         }
         catch (Exception ex) {
-            Logger.Action(origin, "Remote-access", $"{logMessage} failed: {ex.Message}");
+            Logger.Action(origin, "Remote-access", $"Open {target} failed: {ex.Message}");
             await WebSocketHelper.WsWriteText(ws, $"{{\"error\":\"{Protest.Data.EscapeJsonText(ex.Message)}\"}}");
             await CloseWebSocket(ws);
             return;
         }
 
         using (pty) {
-            pty.ProcessExited += (_, _) => {
-                try {
-                    cts.Cancel();
-                }
-                catch (ObjectDisposedException) { }
-            };
+            Logger.Action(origin, "Remote-access", $"Open {target}");
 
-            Logger.Action(origin, "Remote-access", logMessage);
-
-            Protocols.SessionRecording recording = recordingProtocol is null
-                ? null
-                : Protocols.SessionRecording.Start(recordingProtocol, recordingHost, recordingPort, recordingDevice, origin);
-            await WebSocketHelper.WsWriteText(ws, $"{{\"connected\":true,\"sessionRecording\":{(recording is not null ? "true" : "false")}}}");
-
-            Task readTask = PumpStreamToWebSocket(ctx, ws, pty.ReaderStream, cts.Token, recording);
-            Task writeTask = PumpWebSocketToPty(ctx, ws, pty, wsPath, cts.Token, recording);
-
-            await Task.WhenAny(readTask, writeTask);
-            cts.Cancel();
-
-            try {
-                await Task.WhenAll(readTask, writeTask);
-            }
-            catch (OperationCanceledException) { }
-            catch (WebSocketException) { }
-            catch (ObjectDisposedException) { }
-
-            recording?.Stop();
-
-            try {
-                pty.Kill();
-            }
-            catch { }
-        }
-
-        await CloseWebSocket(ws);
-    }
-
-    private static async Task PumpWebSocketToPty(HttpListenerContext ctx, WebSocket ws, IPtyConnection pty, string wsPath, CancellationToken token, Protocols.SessionRecording recording = null) {
-        byte[] buffer = new byte[4096];
-
-        while (!token.IsCancellationRequested && ws.State == WebSocketState.Open) {
-            WebSocketReceiveResult result = await ws.ReceiveAsync(buffer, token);
-
-            if (result.MessageType == WebSocketMessageType.Close) break;
-            if (!Auth.IsAuthenticatedAndAuthorized(ctx, wsPath)) break;
-            if (TryResizePty(buffer, result.Count, pty)) continue;
-
-            recording?.MarkInteracted();
-            await pty.WriterStream.WriteAsync(buffer.AsMemory(0, result.Count), token);
-            await pty.WriterStream.FlushAsync(token);
-        }
-    }
-
-    private static bool TryResizePty(byte[] buffer, int count, IPtyConnection pty) {
-        if (count >= 100 || count == 0 || buffer[0] != '{') return false;
-
-        try {
-            using JsonDocument document = JsonDocument.Parse(System.Text.Encoding.UTF8.GetString(buffer, 0, count));
-            JsonElement root = document.RootElement;
-
-            if (!root.TryGetProperty("cols", out JsonElement cols) || !root.TryGetProperty("rows", out JsonElement rows)) {
-                return false;
-            }
-
-            pty.Resize(Math.Max(1, cols.GetInt32()), Math.Max(1, rows.GetInt32()));
-            return true;
-        }
-        catch {
-            return false;
+            //the session kills the shell once the window closes, and closes once the shell exits
+            await RemoteSession.RunWindowAsync(ctx, ws, kind, target, origin, RemoteSession.PtyChannel(pty),
+                Protocols.SessionRecording.Start(kind, recordingHost, 0, null, origin),
+                session => pty.ProcessExited += (_, _) => RemoteSession.End(session));
         }
     }
 

@@ -226,6 +226,7 @@ internal static partial class Core {
         (RemoteDesktop.Session session, string error) = FindDesktop(ctx, parameters);
         if (error is not null) return (ToolError(error), null);
 
+        TakeControl(ctx, session);
         int wait = ReadNumber(parameters, "wait", DEFAULT_DESKTOP_WAIT, 0, MAX_DESKTOP_WAIT);
         using CancellationTokenSource cts = new CancellationTokenSource(DESKTOP_CALL_TIMEOUT + wait * 1000);
         string done = null, screen = null;
@@ -332,10 +333,12 @@ internal static partial class Core {
             }
         }
 
-        //the session opens as it connects, the window shows its first picture a little later
+        //the session opens as it connects, the window shows its first picture a little later, once it takes A.R.E.S.'s messages
         while (true) {
             try {
-                return DesktopScreenshot(session, done, cts.Token);
+                (byte[], Frame) first = DesktopScreenshot(session, done, cts.Token);
+                TakeControl(ctx, session);
+                return first;
             }
             catch (InvalidOperationException) when (!cts.IsCancellationRequested && RemoteDesktop.Find(session.Id, owner) is not null) {
                 Thread.Sleep(1000);

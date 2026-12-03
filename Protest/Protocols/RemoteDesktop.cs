@@ -125,6 +125,8 @@ internal static class RemoteDesktop {
         //The window's input is off, the user wants the session to themselves: input from here is refused too.
         internal volatile bool ViewOnly;
 
+        private int controllers; //the A.R.E.S. responses that work in the window now
+
         protected Session(string kind, string owner, string target, WebSocket ws) {
             Id = $"{kind}-{Interlocked.Increment(ref count)}";
             Kind = kind;
@@ -253,6 +255,31 @@ internal static class RemoteDesktop {
             finally {
                 requests.TryRemove(id, out _);
             }
+        }
+
+        //An A.R.E.S. response that works in the window counts as one of its controllers, from its first call to it until it ends.
+        //While it has any, the window shows "Controlled by A.R.E.S.".
+        internal void Control(bool take) {
+            if (take) Interlocked.Increment(ref controllers);
+            else Interlocked.Decrement(ref controllers);
+            _ = SendControlAsync();
+        }
+
+        //The window is told the state as it is when the message goes, so two changes that cross leave it right.
+        private async Task SendControlAsync() {
+            if (!TakesText) return;
+            try {
+                await SendLock.WaitAsync();
+                try {
+                    if (ws.State != WebSocketState.Open) return;
+                    string controlled = Volatile.Read(ref controllers) > 0 ? "true" : "false";
+                    await ws.SendAsync(Encoding.UTF8.GetBytes($"{{\"ares\":\"control\",\"controlled\":{controlled}}}"), WebSocketMessageType.Text, true, CancellationToken.None);
+                }
+                finally {
+                    SendLock.Release();
+                }
+            }
+            catch (Exception ex) when (ex is WebSocketException or ObjectDisposedException) { }
         }
 
         private async Task SendTextAsync(string text, CancellationToken token) {

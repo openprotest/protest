@@ -96,7 +96,7 @@
 }
 
 .ares-history-list > .list-element:hover .ares-conversation-title {
-	right: 28px;
+	right: 56px;
 }
 
 .ares-conversation-pending > .ares-conversation-title::before {
@@ -123,53 +123,50 @@
 	border-radius: 0;
 	margin-top: -2px;
 	background-color: currentColor;
-	-webkit-mask: url(mono/permissions100.svg) center / contain no-repeat;
 	mask: url(mono/permissions100.svg) center / contain no-repeat;
 	animation: none;
 }
 
+.ares-history-list .ares-conversation-rename {
+	background-image: url(mono/edit.svg);
+	right: 26px;
+}
+.ares-history-list .ares-conversation-remove {
+	background-image: url(mono/delete.svg);
+	right: 2px;
+}
+
+.ares-history-list .ares-conversation-rename,
 .ares-history-list .ares-conversation-remove {
 	box-sizing: border-box;
 	top: 2px;
-	right: 2px;
 	width: 24px;
 	min-width: 24px;
 	height: 24px;
 	margin: 2px;
 	padding: 4px;
-	color: inherit;
 	border-radius: 2px;
-	background: transparent;
 	opacity: 0;
 	pointer-events: none;
+	background-size: 16px 16px;
+	background-position: 50% 50%;
+	background-repeat: no-repeat;
+	transition: .2s;
+}
+.ares-history-list .ares-conversation-rename:hover,
+.ares-history-list .ares-conversation-remove:hover {
+	background-color: rgb(0,0,0,.15);
+}
+.ares-history-list .ares-conversation-rename:active,
+.ares-history-list .ares-conversation-remove:active {
+	background-color: rgb(0,0,0,.25);
 }
 
-.ares-conversation-remove::before,
-.ares-sidebar-toggle::before {
-	content: "";
-	display: block;
-	width: 16px;
-	height: 16px;
-	background-color: currentColor;
-	-webkit-mask: url(mono/delete.svg) center / contain no-repeat;
-	mask: url(mono/delete.svg) center / contain no-repeat;
-}
-
+.ares-history-list > .list-element:hover > .ares-conversation-rename,
 .ares-history-list > .list-element:hover > .ares-conversation-remove {
 	opacity: 1;
 	pointer-events: auto;
 }
-
-.ares-history-list .ares-conversation-remove[aria-disabled="false"]:hover {
-	background-color: rgb(0,0,0,.15);
-	opacity: 1;
-}
-
-.ares-history-list .ares-conversation-remove[aria-disabled="true"] {
-	cursor: default;
-}
-
-.ares-history-list .ares-conversation-remove[aria-disabled="true"]::before { opacity: .35; }
 
 .ares-history-empty {
 	position: absolute;
@@ -204,8 +201,15 @@
 }
 
 .ares-sidebar-toggle::before {
+	content: "";
+	display: block;
+	width: 16px;
+	height: 16px;
 	background-color: var(--clr-contrast);
 	mask-image: url(mono/list.svg);
+	mask-size: 16px 16px;
+	mask-position: 50% 50%;
+	mask-repeat: no-repeat;
 }
 
 .ares-sidebar-toggle[aria-expanded="true"]::before {
@@ -452,7 +456,7 @@
 	margin: 4px 16px;
 }
 
-.ares-box .ares-tool {
+:is(.ares-box, .ares-attachments) .ares-tool {
 	box-sizing: border-box;
 	min-width: min(240px, 100%);
 	max-width: 100%;
@@ -465,13 +469,13 @@
 	-webkit-user-select: text; user-select: text;
 }
 
-.ares-box .ares-tool-header {
+:is(.ares-box, .ares-attachments) .ares-tool-header {
 	display: flex;
 	align-items: center;
 	gap: 6px;
 }
 
-.ares-box .ares-tool-icon {
+:is(.ares-box, .ares-attachments) .ares-tool-icon {
 	flex: none;
 	width: 24px;
 	height: 24px;
@@ -479,12 +483,12 @@
 	mask: url(mono/ping.svg) center / contain no-repeat;
 }
 
-.ares-box .ares-tool-title {
+:is(.ares-box, .ares-attachments) .ares-tool-title {
 	flex: none;
 	font-weight: 600;
 }
 
-.ares-box .ares-tool-target {
+:is(.ares-box, .ares-attachments) .ares-tool-target {
 	min-width: 0;
 	overflow: hidden;
 	text-overflow: ellipsis;
@@ -549,9 +553,18 @@
 
 /*A call that sends a vault credential to a host outside the devices database says so before it is allowed.*/
 .ares-box .ares-tool-note.ares-tool-caution {
-	color: light-dark(rgb(150,90,0), var(--clr-warning));
+	color: var(--clr-dark);
+	background-color: var(--clr-warning);
+	padding: 4px;
+	border-radius: 4px;
 	opacity: 1;
 	overflow-wrap: anywhere;
+
+	padding-left: 28px;
+	background-image: url(mono/warning.svg);
+	background-size: 20px 20px;
+	background-position: 4px 50%;
+	background-repeat: no-repeat;
 }
 
 /*An error spans the card, whatever the tool's columns, and its message wraps.*/
@@ -1464,6 +1477,14 @@ A single entry's icon takes the place of the card's title, and its attributes ha
 	mask-image: url(mono/screenrecord.svg);
 }
 
+.ares-connections::before {
+	mask-image: url(mono/connect.svg);
+}
+
+.ares-connections[aria-expanded="true"] {
+	background-color: rgba(0,0,0,.2);
+}
+
 .ares-screenshot.ares-counting::before {
 	display: none;
 }
@@ -1538,7 +1559,8 @@ A single entry's icon takes the place of the card's title, and its attributes ha
 	background-color: rgb(208,208,208);
 }
 
-.ares-settings-panel {
+.ares-settings-panel,
+.ares-connections-menu {
 	box-sizing: border-box;
 	position: absolute;
 	right: -4px;
@@ -1560,24 +1582,194 @@ A single entry's icon takes the place of the card's title, and its attributes ha
 	transition: .2s;
 }
 
-.ares-settings-panel[hidden] { display: none; }
+.ares-settings-panel[hidden],
+.ares-connections-menu[hidden] { display: none; }
 
 @media (prefers-reduced-motion: no-preference) {
-	.ares-settings-panel {
+	.ares-settings-panel,
+	.ares-connections-menu {
 		transition: opacity .2s ease, transform .2s ease, display .2s allow-discrete;
 	}
 
-	.ares-settings-panel[hidden] {
+	.ares-settings-panel[hidden],
+	.ares-connections-menu[hidden] {
 		opacity: 0;
 		transform: translateY(16px);
 	}
 
 	@starting-style {
-		.ares-settings-panel:not([hidden]) {
+		.ares-settings-panel:not([hidden]),
+		.ares-connections-menu:not([hidden]) {
 			opacity: 0;
 			transform: translateY(16px);
 		}
 	}
+}
+
+.ares-connections-menu {
+	left: -4px;
+	right: auto;
+	width: min(100%, 320px);
+	padding: 4px;
+	outline: none;
+}
+
+.ares-connection {
+	display: flex;
+	align-items: center;
+	gap: 8px;
+	box-sizing: border-box;
+	width: 100%;
+	min-width: 0;
+	height: auto;
+	min-height: 32px;
+	margin: 0;
+	padding: 4px 8px;
+	border-radius: 4px;
+	font-size: inherit;
+	font-weight: normal;
+	text-align: left;
+	color: inherit;
+	background-color: transparent;
+}
+
+.ares-connection:hover,
+.ares-connection:focus-visible {
+	background-color: color-mix(in srgb, var(--clr-dark) 15%, transparent);
+}
+
+.ares-connection:focus {
+	animation: none;
+	outline: none;
+}
+
+.ares-connection:focus-visible {
+	outline: 2px solid var(--clr-accent);
+	outline-offset: -2px;
+}
+
+.ares-connection-icon {
+	flex: none;
+	width: 20px;
+	height: 20px;
+	background-color: currentColor;
+	mask: url(mono/connect.svg) center / contain no-repeat;
+}
+
+.ares-connection-text {
+	display: flex;
+	flex-direction: column;
+	justify-content: center;
+	min-width: 0;
+}
+
+.ares-connection-title,
+.ares-connection-note {
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+}
+
+.ares-connection-note {
+	font-size: smaller;
+	opacity: .75;
+}
+
+.ares-connections-empty {
+	padding: 8px;
+	opacity: .75;
+}
+
+/*The connected windows attached to the message, above it, each as the card of the tool that works in it*/
+.ares-attachments {
+	position: absolute;
+	z-index: 1;
+	left: min(64px, 10%);
+	right: min(64px, 10%);
+	display: flex;
+	flex-wrap: wrap;
+	gap: 4px;
+	max-height: 30%;
+	overflow-y: auto;
+}
+
+.ares-attachments[hidden] {
+	display: none;
+}
+
+.ares-attachments > .ares-tool {
+	filter: drop-shadow(light-dark(rgba(16,16,16,.6), rgba(32,32,32,.4)) -1px 1px 1px);
+}
+
+.ares-box .ares-attached-connection {
+	margin-top: 6px;
+}
+
+.ares-attached-connection[data-status="disconnected"] {
+	border-left-color: var(--clr-error);
+}
+
+.ares-attached-connection .ares-tool-target {
+	flex: 0 1 auto;
+}
+
+.ares-attached-status {
+	flex: none;
+	display: inline-flex;
+	align-items: center;
+	gap: 4px;
+	margin-left: auto;
+	padding-left: 8px;
+	font-size: 12px;
+	white-space: nowrap;
+	cursor: default;
+}
+
+.ares-attached-status::before {
+	content: "";
+	width: 8px;
+	height: 8px;
+	border-radius: 4px;
+	background-color: var(--ares-status-color, currentColor);
+}
+
+.ares-attachment-remove {
+	flex: none;
+	display: grid;
+	place-items: center;
+	width: 20px;
+	min-width: 20px;
+	height: 20px;
+	margin: 0;
+	padding: 0;
+	border-radius: 4px;
+	color: inherit;
+	background-color: transparent;
+	opacity: .7;
+}
+
+.ares-attachment-remove::before {
+	content: "";
+	width: 14px;
+	height: 14px;
+	background-color: currentColor;
+	mask: url(controls/close.svg) center / contain no-repeat;
+}
+
+.ares-attachment-remove:hover {
+	opacity: 1;
+	background-color: rgba(0,0,0,.2);
+}
+
+.ares-attachment-remove:focus {
+	animation: none;
+	outline: none;
+}
+
+.ares-attachment-remove:focus-visible {
+	opacity: 1;
+	outline: 2px solid var(--clr-accent);
+	outline-offset: 1px;
 }
 
 .ares-settings-panel select {

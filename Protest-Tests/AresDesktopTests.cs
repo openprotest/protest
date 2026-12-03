@@ -193,6 +193,34 @@ public class AresDesktopTests {
         });
     }
 
+    //While A.R.E.S. responses work in a desktop, its window shows "Controlled by A.R.E.S.": each message says how it is when it goes,
+    //so changes that cross leave the window right.
+    [Test]
+    public async Task TheWindowIsToldOfControl() {
+        await using Desktop desktop = await Desktop.OpenAsync(sessionId, 0, 0, 1920, 1080, 1920, 1080);
+
+        async Task<bool> Told(int count) {
+            for (int i = 0; i < 100; i++) {
+                lock (desktop.Controlled) if (desktop.Controlled.Count >= count) return desktop.Controlled[^1];
+                await Task.Delay(50);
+            }
+            throw new TimeoutException("The window was not told.");
+        }
+
+        desktop.Session.Control(true);
+        desktop.Session.Control(true);
+        desktop.Session.Control(false);
+        bool oneLeft = await Told(3);
+        desktop.Session.Control(false);
+        bool none = await Told(4);
+
+        Assert.Multiple(() => {
+            Assert.That(oneLeft, Is.True, "one response still works in it");
+            Assert.That(none, Is.False);
+            Assert.That(desktop.Requests, Is.Empty, "nothing for the window to answer");
+        });
+    }
+
     //x and y are pixels of the newest screenshot, which shows a part of the host's screen: here the second of two screens, halved.
     //Each call returns a screenshot, and only the newest one goes to the model.
     [Test]
@@ -812,6 +840,7 @@ public class AresDesktopTests {
         public readonly FakeSession Session;
         public readonly string Image;
         public readonly List<string> Requests = new List<string>();
+        public readonly List<bool> Controlled = new List<bool>(); //what the gateway told the window of A.R.E.S.'s control, which asks for no answer
         public readonly List<string> Clipboard = new List<string>();
         public volatile string? Error;
         public volatile string? ClipboardError;
@@ -848,8 +877,13 @@ public class AresDesktopTests {
                     if (received.MessageType == WebSocketMessageType.Close) return;
 
                     string text = Encoding.UTF8.GetString(buffer, 0, received.Count);
-                    lock (Requests) Requests.Add(text);
                     JsonElement request = JsonDocument.Parse(text).RootElement;
+                    if (request.GetProperty("ares").GetString() == "control") {
+                        lock (Controlled) Controlled.Add(request.GetProperty("controlled").GetBoolean());
+                        continue;
+                    }
+
+                    lock (Requests) Requests.Add(text);
                     int id = request.GetProperty("id").GetInt32();
 
                     object answer = request.GetProperty("ares").GetString() switch {

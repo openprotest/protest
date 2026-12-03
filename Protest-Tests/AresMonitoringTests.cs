@@ -58,7 +58,7 @@ public class AresMonitoringTests {
         Assert.That(OfferedTools(payloads[^1]), Is.EquivalentTo(tools));
     }
 
-    //Lifeline's samples become a summary: ping per address, CPU, memory, each disk with how fast it fills, and a printer's pages.
+    //Lifeline's samples become a summary: ping per address, CPU, GPU, memory, each disk with how fast it fills, and a printer's pages.
     [Test]
     public async Task DeviceHistoryIsASummary() {
         string file = $"unit-test-{Guid.NewGuid():N}";
@@ -72,8 +72,18 @@ public class AresMonitoringTests {
         Lifeline lifeline = new Lifeline();
         try {
             //ten pings, two without a reply, the last one answered
-            for (int i = 0; i < 10; i++) lifeline.Write("rtt", host, At(9 - i), writer => writer.Write((short)(i is 2 or 5 ? -1 : 10 + i)));
-            foreach ((double ago, byte percent) in new[] { (3.0, (byte)20), (2.0, (byte)90), (1.0, (byte)10) }) lifeline.Write("cpu", file, At(ago), writer => writer.Write(percent));
+            for (int i = 0; i < 10; i++) {
+                lifeline.Write("rtt", host, At(9 - i), writer => writer.Write((short)(i is 2 or 5 ? -1 : 10 + i)));
+            }
+
+            foreach ((double ago, byte percent) in new[] { (3.0, (byte)20), (2.0, (byte)90), (1.0, (byte)10) }) {
+                lifeline.Write("cpu", file, At(ago), writer => writer.Write(percent));
+            }
+
+            foreach ((double ago, byte percent) in new[] { (4.0, (byte)0), (3.0, (byte)75), (2.0, (byte)65), (1.0, (byte)30) }) {
+                lifeline.Write("gpu", file, At(ago), writer => writer.Write(percent));
+            }
+
             lifeline.Write("memory", file, At(1), writer => { writer.Write(12UL * 1024 * 1024); writer.Write(16UL * 1024 * 1024); });
 
             //C: grows by 1 GB a day, with 10 GB left; D: stays
@@ -91,6 +101,7 @@ public class AresMonitoringTests {
             lifeline.Write("printcount", file, At(0), writer => writer.Write(1400u));
 
             SignIn(Auth.PopulateAccessPath(["ares:write", "manage hosts:write", "devices:read"]));
+
             using JsonDocument result = JsonDocument.Parse(ToolResults((await ChatAsync(LOAD_TOOLS, ToolCall("device_history", new { device = "server-1", days = 30 }), ANSWER))[^1]).Single());
             JsonElement root = result.RootElement;
             JsonElement ping = root.GetProperty("ping")[0];
@@ -105,6 +116,10 @@ public class AresMonitoringTests {
                 Assert.That(root.GetProperty("cpu").GetProperty("last").GetInt32(), Is.EqualTo(10));
                 Assert.That(root.GetProperty("cpu").GetProperty("max").GetInt32(), Is.EqualTo(90));
                 Assert.That(root.GetProperty("cpu").GetProperty("average").GetDouble(), Is.EqualTo(40));
+                Assert.That(root.GetProperty("gpu").GetProperty("last").GetInt32(), Is.EqualTo(30));
+                Assert.That(root.GetProperty("gpu").GetProperty("max").GetInt32(), Is.EqualTo(75));
+                Assert.That(root.GetProperty("gpu").GetProperty("average").GetDouble(), Is.EqualTo(42.5));
+                Assert.That(root.GetProperty("gpu").GetProperty("overThreshold").GetString(), Does.StartWith("50% of samples"));
                 Assert.That(root.GetProperty("memory").GetProperty("lastPercent").GetDouble(), Is.EqualTo(75));
                 Assert.That(root.GetProperty("memory").GetProperty("totalGB").GetDouble(), Is.EqualTo(16));
                 Assert.That(disks.Select(disk => disk.GetProperty("drive").GetString()), Is.EqualTo(new[] { "C:", "D:" }));

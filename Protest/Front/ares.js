@@ -4,6 +4,8 @@ class Ares extends Window {
 	static speechOwner = null;
 
 	static MAX_IMAGES       = 3;
+	static MAX_CONNECTIONS  = 4;                //connected windows attached to a message, as the server takes them
+	static MAX_TITLE_LENGTH = 80;               //of a conversation's title, as the server keeps it
 	static IMAGE_EDGE       = 1600;             //pixels on the longer side, enough to read a screen
 	static IMAGE_QUALITY    = .85;
 	static MAX_IMAGE_FILE   = 32 * 1024 * 1024; //a pasted file, before it is scaled down
@@ -54,6 +56,8 @@ class Ares extends Window {
 		this.speechVoice = "";
 		this.screenStream = null;
 		this.screenCountdown = false;
+		this.attachments = [];       //the connected windows attached to the message: {key, connection, card}
+		this.attachmentsTimer = null;
 
 		Window.AddCssDependencies("ares.css");
 		Window.AddCssDependencies("list.css");
@@ -81,6 +85,7 @@ class Ares extends Window {
 		this.historyListController?.abort();
 		this.StopHistoryPolling();
 		this.layoutObserver?.disconnect();
+		clearInterval(this.attachmentsTimer);
 		super.Close();
 	}
 
@@ -148,6 +153,13 @@ class Ares extends Window {
 		this.tokenCounter.hidden = true;
 		this.chatPane.appendChild(this.tokenCounter);
 
+		this.attachmentsBox = document.createElement("div");
+		this.attachmentsBox.className = "ares-attachments";
+		this.attachmentsBox.setAttribute("role", "group");
+		this.attachmentsBox.setAttribute("aria-label", "Attached connections");
+		this.attachmentsBox.hidden = true;
+		this.chatPane.appendChild(this.attachmentsBox);
+
 		this.input = document.createElement("div");
 		this.input.contentEditable = "true";
 		this.input.setAttribute("role", "textbox");
@@ -173,6 +185,7 @@ class Ares extends Window {
 		this.layoutObserver.observe(this.content);
 		this.layoutObserver.observe(this.input);
 		this.layoutObserver.observe(this.settingsMenu);
+		this.layoutObserver.observe(this.attachmentsBox);
 
 		this.input.onkeydown = event=> this.Input_onkeydown(event);
 
@@ -270,6 +283,25 @@ class Ares extends Window {
 		this.modeButton.onclick = ()=> this.SetAutonomous(this.args.autonomous !== true);
 		this.UpdateModeButton();
 
+		//the user's windows that are connected to something, to attach one to the message
+		this.connectionsButton = doc.createElement("button");
+		this.connectionsButton.type = "button";
+		this.connectionsButton.className = "ares-composer-icon ares-connections";
+		this.connectionsButton.title = "Connections";
+		this.connectionsButton.setAttribute("aria-label", "Attach one of your connected windows to the message");
+		this.connectionsButton.setAttribute("aria-haspopup", "menu");
+		this.connectionsButton.setAttribute("aria-expanded", "false");
+		this.connectionsButton.onclick = ()=> this.SetConnectionsOpen(this.connectionsMenu.hidden);
+
+		this.connectionsMenu = doc.createElement("div");
+		this.connectionsMenu.className = "ares-connections-menu";
+		this.connectionsMenu.setAttribute("role", "menu");
+		this.connectionsMenu.setAttribute("aria-label", "Connections");
+		this.connectionsMenu.tabIndex = -1;
+		this.connectionsMenu.hidden = true;
+		this.connectionsMenu.inert = true;
+		this.connectionsMenu.onkeydown = event=> this.ConnectionsMenu_onkeydown(event);
+
 		this.shareButton = doc.createElement("button");
 		this.shareButton.type = "button";
 		this.shareButton.className = "ares-composer-icon ares-share";
@@ -288,7 +320,7 @@ class Ares extends Window {
 		this.screenVideo.playsInline = true;
 		this.screenVideo.setAttribute("aria-hidden", "true");
 
-		this.settingsMenu.append(this.shareButton, this.screenshotButton, this.screenVideo, this.modeButton, this.settingsSummary, this.settingsPanel);
+		this.settingsMenu.append(this.connectionsButton, this.shareButton, this.screenshotButton, this.screenVideo, this.modeButton, this.settingsSummary, this.settingsPanel, this.connectionsMenu);
 		this.UpdateShareControls();
 		this.chatPane.appendChild(this.settingsMenu);
 
@@ -306,6 +338,7 @@ class Ares extends Window {
 
 		this.settingsMenu.addEventListener("focusout", event=> {
 			if (!this.settingsMenu.contains(event.relatedTarget)) this.SetSettingsOpen(false);
+			if (event.relatedTarget !== this.connectionsButton && !this.connectionsMenu.contains(event.relatedTarget)) this.SetConnectionsOpen(false);
 		});
 
 		this.settingsSummary.onclick = ()=> this.SetSettingsOpen(this.settingsPanel.hidden);
@@ -332,12 +365,284 @@ class Ares extends Window {
 		this.settingsSummary.setAttribute("aria-expanded", String(open));
 
 		if (open) {
+			this.SetConnectionsOpen(false);
 			this.settingsSummary.focus({preventScroll:true});
 		}
 
 		this.LayoutComposer();
 
 		if (open && !this.settingsController) this.LoadAgents();
+	}
+
+	//the list of the user's connected windows, made afresh each time it opens
+	SetConnectionsOpen(open) {
+		if (this.connectionsMenu.hidden === !open || open && !this.canUse) return;
+
+		if (open) {
+			this.SetSettingsOpen(false);
+			this.connectionsCaret = this.InputCaret();
+			this.FillConnections();
+		}
+		else {
+			this.connectionsCaret = null;
+		}
+
+		this.connectionsMenu.hidden = !open;
+		this.connectionsMenu.inert = !open;
+		this.connectionsButton.setAttribute("aria-expanded", String(open));
+
+		if (open) {
+			(this.connectionsMenu.querySelector("[role=menuitem]") ?? this.connectionsMenu).focus({preventScroll:true});
+		}
+	}
+
+	//The windows that are connected now, each with what it is connected to. Each window says it itself: the classes behind them may not be loaded.
+	static ConnectedWindows() {
+		return WIN.array
+			.map(win=> ({win, connection:typeof win.AresConnection === "function" ? win.AresConnection() : null}))
+			.filter(entry=> typeof entry.connection?.tool === "string");
+	}
+
+	//two windows connected to the same place attach as one
+	static AttachmentKey(connection) {
+		return JSON.stringify([connection.tool, connection.kind ?? null, connection.target || null]);
+	}
+
+	FillConnections() {
+		const doc = this.content.ownerDocument;
+		this.connectionsMenu.textContent = "";
+
+		const windows = Ares.ConnectedWindows();
+		for (const {win, connection} of windows) {
+			const attached = this.attachments.some(attachment=> attachment.key === Ares.AttachmentKey(connection));
+
+			const item = doc.createElement("button");
+			item.type = "button";
+			item.className = "ares-connection";
+			item.setAttribute("role", "menuitem");
+			item.tabIndex = -1;
+			item.title = win.header.textContent;
+
+			const icon = doc.createElement("span");
+			icon.className = "ares-connection-icon";
+			if (win.iconPath) icon.style.maskImage = `url("${win.iconPath}")`;
+
+			const text = doc.createElement("span");
+			text.className = "ares-connection-text";
+
+			const title = doc.createElement("span");
+			title.className = "ares-connection-title";
+			title.textContent = win.header.textContent;
+			text.appendChild(title);
+
+			const status = attached ? "Attached" : win.aresBadge ? "Controlled by A.R.E.S." : null;
+			if (status) {
+				const note = doc.createElement("span");
+				note.className = "ares-connection-note";
+				note.textContent = status;
+				text.appendChild(note);
+			}
+
+			item.append(icon, text);
+			item.onclick = ()=> this.AttachConnection(connection);
+			this.connectionsMenu.appendChild(item);
+		}
+
+		if (!windows.length) {
+			const empty = doc.createElement("div");
+			empty.className = "ares-connections-empty";
+			empty.textContent = "None of your windows is connected";
+			this.connectionsMenu.appendChild(empty);
+		}
+	}
+
+	ConnectionsMenu_onkeydown(event) {
+		const items = [...this.connectionsMenu.querySelectorAll("[role=menuitem]")];
+		const index = items.indexOf(this.content.ownerDocument.activeElement);
+
+		switch (event.key) {
+		case "Escape":
+			this.connectionsButton.focus({preventScroll:true});
+			this.SetConnectionsOpen(false);
+			break;
+
+		case "ArrowDown":
+			items[(index + 1) % items.length]?.focus();
+			break;
+
+		case "ArrowUp":
+			items[index < 0 ? items.length - 1 : (index - 1 + items.length) % items.length]?.focus();
+			break;
+
+		case "Home":
+			items[0]?.focus();
+			break;
+
+		case "End":
+			items.at(-1)?.focus();
+			break;
+
+		default:
+			return;
+		}
+
+		event.preventDefault();
+		event.stopPropagation();
+	}
+
+	//where the caret is in the message, or null when it is not in it
+	InputCaret() {
+		const selection = this.input.ownerDocument.getSelection();
+		if (!selection?.rangeCount) return null;
+
+		const range = selection.getRangeAt(0);
+		return this.input.contains(range.commonAncestorContainer) ? range.cloneRange() : null;
+	}
+
+	//A connected window onto the message, as the card of the tool that works in it, above the message.
+	//The message keeps its caret where it was when the list opened, to go on writing.
+	AttachConnection(connection) {
+		const doc = this.input.ownerDocument;
+		const caret = this.connectionsCaret;
+
+		this.input.focus({preventScroll:true});
+		if (caret && this.input.contains(caret.commonAncestorContainer)) {
+			const selection = doc.getSelection();
+			selection.removeAllRanges();
+			selection.addRange(caret);
+		}
+		this.SetConnectionsOpen(false);
+
+		if (this.attachments.some(attachment=> attachment.key === Ares.AttachmentKey(connection))) return;
+
+		if (this.attachments.length >= Ares.MAX_CONNECTIONS) {
+			this.ConfirmBox(`A message can have up to ${Ares.MAX_CONNECTIONS} connections.`, true, "mono/connect.svg");
+			return;
+		}
+
+		this.AddAttachment(connection);
+		this.LayoutComposer();
+	}
+
+	//an attachment's card above the message, with its button to remove it
+	AddAttachment(connection) {
+		const doc = this.input.ownerDocument;
+		const key = Ares.AttachmentKey(connection);
+		const card = Ares.CreateConnectionCard(doc, connection, "ready");
+
+		const remove = doc.createElement("button");
+		remove.type = "button";
+		remove.className = "ares-attachment-remove";
+		remove.title = "Remove";
+		remove.setAttribute("aria-label", `Remove ${card.querySelector(".ares-tool-title").textContent} ${connection.target ?? ""}`.trim());
+		remove.onclick = ()=> this.DetachConnection(key);
+		card.querySelector(".ares-tool-header").appendChild(remove);
+
+		this.attachments.push({key, connection, card});
+		this.attachmentsBox.appendChild(card);
+		this.attachmentsBox.hidden = false;
+		this.WatchAttachments();
+	}
+
+	DetachConnection(key) {
+		const index = this.attachments.findIndex(attachment=> attachment.key === key);
+		if (index < 0) return;
+
+		this.attachments.splice(index, 1)[0].card.remove();
+		this.attachmentsBox.hidden = this.attachments.length === 0;
+		this.WatchAttachments();
+		this.LayoutComposer();
+		this.input.focus({preventScroll:true});
+	}
+
+	//Each conversation keeps its own attachments, like its draft, and an empty list clears them. The windows of a conversation the user comes back to
+	//may have disconnected since, which their cards say.
+	SetAttachments(connections) {
+		if (!connections.length && !this.attachments.length) return;
+
+		this.attachments = [];
+		this.attachmentsBox.replaceChildren();
+		this.attachmentsBox.hidden = true;
+		for (const connection of connections) this.AddAttachment(connection);
+
+		this.WatchAttachments();
+		this.CheckAttachments();
+		this.LayoutComposer();
+	}
+
+	//while there are attachments, their cards follow their windows
+	WatchAttachments() {
+		if (this.attachments.length && this.attachmentsTimer === null) {
+			this.attachmentsTimer = setInterval(()=> this.CheckAttachments(), 2000);
+		}
+		else if (!this.attachments.length && this.attachmentsTimer !== null) {
+			clearInterval(this.attachmentsTimer);
+			this.attachmentsTimer = null;
+		}
+	}
+
+	//Whether a window is still connected to where each attachment was attached from. Each card says if it is ready.
+	CheckAttachments() {
+		const keys = new Set(Ares.ConnectedWindows().map(entry=> Ares.AttachmentKey(entry.connection)));
+
+		let ready = true;
+		for (const attachment of this.attachments) {
+			const connected = keys.has(attachment.key);
+			Ares.SetConnectionStatus(attachment.card, connected ? "ready" : "disconnected");
+			ready &&= connected;
+		}
+		return ready;
+	}
+
+	//A connected window that the user attached to a message, as the card of the tool that works in it, with whether it is ready:
+	//ready to be sent with the message, sent with it, or no longer connected.
+	static CreateConnectionCard(doc, connection, status) {
+		const args = {protocol:connection.kind};
+		const tool = {kind:connection.kind};
+
+		const card = doc.createElement("div");
+		card.className = "ares-tool ares-attached-connection";
+		card.dataset.tool = connection.tool;
+
+		const header = doc.createElement("div");
+		header.className = "ares-tool-header";
+
+		const icon = doc.createElement("span");
+		icon.className = "ares-tool-icon";
+		const iconUrl = Ares.ToolIcon(connection.tool, args, null, tool);
+		if (iconUrl) icon.style.maskImage = `url(${iconUrl})`;
+
+		const title = doc.createElement("span");
+		title.className = "ares-tool-title";
+		title.textContent = Ares.ToolLabel(connection.tool, args, null, tool);
+
+		const target = doc.createElement("span");
+		target.className = "ares-tool-target";
+		target.textContent = connection.target ?? "";
+		target.title = target.textContent;
+
+		const state = doc.createElement("span");
+		state.className = "ares-attached-status";
+
+		header.append(icon, title, target, state);
+		card.appendChild(header);
+		Ares.SetConnectionStatus(card, status);
+		return card;
+	}
+
+	static CONNECTION_STATUS = {
+		ready        : {text:"Ready",         color:()=> UI.PingColor_LightDark(0), tooltip:"Attached to your message. A.R.E.S. can use this window."},
+		attached     : {text:"Attached",      color:()=> UI.PingColor_LightDark(0), tooltip:"Attached to this message, for A.R.E.S. to use"},
+		disconnected : {text:"Not connected", color:()=> "var(--clr-error)",         tooltip:"The window is no longer connected. Reconnect it, or remove this card."}
+	};
+
+	static SetConnectionStatus(card, status) {
+		const view = Ares.CONNECTION_STATUS[status];
+		const state = card.querySelector(".ares-attached-status");
+		state.textContent = view.text;
+		state.title = view.tooltip;
+		state.style.setProperty("--ares-status-color", view.color());
+		card.dataset.status = status;
 	}
 
 	UpdateModeButton() {
@@ -372,8 +677,11 @@ class Ares extends Window {
 		}
 	}
 
-	//the share button, and the screenshot one beside it while sharing
+	//the connections and share buttons, and the screenshot one beside them while sharing
 	UpdateShareControls() {
+		this.connectionsButton.disabled = !this.canUse;
+		if (!this.canUse) this.SetConnectionsOpen(false);
+
 		const sharing = !!this.screenStream;
 		this.shareButton.hidden = !navigator.mediaDevices?.getDisplayMedia;
 		this.shareButton.disabled = !this.canUse;
@@ -643,7 +951,7 @@ class Ares extends Window {
 			args.passwordAttribute = event.passwordAttribute;
 		}
 
-		new DesktopWindow(args).SetAresControl(true);
+		new DesktopWindow(args); //"Controlled by A.R.E.S." shows once the call works in it
 	}
 
 	//autonomous also answers the calls that wait, of a response that began supervised, but not whether to keep going,
@@ -706,16 +1014,19 @@ class Ares extends Window {
 
 	LayoutComposer() {
 		this.historyList.UpdateViewport();
-		this.settingsPanel.style.maxHeight = `${Math.max(48, Math.min(240, this.content.clientHeight - 160))}px`;
+		this.settingsPanel.style.maxHeight = this.connectionsMenu.style.maxHeight = `${Math.max(48, Math.min(240, this.content.clientHeight - 160))}px`;
 
 		const height = this.settingsMenu.offsetHeight;
 		this.input.style.bottom = `${height + 16}px`;
 		this.stopButton.style.bottom = `${height + 24}px`;
-		this.input.style.maxHeight = `${Math.max(60, this.content.clientHeight - height - 56)}px`;
+		//the attached connections go between the message and the token counter
+		const attached = this.attachmentsBox.hidden ? 0 : this.attachmentsBox.offsetHeight + 4;
+		this.input.style.maxHeight = `${Math.max(60, this.content.clientHeight - height - attached - 56)}px`;
+		this.attachmentsBox.style.bottom = `${height + this.input.offsetHeight + 20}px`;
 
 		const counter = this.tokenCounter.hidden ? 0 : this.tokenCounter.offsetHeight + 4;
-		this.tokenCounter.style.bottom = `${height + this.input.offsetHeight + 20}px`;
-		this.chatBox.style.bottom = `${height + this.input.offsetHeight + 24 + counter}px`;
+		this.tokenCounter.style.bottom = `${height + this.input.offsetHeight + 20 + attached}px`;
+		this.chatBox.style.bottom = `${height + this.input.offsetHeight + 24 + attached + counter}px`;
 	}
 
 	ConnectionKey() {
@@ -996,13 +1307,24 @@ class Ares extends Window {
 			label.className = "ares-conversation-title";
 			label.textContent = entry.title;
 
+			const rename = element.ownerDocument.createElement("span");
+			rename.className = "ares-conversation-rename";
+			rename.setAttribute("role", "button");
+			rename.setAttribute("aria-label", `Rename conversation: ${entry.title}`);
+
 			const remove = element.ownerDocument.createElement("span");
 			remove.className = "ares-conversation-remove";
 			remove.setAttribute("role", "button");
 			remove.setAttribute("aria-label", `Remove conversation: ${entry.title}`);
-			remove.setAttribute("aria-disabled", String(!this.canUse || this.historyLoading || this.IsConversationPending(entry.id)));
 
-			element.append(label, remove);
+			element.append(label, rename, remove);
+
+			rename.onclick = event=> {
+				event.stopPropagation();
+				this.RenameConversation(entry.id);
+			};
+
+			rename.ondblclick = event=> event.stopPropagation();
 
 			remove.onclick = event=> {
 				event.stopPropagation();
@@ -1165,9 +1487,6 @@ class Ares extends Window {
 				element.removeAttribute("title");
 				element.removeAttribute("aria-description");
 			}
-
-			const remove = element.querySelector(".ares-conversation-remove");
-			if (remove) remove.setAttribute("aria-disabled", String(disabled || this.historyLoading || pending));
 		}
 	}
 
@@ -1207,13 +1526,14 @@ class Ares extends Window {
 
 	SaveConversationView() {
 		this.conversationViews.set(this.args.conversationId ?? null, {
-			draft:this.input.innerHTML, scroll:this.chatBox.scrollTop, follow:this.IsScrolledToBottom()
+			draft:this.input.innerHTML, connections:this.attachments.map(attachment=> attachment.connection), scroll:this.chatBox.scrollTop, follow:this.IsScrolledToBottom()
 		});
 	}
 
 	RestoreConversationView(id) {
 		const view = this.conversationViews.get(id);
 		this.input.innerHTML = view?.draft ?? "";
+		this.SetAttachments(view?.connections ?? []);
 		this.chatBox.scrollTop = !view || view.follow ? this.chatBox.scrollHeight : view.scroll;
 	}
 
@@ -1502,11 +1822,10 @@ class Ares extends Window {
 
 		//a call that is asked in either mode says why, as the server tells it, such as which credential goes where or what outside content
 		//the response read, on a line that wraps, as the one-line header may cut it short
-		if (approval.always === true) {
-			const reason = typeof approval.reason === "string" && approval.reason.length > 0 ? `${approval.reason} ` : "";
+		if (approval.always === true && typeof approval.reason === "string" && approval.reason.length > 0) {
 			const body = doc.createElement("div");
 			body.className = "ares-tool-body";
-			body.appendChild(Ares.CreateToolNote(doc, `${reason}Asked even when autonomous.`, "ares-tool-caution"));
+			body.appendChild(Ares.CreateToolNote(doc, approval.reason, "ares-tool-caution"));
 			card.appendChild(body);
 		}
 
@@ -1656,6 +1975,10 @@ class Ares extends Window {
 					bubble.appendChild(Ares.CreateImageNote(bubble.ownerDocument, message.screenshots));
 				}
 
+				if (!incoming && bubble) {
+					for (const connection of message.connections ?? []) bubble.appendChild(Ares.CreateConnectionCard(bubble.ownerDocument, connection, "attached"));
+				}
+
 				if (incoming && bubble && message.reasoningText) {
 					const expanded = expandedRequestId !== null && message.requestId === expandedRequestId;
 					this.RenderReasoning(bubble, message.reasoningText, expanded);
@@ -1694,6 +2017,10 @@ class Ares extends Window {
 				}
 				else if (sent && pending.screenshots > 0) {
 					sent.appendChild(Ares.CreateImageNote(sent.ownerDocument, pending.screenshots));
+				}
+
+				if (sent) {
+					for (const connection of pending.connections ?? []) sent.appendChild(Ares.CreateConnectionCard(sent.ownerDocument, connection, "attached"));
 				}
 
 				const reply = this.CreateThinkingBubble(pending.agent, pending.agentName, pending.model, time);
@@ -1820,6 +2147,94 @@ class Ares extends Window {
 		}
 	}
 
+	//Also while it answers: the server keeps the title for the response. The dialog stays open until the title is saved, and says why it was not
+	RenameConversation(id) {
+		if (this.isClosed || !this.canUse || this.historyDeleting || !id) return;
+
+		const saved = this.conversations.find(entry=> entry.id === id);
+		if (!saved) return;
+
+		const dialog = this.DialogBox("140px");
+		if (dialog === null) return;
+
+		dialog.innerBox.parentElement.style.maxWidth = "400px";
+		dialog.innerBox.style.textAlign = "center";
+
+		const doc = dialog.innerBox.ownerDocument;
+		const titleInput = doc.createElement("input");
+		titleInput.type = "text";
+		titleInput.value = saved.title;
+		titleInput.maxLength = Ares.MAX_TITLE_LENGTH;
+		titleInput.placeholder = "Conversation title";
+		titleInput.setAttribute("aria-label", "Conversation title");
+		titleInput.style.marginTop = "20px";
+		titleInput.style.width = "min(calc(100% - 8px), 320px)";
+
+		const error = doc.createElement("div");
+		error.setAttribute("role", "alert");
+		error.style.marginTop = "8px";
+		error.style.color = "var(--clr-error)";
+		error.hidden = true;
+
+		dialog.innerBox.append(titleInput, error);
+		titleInput.focus();
+		titleInput.select();
+
+		titleInput.onkeydown = event=> {
+			if (event.key === "Enter" && !event.isComposing) dialog.okButton.click();
+		};
+
+		let busy = false;
+		dialog.okButton.onclick = async ()=> {
+			if (busy) return;
+
+			const title = titleInput.value.replace(/\s+/g, " ").trim();
+			if (!title) {
+				titleInput.focus();
+				return;
+			}
+
+			if (title === saved.title) {
+				dialog.Close();
+				return;
+			}
+
+			busy = true;
+			dialog.okButton.disabled = true;
+			error.hidden = true;
+
+			try {
+				const response = await fetch(`ares/history/rename?id=${encodeURIComponent(id)}`, {
+					method: "POST",
+					headers: {"Content-Type":"application/json"},
+					body: JSON.stringify({title})
+				});
+				if (response.status !== 200) LOADER.HttpErrorHandler(response.status);
+
+				const result = await response.json();
+				if (result.error) throw new Error(result.error);
+				if (typeof result.title !== "string") throw new Error("The server returned an invalid title.");
+
+				dialog.Close();
+				if (this.isClosed) return;
+
+				this.conversations = this.conversations.map(entry=> entry.id === id ? {...entry, title:result.title} : entry);
+				this.RenderHistoryList();
+				if (this.args.conversationId === id) this.SetTitle(`A.R.E.S. - ${result.title}`);
+				this.LoadHistoryList();
+			}
+			catch (ex) {
+				error.textContent = `Unable to rename the conversation: ${ex.message ?? ex}`;
+				error.hidden = false;
+				titleInput.focus();
+			}
+			finally {
+				busy = false;
+				dialog.okButton.disabled = false;
+			}
+		};
+	}
+
 	DeleteConversation(id) {
 		if (this.isClosed || !this.canUse || this.historyLoading || this.IsConversationPending(id) || !id) return;
 
@@ -1872,6 +2287,7 @@ class Ares extends Window {
 		}
 		else if (event.key === "Escape") {
 			this.ClearInput();
+			this.SetAttachments([]);
 		}
 	}
 
@@ -1914,6 +2330,13 @@ class Ares extends Window {
 			text = Ares.AttachedImagesText(images.length);
 		}
 
+		if (!this.CheckAttachments()) {
+			this.ConfirmBox("An attached window is no longer connected. Reconnect it, or remove its card.", true, "mono/connect.svg");
+			return;
+		}
+
+		const attached = this.attachments.map(({connection})=> ({tool:connection.tool, kind:connection.kind ?? undefined, target:connection.target || undefined}));
+
 		const connection = this.connection;
 		if (!this.args.conversationId) this.conversationViews.delete(null);
 		this.args.conversationId ??= UI.GenerateUuid();
@@ -1935,13 +2358,15 @@ class Ares extends Window {
 
 		const bubble = this.CreateTextBubble(text, "out", KEEP.username, "", KEEP.color, nowString);
 		for (const image of images) bubble.appendChild(this.CreateImageThumbnail(image));
+		for (const attachment of attached) bubble.appendChild(Ares.CreateConnectionCard(bubble.ownerDocument, attachment, "attached"));
 		bubble.style.color = "var(--clr-pane)";
 		bubble.style.backgroundColor = "transparent";
 		bubble.style.boxShadow = "var(--clr-pane) 0 0 0 2px inset";
 
 		const reply = this.CreateThinkingBubble(connection.agent, connection.agentName, connection.modelName, nowString);
-		this.pendingResponse = {requestId, text, time:now, agent:connection.agent, agentName:connection.agentName, model:connection.model, reasoning, response:"", reasoningText:"", tools:[], approvals:[], screenshots:images.length, bubble:reply};
+		this.pendingResponse = {requestId, text, time:now, agent:connection.agent, agentName:connection.agentName, model:connection.model, reasoning, response:"", reasoningText:"", tools:[], approvals:[], screenshots:images.length, connections:attached, bubble:reply};
 		this.ClearInput();
+		this.SetAttachments([]);
 
 		let terminal = false;
 		let recovering = false;
@@ -1961,7 +2386,7 @@ class Ares extends Window {
 			const response = await fetch(`ares/chat?id=${encodeURIComponent(connection.agent)}`, {
 				method: "POST",
 				headers: {"Content-Type":"application/json"},
-				body: JSON.stringify({model:connection.model, revision:connection.revision, text, conversationId, conversationRevision, requestId, reasoning:reasoning || undefined, autonomous:this.args.autonomous === true, frames:images.length ? images : undefined}),
+				body: JSON.stringify({model:connection.model, revision:connection.revision, text, conversationId, conversationRevision, requestId, reasoning:reasoning || undefined, autonomous:this.args.autonomous === true, frames:images.length ? images : undefined, connections:attached.length ? attached : undefined}),
 				signal: controller.signal
 			});
 
@@ -2581,7 +3006,7 @@ class Ares extends Window {
 		return percent >= 90 ? "var(--clr-error)" : percent >= 80 ? "var(--clr-warning)" : Ares.GOOD_COLOR;
 	}
 
-	//one row a measure: ping per address, CPU, memory, each disk, disk activity, and a printer's or a switch's counters
+	//one row a measure: ping per address, CPU, GPU, memory, each disk, disk activity, and a printer's or a switch's counters
 	static RenderHistoryResult(doc, body, result) {
 		if (!result || typeof result !== "object") return;
 
@@ -2597,6 +3022,10 @@ class Ares extends Window {
 
 		if (result.memory) {
 			body.appendChild(Ares.CreateToolRow(doc, Ares.LevelColor(result.memory.lastPercent), "Memory", `${result.memory.lastPercent}% of ${result.memory.totalGB} GB \u00b7 ${result.memory.maxPercent}% peak`, result.memory.lastAt ?? null));
+		}
+
+		if (result.gpu) {
+			body.appendChild(Ares.CreateToolRow(doc, Ares.LevelColor(result.gpu.last), "GPU", `${result.gpu.last}% \u00b7 ${result.gpu.average}% average \u00b7 ${result.gpu.max}% peak`, result.gpu.lastAt ?? null));
 		}
 
 		for (const disk of Array.isArray(result.disks) ? result.disks : []) {
@@ -2987,8 +3416,9 @@ class Ares extends Window {
 			}
 		});
 
-		//a session A.R.E.S. reused may be in a window already
-		if (result.takenOver) Ares.ApplySessionState(actions, "takenover");
+		//a session A.R.E.S. reused may be in a window already, or be one the user opened there
+		if (result.window) Ares.ApplySessionState(actions, "window");
+		else if (result.takenOver) Ares.ApplySessionState(actions, "takenover");
 
 		//once the card is in the chat, which follows its rendering
 		queueMicrotask(()=> Ares.ShowNewestSessionActions(actions));
@@ -3028,12 +3458,14 @@ class Ares extends Window {
 		catch {}
 	}
 
+	//window is a session the user opened in their own window, which A.R.E.S. used: it has nothing to take over, and closing it
+	//from here closes the window's connection, as for one taken over
 	static ApplySessionState(actions, state) {
 		if (state === "open") return;
 
 		const note = actions.previousElementSibling;
 		if (note?.classList.contains("ares-tool-note")) {
-			note.textContent = state === "closed" ? "Closed" : "Taken over";
+			note.textContent = {closed:"Closed", window:"In your window"}[state] ?? "Taken over";
 			note.hidden = false;
 		}
 
@@ -3042,7 +3474,10 @@ class Ares extends Window {
 		}
 		else {
 			const takeOver = actions.querySelector('[data-action="takeover"]');
-			if (takeOver) takeOver.disabled = true;
+			if (takeOver) {
+				takeOver.disabled = true;
+				takeOver.hidden = state === "window";
+			}
 		}
 	}
 

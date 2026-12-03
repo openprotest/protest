@@ -98,37 +98,13 @@ internal static partial class SerialCom {
 
             port.Open();
 
-            Logger.Action(origin, "Remote-access", $"Open serial port {portName} ({baudRate},{dataBits}{parity.ToString()[0]}{(stopBits == StopBits.Two ? 2 : 1)})");
+            string target = PortTarget(port);
+            Logger.Action(origin, "Remote-access", $"Open {target}");
             opened = true;
 
+            //A.R.E.S. can find the session and use it too. Closing it closes the port.
             SessionRecording recording = SessionRecording.Start("serial", portName, baudRate, null, origin);
-            await WebSocketHelper.WsWriteText(ws, $"{{\"connected\":true,\"sessionRecording\":{(recording is not null ? "true" : "false")}}}");
-
-            using CancellationTokenSource cts = new();
-
-            Task readTask = Tools.Terminal.PumpStreamToWebSocket(ctx, ws, port.BaseStream, cts.Token, recording);
-            Task writeTask = PumpWebSocketToSerial(ctx, ws, port, cts.Token, recording);
-
-            await Task.WhenAny(readTask, writeTask);
-            cts.Cancel();
-
-            recording?.Stop();
-
-            try {
-                if (port.IsOpen) port.Close();
-            }
-            catch (Exception ex) {
-                Logger.Debug(ex);
-            }
-
-            try {
-                await Task.WhenAll(readTask, writeTask);
-            }
-            catch (OperationCanceledException) { }
-            catch (WebSocketException) { }
-            catch (ObjectDisposedException) { }
-            catch (IOException) { }
-            catch (UnauthorizedAccessException) { }
+            await Tools.RemoteSession.RunWindowAsync(ctx, ws, "serial", target, origin, PortChannel(port), recording);
         }
         catch (UnauthorizedAccessException ex) { //port already open elsewhere, or access denied
             failure = ex.Message;
@@ -166,21 +142,6 @@ internal static partial class SerialCom {
             }
 
             await Tools.Terminal.CloseWebSocket(ws);
-        }
-    }
-
-    private static async Task PumpWebSocketToSerial(HttpListenerContext ctx, WebSocket ws, SerialPort port, CancellationToken token, SessionRecording recording = null) {
-        byte[] buffer = new byte[4096];
-
-        while (!token.IsCancellationRequested && ws.State == WebSocketState.Open) {
-            WebSocketReceiveResult result = await ws.ReceiveAsync(buffer, token);
-
-            if (result.MessageType == WebSocketMessageType.Close) break;
-            if (!Auth.IsAuthenticatedAndAuthorized(ctx, "/ws/serial")) break;
-
-            recording?.MarkInteracted();
-            await port.BaseStream.WriteAsync(buffer.AsMemory(0, result.Count), token);
-            await port.BaseStream.FlushAsync(token);
         }
     }
 }

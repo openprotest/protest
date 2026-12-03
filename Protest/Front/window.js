@@ -1521,9 +1521,10 @@ class Window {
 		}
 
 		socket.send(JSON.stringify(reply));
-		this.SetAresControl(true);
 	}
 
+	//"Controlled by A.R.E.S." shows while an A.R.E.S. response works in the window: the gateway says when one starts, and when the last
+	//one ends. The window takes it away itself once its connection closes.
 	SetAresControl(controlled) {
 		if (!controlled) {
 			this.aresBadge?.remove();

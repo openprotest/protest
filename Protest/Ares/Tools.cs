@@ -132,12 +132,11 @@ internal static partial class Core {
 
     //A shell can also ping, resolve or trace, and models pick a shell they have over a tool they still have to load, so the network checks load with the shells.
     private static readonly ToolGroup[] toolGroups = [
-        new ToolGroup("network",  "load_network",       "network checks"),
-        new ToolGroup("database", "load_database",      OperatingSystem.IsWindows() ? "devices and users databases, and domain users' lock-outs" : "devices and users databases"),
-        new ToolGroup("tools",    "load_tools",         "SNMP, WMI and stored logs (syslog, SNMP traps, Windows events)"),
-        new ToolGroup("remote",   "load_remote_access", "remote access", With: ["network"],
-            Note: "Given a device, they log in to it with its saved credentials on the server, so never ask the user for a username or password."),
-        new ToolGroup("monitoring", "load_monitoring",  "monitoring history (ping, CPU, memory, disks), watchdog monitors, issues and change history")
+        new ToolGroup("network",    "load_network",       "network checks"),
+        new ToolGroup("database",   "load_database",      OperatingSystem.IsWindows() ? "devices and users databases, and domain users' lock-outs" : "devices and users databases"),
+        new ToolGroup("tools",      "load_tools",         "SNMP, WMI and stored logs (syslog, SNMP traps, Windows events)"),
+        new ToolGroup("remote",     "load_remote_access", "remote access", With: ["network"], Note: "Given a device, they log in to it with its saved credentials on the server, so never ask the user for a username or password."),
+        new ToolGroup("monitoring", "load_monitoring",    "monitoring history (ping, CPU, GPU, memory, disks), watchdog monitors, issues and change history")
     ];
 
     //Each tool runs the code behind a Pro-test route and is authorized against that route's path.
@@ -434,7 +433,7 @@ internal static partial class Core {
             Name        : "device_history",
             Group       : "monitoring",
             Path        : "/lifeline/ping/view",
-            Description : $"A device's monitoring history from Pro-test's Lifeline, which samples every {Protest.Tasks.Lifeline.intervalHours} hours: ping replies and round trip, CPU, memory, disk space and disk activity of Windows devices, and the counters of printers and switches. Returns summaries over the days asked: the latest values, averages and peaks, how fast each disk fills and the days until it is full. Use it for what happened over time, such as a slow server or a filling disk; for the state right now, use a network tool or a WMI query.",
+            Description : $"A device's monitoring history from Pro-test's Lifeline, which samples every {Protest.Tasks.Lifeline.intervalHours} hours: ping replies and round trip, CPU, GPU (its busiest engine, as Task Manager tells it), memory, disk space and disk activity of Windows devices, and the counters of printers and switches. Returns summaries over the days asked: the latest values, averages and peaks, how fast each disk fills and the days until it is full. Use it for what happened over time, such as a slow server or a filling disk; for the state right now, use a network tool or a WMI query.",
             Parameters  : HistoryParameters,
             Defaults    : new Dictionary<string, string>(),
             Handler     : DeviceHistory,
@@ -456,7 +455,7 @@ internal static partial class Core {
             Name        : "issues",
             Group       : "monitoring",
             Path        : "/ws/issues",
-            Description : $"The problems Pro-test's issues scan found in the devices and users: high CPU, memory or disk activity, full disks, ping slower than usual, weak passwords, locked or expired domain users, printer supplies, missing Windows updates and more, by severity. Lists the latest scan's issues, at most {MAX_ISSUES}; set scan to true to start a new scan, which takes a few minutes.",
+            Description : $"The problems Pro-test's issues scan found in the devices and users: high CPU, GPU, memory or disk activity, full disks, ping slower than usual, weak passwords, locked or expired domain users, printer supplies, missing Windows updates and more, by severity. Lists the latest scan's issues, at most {MAX_ISSUES}; set scan to true to start a new scan, which takes a few minutes.",
             Parameters  : IssuesParameters,
             Defaults    : new Dictionary<string, string>(),
             Handler     : IssuesList,
@@ -609,7 +608,7 @@ internal static partial class Core {
                 Name        : "winrm_command",
                 Group       : "remote",
                 Path        : "/ws/winrm",
-                Description : $"Run one PowerShell command on a Windows host through the remote shell (WinRM), as the account Pro-test runs as, and return its output and an exit code: 0, or 1 when it failed. Use it only for a single action, such as restarting a service or the host. To troubleshoot or investigate, or for more than one command, use winrm_session. {RUNS_TO_END} Leave the timeout out unless the user asks. {Reuse("winrm_session")}",
+                Description : $"Run one PowerShell command on a Windows host through the remote shell (WinRM), as the account Pro-test runs as, and return its output and an exit code: 0, or 1 when it failed. Use it only for a single action, such as restarting a service or the host. To troubleshoot or investigate, or for more than one command, use winrm_session. {WINRM_HOSTNAME} {RUNS_TO_END} Leave the timeout out unless the user asks. {Reuse("winrm_session")}",
                 Parameters  : RemoteParameters(WinRmTarget, CommandProperty(TIME_LIMIT), ["command"]),
                 Defaults    : new Dictionary<string, string>(),
                 Handler     : RunWinRmCommand,
@@ -620,7 +619,7 @@ internal static partial class Core {
                 Name        : "winrm_session",
                 Group       : "remote",
                 Path        : "/ws/winrm",
-                Description : $"An interactive PowerShell session on a Windows host through the remote shell (WinRM), as the account Pro-test runs as. It stays open between calls: use it to troubleshoot or investigate, or for more than one command. To open one, give a device or a host. {SESSION_GUIDANCE}",
+                Description : $"An interactive PowerShell session on a Windows host through the remote shell (WinRM), as the account Pro-test runs as. It stays open between calls: use it to troubleshoot or investigate, or for more than one command. To open one, give a device or a host. {WINRM_HOSTNAME} {SESSION_GUIDANCE}",
                 Parameters  : RemoteParameters(WinRmTarget, SessionProperties),
                 Defaults    : new Dictionary<string, string>(),
                 Handler     : UseWinRmSession,
@@ -800,11 +799,12 @@ internal static partial class Core {
     //Only the tools the user could also use through their routes.
     private static Tool[] AuthorizedTools(HttpListenerContext ctx) => tools.Where(tool => IsToolAuthorized(ctx, tool)).ToArray();
 
-    //Calling a group's loader loads its tools, and the request is sent again with them.
-    private static Tool ToolGateway(ToolGroup group, IEnumerable<Tool> authorized) {
+    //Calling a group's loader loads its tools, and the request is sent again with them. It names the connections open now that its tools
+    //can use, such as the user's SSH window, as the user may ask for one by what it shows.
+    private static Tool ToolGateway(ToolGroup group, IEnumerable<Tool> authorized, HttpListenerContext ctx) {
         Tool[] members = authorized.Where(tool => tool.Group == group.Name).ToArray();
         string briefs = String.Concat(members.Where(tool => tool.Brief is not null).Select(tool => $" {tool.Name} {tool.Brief}."));
-        string note = group.Note is null ? String.Empty : $" {group.Note}";
+        string note = String.Concat(new[] { group.Note, OpenConnections(ctx, members) }.Where(text => text is not null).Select(text => $" {text}"));
         return new Tool(
             Name        : group.Gateway,
             Group       : group.Name,

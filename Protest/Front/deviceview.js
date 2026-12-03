@@ -1757,7 +1757,7 @@ class DeviceView extends View {
 			host = this.link.hostname.v.split(";")[0];
 		}
 
-		let [pingArray, cpuArray, memoryArray, diskSpaceArray, diskIoArray, printCounterArray, switchCounterArray, switchStpArray] = await Promise.all([
+		let [pingArray, cpuArray, gpuArray, memoryArray, diskSpaceArray, diskIoArray, printCounterArray, switchCounterArray, switchStpArray] = await Promise.all([
 			(async ()=> {
 				const response = await fetch(`lifeline/ping/view?host=${host}`);
 				const buffer = await response.arrayBuffer();
@@ -1766,6 +1766,12 @@ class DeviceView extends View {
 
 			(async ()=> {
 				const response = await fetch(`lifeline/cpu/view?file=${this.args.file}`);
+				const buffer = await response.arrayBuffer();
+				return new Uint8Array(buffer);
+			})(),
+
+			(async ()=> {
+				const response = await fetch(`lifeline/gpu/view?file=${this.args.file}`);
 				const buffer = await response.arrayBuffer();
 				return new Uint8Array(buffer);
 			})(),
@@ -1840,7 +1846,7 @@ class DeviceView extends View {
 
 			oMonth = (oMonth+1).toString().padStart(2,0);
 
-			const [oldPingArray, oldCpuArray, oldMemoryArray, oldDiskSpaceArray, oldDiskIoArray, oldPrintCounterArray, oldSwitchCounterArray, oldSwitchStpArray] = await Promise.all([
+			const [oldPingArray, oldCpuArray, oldGpuArray, oldMemoryArray, oldDiskSpaceArray, oldDiskIoArray, oldPrintCounterArray, oldSwitchCounterArray, oldSwitchStpArray] = await Promise.all([
 				(async ()=> {
 					const response = await fetch(`lifeline/ping/view?host=${host}&date=${oYear}${oMonth}`);
 					const buffer = await response.arrayBuffer();
@@ -1849,6 +1855,12 @@ class DeviceView extends View {
 
 				(async ()=> {
 					const response = await fetch(`lifeline/cpu/view?file=${this.args.file}&date=${oYear}${oMonth}`);
+					const buffer = await response.arrayBuffer();
+					return new Uint8Array(buffer);
+				})(),
+
+				(async ()=> {
+					const response = await fetch(`lifeline/gpu/view?file=${this.args.file}&date=${oYear}${oMonth}`);
 					const buffer = await response.arrayBuffer();
 					return new Uint8Array(buffer);
 				})(),
@@ -1907,6 +1919,7 @@ class DeviceView extends View {
 
 			if (oldPingArray.length > 0) pingArray = [...oldPingArray, ...pingArray];
 			if (oldCpuArray.length > 0) cpuArray = [...oldCpuArray, ...cpuArray];
+			if (oldGpuArray.length > 0) gpuArray = [...oldGpuArray, ...gpuArray];
 			if (oldMemoryArray.length > 0) memoryArray = [...oldMemoryArray, ...memoryArray];
 			if (oldDiskSpaceArray.length > 0) diskSpaceArray = [...oldDiskSpaceArray, ...diskSpaceArray];
 			if (oldDiskIoArray.length > 0) diskIoArray = [...oldDiskIoArray, ...diskIoArray];
@@ -2315,7 +2328,7 @@ class DeviceView extends View {
 			}
 		};
 
-		if (pingArray.length > 0 || cpuArray.length > 0 || memoryArray.length > 0 || diskSpaceArray.length > 0 || diskIoArray.length > 0) {
+		if (pingArray.length > 0 || cpuArray.length > 0 || gpuArray.length > 0 || memoryArray.length > 0 || diskSpaceArray.length > 0 || diskIoArray.length > 0) {
 			GenerateTimeline();
 		}
 
@@ -2346,6 +2359,18 @@ class DeviceView extends View {
 			}
 
 			GenerateGraph(data, "CPU usage", "percent", "mono/cpu.svg", {metric:"cpu"});
+		}
+
+		if (gpuArray.length > 0) {
+			let data = [];
+			for (let i=0; i<gpuArray.length-8; i+=9) {
+				const dateBuffer = new Uint8Array(gpuArray.slice(i, i+8)).buffer;
+				const date = Number(new DataView(dateBuffer).getBigInt64(0, true));
+				const usage = gpuArray[i+8];
+				data.push({d:date, v:usage});
+			}
+
+			GenerateGraph(data, "GPU usage", "percent", "mono/videocard.svg", {metric:"gpu"});
 		}
 
 		if (memoryArray.length > 0) {

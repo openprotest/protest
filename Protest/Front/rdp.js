@@ -534,6 +534,7 @@ class Rdp extends Window {
 		if (message.pointer) this.SetPointer(message);
 		if (message.ares === "screenshot") this.AnswerAresScreenshot(socket, message.id, message.outline === true);
 		if (message.ares === "clipboard") this.AnswerAresClipboard(socket, message.id, message.text);
+		if (message.ares === "control") this.SetAresControl(message.controlled === true);
 		if (message.certificateConfirmation) this.PromptCertificate(message.certificateConfirmation, socket, connectionId);
 	}
 
@@ -1362,6 +1363,12 @@ class Rdp extends Window {
 			delete clipboard.read;
 			delete clipboard.readText;
 		}
+	}
+
+	//What the window is connected to, for the user to attach it to an A.R.E.S. message: the tool that works in it, its protocol and its host.
+	//Null while it is not connected. A recording is not a connection.
+	AresConnection() {
+		return this.connected && !this.args.isRecording ? {tool:"remote_desktop", kind:"rdp", target:this.args.host} : null;
 	}
 
 	//the whole desktop, as IronRDP draws it

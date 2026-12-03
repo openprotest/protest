@@ -260,7 +260,7 @@ class Rs232 extends PtyHost {
 			let json = JSON.parse(e.data);
 			if (json.connected) {
 				this.statusBox.style.display = "none";
-				this.ws.onmessage = event=> this.HandleMessage(event.data);
+				this.AttachSession(this.ws, {tool:"serial_session", target:attach ? null : this.serial.port});
 				this.content.focus();
 				if (json.sessionRecording === true) this.ShowToast("This session is being recorded");
 			}

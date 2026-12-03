@@ -90,8 +90,9 @@ internal static class Router {
         ["/notifications/save"]                  = new Route((ctx, username) => new(Tasks.Watchdog.SaveNotifications(ctx, username)), "POST"),
 
         ["/lifeline/ping/view"]                  = new Route((ctx, username) => new(Tasks.Lifeline.ViewPing(ctx))),
-        ["/lifeline/memory/view"]                = new Route((ctx, username) => new(Tasks.Lifeline.ViewFile(ctx, "memory"))),
         ["/lifeline/cpu/view"]                   = new Route((ctx, username) => new(Tasks.Lifeline.ViewFile(ctx, "cpu"))),
+        ["/lifeline/memory/view"]                = new Route((ctx, username) => new(Tasks.Lifeline.ViewFile(ctx, "memory"))),
+        ["/lifeline/gpu/view"]                   = new Route((ctx, username) => new(Tasks.Lifeline.ViewFile(ctx, "gpu"))),
         ["/lifeline/disk/view"]                  = new Route((ctx, username) => new(Tasks.Lifeline.ViewFile(ctx, "disk"))),
         ["/lifeline/diskio/view"]                = new Route((ctx, username) => new(Tasks.Lifeline.ViewFile(ctx, "diskio"))),
         ["/lifeline/printcount/view"]            = new Route((ctx, username) => new(Tasks.Lifeline.ViewFile(ctx, "printcount"))),
@@ -201,6 +202,7 @@ internal static class Router {
         ["/ares/history/mode"]                   = new Route((ctx, username) => new(Ares.Core.SetHistoryMode(ctx)), "POST"),
         ["/ares/session/close"]                  = new Route((ctx, username) => new(Tools.RemoteSession.CloseHandler(ctx)), "POST"),
         ["/ares/session/state"]                  = new Route((ctx, username) => new(Tools.RemoteSession.StateHandler(ctx))),
+        ["/ares/history/rename"]                 = new Route((ctx, username) => new(Ares.Core.RenameHistory(ctx)), "POST"),
         ["/ares/history/delete"]                 = new Route((ctx, username) => new(Ares.Core.DeleteHistory(ctx)), "POST"),
         ["/ares/agents"]                         = new Route((ctx, username) => new(Ares.Core.List(true))),
         ["/ares/models"]                         = new Route(async (ctx, username) => await Ares.Core.GetModelsAsync(ctx, username)),

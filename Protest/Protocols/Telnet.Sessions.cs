@@ -13,7 +13,7 @@ namespace Protest.Protocols;
 //so the password never reaches the model or the log.
 internal static partial class Telnet {
     private const byte IAC = 255, DONT = 254, DO = 253, WONT = 252, WILL = 251, SB = 250, SE = 240;
-    private const byte ECHO = 1, SUPPRESS_GO_AHEAD = 3;
+    private const byte ECHO = 1, SUPPRESS_GO_AHEAD = 3, NAWS = 31;
 
     [GeneratedRegex(@"(?i)(login|user\s?name|password)\s*:\s*$")]
     private static partial Regex LoginPrompt();
@@ -23,9 +23,21 @@ internal static partial class Telnet {
 
     //Takes the negotiation out of what the server sends and answers it: the server may echo and suppress go-ahead, every other option is refused,
     //so servers do not wait for a client that never answers. Each request is answered once, a sequence split between reads waits for the rest.
+    //The window size is sent once the window has one, and the server's agreement to it, which may come after, is not refused.
     private sealed class Negotiation(Stream stream, Lock writeLock) {
         private readonly List<byte> pending = new List<byte>();
         private readonly HashSet<(byte, byte)> answered = new HashSet<(byte, byte)>();
+        private bool nawsAnnounced; //guarded by writeLock
+
+        public void Resize(int cols, int rows) {
+            lock (writeLock) {
+                SendWindowSize(stream, cols, rows, ref nawsAnnounced);
+            }
+        }
+
+        private bool NawsAnnounced() {
+            lock (writeLock) return nawsAnnounced;
+        }
 
         public int Filter(byte[] buffer, int count) {
             byte[] input = [..pending, ..buffer.AsSpan(0, count)];
@@ -58,7 +70,7 @@ internal static partial class Telnet {
 
                     byte option = input[i + 2];
                     if (answered.Add((command, option))) {
-                        if (command == DO) reply.AddRange([IAC, WONT, option]);
+                        if (command == DO && !(option == NAWS && NawsAnnounced())) reply.AddRange([IAC, WONT, option]);
                         else if (command == WILL) reply.AddRange([IAC, option is ECHO or SUPPRESS_GO_AHEAD ? DO : DONT, option]);
                     }
                     i += 2;
@@ -116,11 +128,22 @@ internal static partial class Telnet {
             throw;
         }
 
+        RemoteSession.Session session = RemoteSession.Open("telnet", target, owner, Channel(client, stream),
+            SessionRecording.Start("telnet", host, port, device, RemoteSession.AresOrigin(owner)));
+
+        if (!String.IsNullOrEmpty(username) || !String.IsNullOrEmpty(password)) {
+            await LogInAsync(session, username, password);
+        }
+
+        return session;
+    }
+
+    //A connection's session, of A.R.E.S. or of the Telnet window, with its negotiation answered.
+    internal static RemoteSession.Channel Channel(TcpClient client, NetworkStream stream) {
         Lock writeLock = new Lock();
         Negotiation negotiation = new Negotiation(stream, writeLock);
-        bool nawsAnnounced = false;
 
-        RemoteSession.Channel channel = new RemoteSession.Channel {
+        return new RemoteSession.Channel {
             Enter  = "\r\n",
             Output = stream,
             Write  = bytes => {
@@ -129,23 +152,10 @@ internal static partial class Telnet {
                 }
                 return Task.CompletedTask;
             },
-            Resize = (cols, rows) => {
-                lock (writeLock) {
-                    SendWindowSize(stream, cols, rows, ref nawsAnnounced);
-                }
-            },
+            Resize = negotiation.Resize,
             Close  = client.Close,
             Filter = negotiation.Filter
         };
-
-        RemoteSession.Session session = RemoteSession.Open("telnet", target, owner, channel,
-            SessionRecording.Start("telnet", host, port, device, RemoteSession.AresOrigin(owner)));
-
-        if (!String.IsNullOrEmpty(username) || !String.IsNullOrEmpty(password)) {
-            await LogInAsync(session, username, password);
-        }
-
-        return session;
     }
 
     //Answers a login prompt with the username, and a password prompt with the password. A server that asks for neither is left as it is.

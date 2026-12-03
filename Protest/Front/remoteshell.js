@@ -119,7 +119,7 @@ class RemoteShell extends PtyHost {
 			if (json.connected) {
 				this.SetTitle(`Remote shell - ${target}`);
 				this.statusBox.style.display = "none";
-				this.ws.onmessage = event=> this.HandleMessage(event.data);
+				this.AttachSession(this.ws, {tool:"winrm_session", target});
 
 				this.content.focus();
 				if (json.sessionRecording === true) this.ShowToast("This session is being recorded");

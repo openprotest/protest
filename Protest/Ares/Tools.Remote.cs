@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Net;
 using System.Net.Sockets;
+using System.Runtime.CompilerServices;
 using System.Text.Json;
 using Protest.Http;
 using Protest.Protocols;
@@ -13,7 +14,8 @@ using Renci.SshNet.Common;
 namespace Protest.Ares;
 
 //Remote access: the local Terminal, SSH, the remote shell, telnet and the serial console. Each runs one command at a time, or keeps a session open
-//for troubleshooting that the user can take over in its window. Credentials stay on the server: the model names a device or a vault credential, never a password.
+//for troubleshooting that the user can take over in its window. The sessions the user opened in their own windows are among the open ones, to use
+//alike, but only the user closes them. Credentials stay on the server: the model names a device or a vault credential, never a password.
 internal static partial class Core {
     private const int DEFAULT_COMMAND_TIMEOUT = 60;
     private const int DEFAULT_SESSION_WAIT = 10;
@@ -47,13 +49,125 @@ internal static partial class Core {
         }
     }
 
-    //A call to a session that is not the user's, of another kind, or no longer open, is refused before it is put to the user.
+    //A call to a session that is not the user's, of another kind, or no longer open, is refused before it is put to the user,
+    //and so is closing one the user opened in their window.
     private static string SessionCheck(HttpListenerContext ctx, string kind, Dictionary<string, string> parameters) {
         string id = parameters.GetValueOrDefault("session")?.Trim();
         if (String.IsNullOrEmpty(id)) return null;
 
         RemoteSession.Session session = RemoteSession.Find(id, Auth.GetPrincipal(ctx));
-        return SessionRefusal(session?.Kind == kind ? session : null);
+        if (session?.Kind != kind) session = null;
+        return SessionRefusal(session) ?? (session.Window && Closes(parameters) ? WINDOW_CLOSE : null);
+    }
+
+    private static bool Closes(Dictionary<string, string> parameters) => parameters.GetValueOrDefault("close") == "true";
+
+    private const string WINDOW_CLOSE = "The user opened this session in their window, and only they close it. Leave it open.";
+
+    //How the list of open sessions names who has a session in a window.
+    private static string WindowNote(RemoteSession.Session session) =>
+        session.Window ? ", the user's own, open in their window"
+        : session.CurrentState == RemoteSession.State.TakenOver ? ", the user has it open in a window too"
+        : String.Empty;
+
+    //The windows each A.R.E.S. response works in, by its chat request: they show "Controlled by A.R.E.S." from its first call to each
+    //until the response ends, however it ends. A window that two responses work in shows it until both end.
+    private sealed class Controlled {
+        internal readonly Dictionary<object, Action> Releases = new Dictionary<object, Action>();
+        internal bool Ended;
+    }
+
+    private static readonly ConditionalWeakTable<HttpListenerContext, Controlled> controlled = new ConditionalWeakTable<HttpListenerContext, Controlled>();
+
+    private static void TakeControl(HttpListenerContext ctx, object window, Action take, Action release) {
+        if (ctx is null) return;
+
+        Controlled response = controlled.GetOrCreateValue(ctx);
+        lock (response) {
+            if (response.Ended || !response.Releases.TryAdd(window, release)) return;
+        }
+        take();
+    }
+
+    //The response ended: its windows are released, and a call that still runs takes none.
+    internal static void ReleaseControl(HttpListenerContext ctx) {
+        if (ctx is null || !controlled.TryGetValue(ctx, out Controlled response)) return;
+
+        Action[] releases;
+        lock (response) {
+            response.Ended = true;
+            releases = response.Releases.Values.ToArray();
+            response.Releases.Clear();
+        }
+
+        foreach (Action release in releases) release();
+    }
+
+    private static void TakeControl(HttpListenerContext ctx, RemoteSession.Session session) =>
+        TakeControl(ctx, session, () => RemoteSession.Control(session, true), () => RemoteSession.Control(session, false));
+
+    private static void TakeControl(HttpListenerContext ctx, RemoteDesktop.Session session) =>
+        TakeControl(ctx, session, () => session.Control(true), () => session.Control(false));
+
+    //The connections the user has open now, in their windows or as A.R.E.S.'s sessions, which the group's tools can use: its loader names
+    //them, so that a request for one of them loads the tools. Null when there is none.
+    private static string OpenConnections(HttpListenerContext ctx, Tool[] members) {
+        string owner = Auth.GetPrincipal(ctx);
+        IEnumerable<string> shells = members.Where(tool => tool.Session is not null).SelectMany(tool => RemoteSession.List(owner, tool.Session)
+            .Select(session => $"{session.Target} ({(session.Window ? "in the user's window" : "an A.R.E.S. session")}, with {tool.Name})"));
+        IEnumerable<string> desktops = members.Any(tool => tool.Screen is not null)
+            ? Desktops(ctx).Select(session => $"{DesktopLabel(session.Kind)} {session.Target} (in the user's window, with remote_desktop)")
+            : [];
+
+        string open = String.Join("; ", shells.Concat(desktops));
+        return open.Length == 0 ? null : $"Open now, for them to use: {open}.";
+    }
+
+    //The user can attach their connected windows to a message, for A.R.E.S. to use: each by the tool that works in it, a desktop's protocol,
+    //and what the window says it is connected to. The model reads them after the message's text, and the conversation keeps them with it.
+    internal const int MAX_ATTACHED_CONNECTIONS = 4;
+    private const int MAX_ATTACHED_TARGET = 256;
+    private static readonly string[] ATTACHABLE_TOOLS = ["terminal_session", "ssh_session", "winrm_session", "telnet_session", "serial_session", "remote_desktop"];
+
+    //Null when the message attaches none or only valid ones, each kept once. Empty when one is not valid.
+    private static string ReadConnections(JsonElement root, out AttachedConnection[] connections) {
+        connections = [];
+        if (!root.TryGetProperty("connections", out JsonElement values) || values.ValueKind == JsonValueKind.Null) return null;
+        if (values.ValueKind != JsonValueKind.Array || values.GetArrayLength() > MAX_ATTACHED_CONNECTIONS) return String.Empty;
+
+        List<AttachedConnection> list = new List<AttachedConnection>();
+        foreach (JsonElement value in values.EnumerateArray()) {
+            if (value.ValueKind != JsonValueKind.Object || !ReadText(value, "tool", out string tool) || !ReadText(value, "kind", out string kind) || !ReadText(value, "target", out string target)) return String.Empty;
+            if (!ATTACHABLE_TOOLS.Contains(tool) || (kind is not null && (tool != "remote_desktop" || !DESKTOP_KINDS.Contains(kind)))) return String.Empty;
+            if (target?.Length > MAX_ATTACHED_TARGET || target?.Any(Char.IsControl) == true) return String.Empty;
+
+            AttachedConnection connection = new AttachedConnection(tool, kind, target);
+            if (!list.Contains(connection)) list.Add(connection);
+        }
+
+        connections = list.ToArray();
+        return null;
+
+        //a string, trimmed, where an empty one is none
+        static bool ReadText(JsonElement value, string name, out string text) {
+            text = null;
+            if (!value.TryGetProperty(name, out JsonElement property) || property.ValueKind == JsonValueKind.Null) return true;
+            if (property.ValueKind != JsonValueKind.String) return false;
+
+            text = property.GetString().Trim();
+            if (text.Length == 0) text = null;
+            return true;
+        }
+    }
+
+    //A message's text as the model reads it, with the connections attached to it.
+    private static string WithConnections(string text, AttachedConnection[] connections) {
+        if (connections is not { Length: > 0 }) return text;
+
+        string list = String.Join("; ", connections.Select(connection =>
+            connection.Tool + (connection.Kind is null ? "" : $" ({DesktopLabel(connection.Kind)})") + (connection.Target is null ? "" : $" to {connection.Target}")));
+        string note = $"[The user attached their open {(connections.Length == 1 ? "window" : "windows")} for you to use: {list}]";
+        return text.Length == 0 ? note : $"{text}\n\n{note}";
     }
 
     //A shell can also ping or resolve, and models reach for a shell they already use, even on an unrelated request.
@@ -78,7 +192,7 @@ internal static partial class Core {
         }
 
         string open = String.Join("; ", RemoteSession.List(Auth.GetPrincipal(ctx), sessionTool.Session)
-            .Select(session => $"{session.Id} ({session.Target}{(session.CurrentState == RemoteSession.State.TakenOver ? ", the user has it open in a window too" : String.Empty)})"));
+            .Select(session => $"{session.Id} ({session.Target}{WindowNote(session)})"));
 
         if (tool.Session is not null) {
             notes.Add(open.Length == 0 ? "No session of this kind is open now." : $"Open sessions to reuse, by id: {open}.");
@@ -137,10 +251,13 @@ internal static partial class Core {
                 if (SessionRefusal(session) is string refusal) return ToolError(refusal);
             }
 
-            if (parameters.GetValueOrDefault("close") == "true") {
+            if (Closes(parameters)) {
+                if (session.Window) return ToolError(WINDOW_CLOSE);
                 RemoteSession.End(session);
                 return JsonSerializer.SerializeToUtf8Bytes(new { session = session.Id, output = String.Empty, running = false, closed = true });
             }
+
+            TakeControl(ctx, session);
 
             //what the input printed, after what was not read yet: unread output alone is not its answer
             long since = 0;
@@ -150,14 +267,16 @@ internal static partial class Core {
             }
 
             (string output, bool running, bool closed) = RemoteSession.ReadAsync(session, TimeSpan.FromSeconds(wait), since).GetAwaiter().GetResult();
-            //takenOver: the user has the session open in a window too, its card can not take it over again
+            //takenOver: the user has the session open in a window too, its card can not take it over again,
+            //and window: the user opened it there, its card has nothing to take over
             return JsonSerializer.SerializeToUtf8Bytes(new {
                 session   = session.Id,
-                output    = RemoteSession.Shorten(RemoteSession.PlainText(output), 4_000, 12_000),
+                output    = RemoteSession.Shorten(RemoteSession.PlainText(output, session.Cols, session.Rows), 4_000, 12_000),
                 running,
                 closed,
-                takenOver = !closed && session.CurrentState == RemoteSession.State.TakenOver
-            });
+                takenOver = !closed && session.CurrentState == RemoteSession.State.TakenOver,
+                window    = session.Window ? true : (bool?)null
+            }, monitoringJson);
         });
     }
 
@@ -369,9 +488,15 @@ internal static partial class Core {
         string device = parameters.GetValueOrDefault("device")?.Trim();
         string host = String.IsNullOrEmpty(device)
             ? parameters.GetValueOrDefault("host")?.Trim()
-            : Ssh.DeviceTarget(RequireDevice(ctx, device).entry.attributes, "winrm", 0).host;
+            : WinRmDeviceHost(RequireDevice(ctx, device).entry.attributes);
         if (!WinRM.IsValidHost(host)) throw new InvalidOperationException("Give a valid hostname or IP address, or a device.");
         return host;
+    }
+
+    //A device's hostname, as WINRM_HOSTNAME says, or its address as the other remote tools take it when it has no valid one.
+    internal static string WinRmDeviceHost(ConcurrentDictionary<string, Database.Attribute> attributes) {
+        string hostname = attributes.TryGetValue("hostname", out Database.Attribute attribute) ? attribute?.value?.Split(';', 2)[0].Trim() : null;
+        return WinRM.IsValidHost(hostname) ? hostname : Ssh.DeviceTarget(attributes, "winrm", 0).host;
     }
 
     //WMI and the remote shell log in with the Windows account Pro-test runs as. To a host that is not a device's address, such as one named
@@ -390,6 +515,10 @@ internal static partial class Core {
             : null;
 
     private const string WINDOWS_ONLY = "The remote shell is available on Windows servers only.";
+
+    //WinRM authenticates with Kerberos, which needs a hostname. To an IP address it can only fall back to NTLM, which the host must trust,
+    //so the connection is often dropped.
+    private const string WINRM_HOSTNAME = "WinRM needs a hostname and often drops a connection to an IP address: give a host by its hostname, which a device's entry or a reverse DNS lookup can tell, and by its IP address only when no hostname is found.";
 
     private static byte[] RunWinRmCommand(HttpListenerContext ctx, Dictionary<string, string> parameters) => Connect(() => OperatingSystem.IsWindows()
         ? CommandResultJson(WinRM.Run(WinRmHost(ctx, parameters), RequireCommand(parameters), TimeLimit(parameters), Auth.GetPrincipal(ctx)))
@@ -471,8 +600,8 @@ internal static partial class Core {
     };
 
     private static object WinRmTarget => new {
-        device = new { type = "string", description = "A Windows device in Pro-test's devices database, by name, hostname or IP address." },
-        host   = new { type = "string", description = "A Windows hostname or IP address. Only for a target that is not in the devices database." }
+        device = new { type = "string", description = "A Windows device in Pro-test's devices database, by name, hostname or IP address. Its hostname is used, or its IP address when it has none." },
+        host   = new { type = "string", description = "A Windows hostname, or an IP address only when no hostname is found. Only for a target that is not in the devices database." }
     };
 
     private static object SerialProperties => new {
@@ -484,7 +613,7 @@ internal static partial class Core {
         flowControl = new { type = "string", @enum = new[] { "none", "hardware" }, description = "Defaults to none." }
     };
 
-    private const string SESSION_GUIDANCE = "To keep working in a session, pass its session id from an earlier result. A call with no session id and no target uses the only open session of this kind; set open to true to open another one. Each call types the input, presses Enter, and returns the new output once it stops for a moment. If running is true, the output did not end at a prompt yet: the command may still be running or wait for input, so call again with the session id and no input to read more. Sessions stay open after you reply, until you or the user close them. On a later request, reuse an open session to the same target instead of opening a new one, and first read its output, with no input, as the user may have typed in it. The user can take a session over in its window: you can still use it, and the output includes what they type. If the output asks for a password, never type one: ask the user to take over and type it, then read the output. Close a session, with close set to true, when you no longer need it.";
+    private const string SESSION_GUIDANCE = "To keep working in a session, pass its session id from an earlier result. A call with no session id and no target uses the only open session of this kind; set open to true to open another one. Each call types the input, presses Enter, and returns the new output once it stops for a moment. If running is true, the output did not end at a prompt yet: the command may still be running or wait for input, so call again with the session id and no input to read more. Sessions stay open after you reply, until you or the user close them. On a later request, reuse an open session to the same target instead of opening a new one, and first read its output, with no input, as the user may have typed in it. The user can take a session over in its window: you can still use it, and the output includes what they type. The open sessions also include the ones the user opened in their own windows: when the user asks you to work in one of them, or on its target, use it by its session id like your own, and read its output first, as the user sees what you type. If the output asks for a password, never type one: ask the user to take over and type it, then read the output. Close a session, with close set to true, when you no longer need it, but never one the user opened in their window: only they close it.";
 
     //When a call names a vault credential: the user chooses it, the model never picks one of a device's credentials itself.
     private const string CREDENTIAL_CHOICE = "A credential saved in Pro-test's vault, by name. Only one the user names, such as the one they chose when the device has more than one: then ask the user which to use, never pick one yourself.";

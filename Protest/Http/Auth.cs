@@ -565,6 +565,7 @@ internal static class Auth {
                 path.Add("/lifeline/ping/view");
                 path.Add("/lifeline/cpu/view");
                 path.Add("/lifeline/memory/view");
+                path.Add("/lifeline/gpu/view");
                 path.Add("/lifeline/disk/view");
                 path.Add("/lifeline/diskio/view");
                 path.Add("/lifeline/printcount/view");
@@ -757,6 +758,7 @@ internal static class Auth {
                 path.Add("/ares/history/approve");
                 path.Add("/ares/history/mode");
                 path.Add("/ares/session/state");
+                path.Add("/ares/history/rename");
                 path.Add("/ares/history/delete");
                 break;
 

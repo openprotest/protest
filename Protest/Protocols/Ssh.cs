@@ -1,10 +1,8 @@
 ﻿using System.Collections.Concurrent;
-using System.IO;
 using System.Net;
 using System.Net.Sockets;
 using System.Net.WebSockets;
 using System.Text;
-using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
 using Protest.Http;
@@ -188,6 +186,7 @@ internal static partial class Ssh {
 
             authMethods ??= CredentialResolver.FromPassword(username, password);
 
+            //the session closes the connection, disposing it again here is harmless
             using SshClient ssh = new SshClient(new ConnectionInfo(host, port, username, authMethods));
             connecting = true;
             SshHostKeys.Connect(ssh, host, port, origin);
@@ -196,33 +195,10 @@ internal static partial class Ssh {
             established = true;
 
             recording = SessionRecording.Start("ssh", host, port, file, origin);
-            await WebSocketHelper.WsWriteText(ws, $"{{\"connected\":true,\"sessionRecording\":{(recording is not null ? "true" : "false")}}}");
+            ShellStream shellStream = ssh.CreateShellStream("xterm", Tools.Terminal.DEFAULT_COLS, Tools.Terminal.DEFAULT_ROWS, 800, 600, 4096);
 
-            ShellStream shellStream = ssh.CreateShellStream("xterm", 80, 24, 800, 600, 1024);
-
-            _ = Task.Run(()=> HandleDownstream(ctx, ws, ssh, shellStream, recording));
-
-            byte[] buff = new byte[2048];
-            while (ws.State == WebSocketState.Open && ssh.IsConnected) {
-                WebSocketReceiveResult receiveResult = await ws.ReceiveAsync(buff, CancellationToken.None);
-
-                if (receiveResult.MessageType == WebSocketMessageType.Close) {
-                    await ws.CloseAsync(WebSocketCloseStatus.NormalClosure, String.Empty, CancellationToken.None);
-                    ssh.Disconnect();
-                    break;
-                }
-
-                if (!Auth.IsAuthenticatedAndAuthorized(ctx, "/ws/ssh")) {
-                    ctx.Response.Close();
-                    ssh.Disconnect();
-                    return;
-                }
-
-                if (TryResizeShell(buff, receiveResult.Count, shellStream)) continue;
-
-                recording?.MarkInteracted();
-                shellStream.Write(Encoding.UTF8.GetString(buff, 0, receiveResult.Count));
-            }
+            //A.R.E.S. can find the session and use it too
+            await Tools.RemoteSession.RunWindowAsync(ctx, ws, "ssh", $"SSH {username}@{host}:{port}", origin, ShellChannel(ssh, shellStream), recording);
         }
         catch (HostKeyChangedException ex) { //the window offers to accept the new key
             failure = $"the host key changed, from {ex.Trusted.Type} SHA256:{ex.Trusted.Fingerprint} to {ex.Type} SHA256:{ex.Fingerprint}";
@@ -264,70 +240,6 @@ internal static partial class Ssh {
                 catch (Exception ex) {
                     Logger.Debug(ex);
                 }
-            }
-        }
-    }
-
-    private static bool TryResizeShell(byte[] buffer, int count, ShellStream shellStream) {
-        if (count >= 100 || count == 0 || buffer[0] != '{') return false;
-
-        try {
-            using JsonDocument document = JsonDocument.Parse(Encoding.UTF8.GetString(buffer, 0, count));
-            JsonElement root = document.RootElement;
-
-            if (!root.TryGetProperty("cols", out JsonElement cols) || !root.TryGetProperty("rows", out JsonElement rows)) {
-                return false;
-            }
-
-            uint columns = (uint)Math.Max(1, cols.GetInt32());
-            uint lines   = (uint)Math.Max(1, rows.GetInt32());
-            shellStream.ChangeWindowSize(columns, lines, 0, 0);
-            return true;
-        }
-        catch {
-            return false;
-        }
-    }
-
-    private static async Task HandleDownstream(HttpListenerContext ctx, WebSocket ws, SshClient ssh, ShellStream shellStream, SessionRecording recording) {
-        byte[] data = new byte[2048];
-
-        while (ws.State == WebSocketState.Open && ssh.IsConnected) {
-            if (!Auth.IsAuthenticatedAndAuthorized(ctx, "/ws/ssh")) { //check session
-                ctx.Response.Close();
-                shellStream.Close();
-                return;
-            }
-
-            try {
-                int count = await shellStream.ReadAsync(data);
-
-                if (count == 0) { //remote host closed the connection
-                    if (ws.State == WebSocketState.Open) {
-                        try {
-                            await ws.CloseAsync(WebSocketCloseStatus.NormalClosure, String.Empty, CancellationToken.None);
-                        }
-                        catch (Exception ex) {
-                            Logger.Debug(ex);
-                        }
-                    }
-                    return;
-                }
-
-                if (count == 1 && data[0] == 0) continue; //keep alive
-
-                for (int i = 0; i < count; i++) {
-                    if (data[i] > 127) data[i] = 46; //.
-                }
-
-                recording?.WriteVideo(data, count);
-                await ws.SendAsync(new ArraySegment<byte>(data, 0, count), WebSocketMessageType.Text, true, CancellationToken.None);
-            }
-            catch (IOException) {
-                return;
-            }
-            catch {
-                return;
             }
         }
     }

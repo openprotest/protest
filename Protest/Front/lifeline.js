@@ -9,15 +9,16 @@ class Lifeline extends Window {
 	static MAX_SVG_CACHE  = 400;
 
 	static METRICS = [
-		{key:"ping",       label:"Roundtrip time",   icon:"mono/ping.svg",    source:"rtt",              type:"ping"},
-		{key:"cpu",        label:"CPU usage",        icon:"mono/cpu.svg",     source:"cpu",              type:"percent"},
-		{key:"memory",     label:"Memory",           icon:"mono/ram.svg",     source:"memory",           type:"vol"},
-		{key:"disk",       label:"Disk space",       icon:"mono/hdd.svg",     source:"disk",             type:"vol"},
-		{key:"diskio",     label:"Disk I/O",         icon:"mono/hdd.svg",     source:"diskio",           type:"percent"},
-		{key:"printcount", label:"Print counter",    icon:"mono/printer.svg", source:"printcount",       type:"delta"},
-		{key:"traffic",    label:"Traffic",          icon:"mono/traffic.svg", source:"switchcount",      type:"traffic"},
-		{key:"errors",     label:"Errors",           icon:"mono/error.svg",   source:"switchcount",      type:"errors"},
-		{key:"stp",        label:"Topology changes", icon:"mono/tree.svg",    source:"switchstpchanges", type:"delta"},
+		{key:"ping",       label:"Roundtrip time",   icon:"mono/ping.svg",      source:"rtt",              type:"ping"},
+		{key:"cpu",        label:"CPU usage",        icon:"mono/cpu.svg",       source:"cpu",              type:"percent"},
+		{key:"gpu",        label:"GPU usage",        icon:"mono/videocard.svg", source:"gpu",              type:"percent"},
+		{key:"memory",     label:"Memory",           icon:"mono/ram.svg",       source:"memory",           type:"vol"},
+		{key:"disk",       label:"Disk space",       icon:"mono/hdd.svg",       source:"disk",             type:"vol"},
+		{key:"diskio",     label:"Disk I/O",         icon:"mono/hdd.svg",       source:"diskio",           type:"percent"},
+		{key:"printcount", label:"Print counter",    icon:"mono/printer.svg",   source:"printcount",       type:"delta"},
+		{key:"traffic",    label:"Traffic",          icon:"mono/traffic.svg",   source:"switchcount",      type:"traffic"},
+		{key:"errors",     label:"Errors",           icon:"mono/error.svg",     source:"switchcount",      type:"errors"},
+		{key:"stp",        label:"Topology changes", icon:"mono/tree.svg",      source:"switchstpchanges", type:"delta"},
 	];
 
 	constructor(args) {
@@ -489,6 +490,7 @@ class Lifeline extends Window {
 			break;
 
 		case "cpu":
+		case "gpu":
 		case "diskio":
 			for (let i=0; i+9<=length; i+=9) records.push({d:Time(i), v:view.getUint8(i+8)});
 			break;
