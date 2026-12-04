@@ -155,6 +155,46 @@ public class AresUsageTests {
         Assert.That(usages, Is.EqualTo(new[] { new TokenUsage(20, 4) }));
     }
 
+    //A conversation's requests ask to be cached: Anthropic caches only when asked, OpenAI and xAI on their own, kept together by the conversation.
+    //Google and Ollama cache on their own. A request without the key, such as a title's, asks nothing.
+    [TestCase("openai")]
+    [TestCase("xai")]
+    [TestCase("google")]
+    [TestCase("anthropic")]
+    [TestCase("ollama")]
+    public async Task ConversationsAskToBeCached(string provider) {
+        string body = provider switch {
+            "openai"          => "{\"output\":[{\"type\":\"message\",\"content\":[{\"type\":\"output_text\",\"text\":\"Hi\"}]}]}",
+            "xai" or "google" => "{\"choices\":[{\"message\":{\"content\":\"Hi\"}}]}",
+            "anthropic"       => "{\"content\":[{\"type\":\"text\",\"text\":\"Hi\"}]}",
+            _                 => "{\"message\":{\"content\":\"Hi\"},\"done\":true}"
+        };
+
+        List<(JsonElement payload, string? conversation)> requests = [];
+        string? conversation = null;
+        using HttpClient client = new HttpClient(new Handler(request => {
+            using JsonDocument payload = JsonDocument.Parse(request);
+            requests.Add((payload.RootElement.Clone(), conversation));
+            return body;
+        }, inspect: request => conversation = request.Headers.TryGetValues("x-grok-conv-id", out IEnumerable<string>? values) ? values.Single() : null));
+
+        const string KEY = "6f1c2a8e-3d4b-4c5a-9e7f-0a1b2c3d4e5f";
+        await Ares.FetchReplyAsync(provider, "test-key", "test-model", [new("user", "Hello")], client, endpoint: "http://127.0.0.1:11434", cacheKey: KEY);
+        await Ares.FetchReplyAsync(provider, "test-key", "test-model", [new("user", "Hello")], client, endpoint: "http://127.0.0.1:11434");
+
+        static string? Property(JsonElement payload, string name) => payload.TryGetProperty(name, out JsonElement value) ? value.GetRawText() : null;
+
+        Assert.Multiple(() => {
+            Assert.That(Property(requests[0].payload, "cache_control"), provider == "anthropic" ? Is.EqualTo("{\"type\":\"ephemeral\"}") : Is.Null);
+            Assert.That(Property(requests[0].payload, "prompt_cache_key"), provider == "openai" ? Is.EqualTo($"\"{KEY}\"") : Is.Null);
+            Assert.That(requests[0].conversation, provider == "xai" ? Is.EqualTo(KEY) : Is.Null);
+
+            Assert.That(Property(requests[1].payload, "cache_control"), Is.Null);
+            Assert.That(Property(requests[1].payload, "prompt_cache_key"), Is.Null);
+            Assert.That(requests[1].conversation, Is.Null);
+        });
+    }
+
     //A stream that breaks off still counts what it reported, and a provider's error, which is not billed, counts nothing.
     [Test]
     public async Task FailedCallsCountWhatTheyReported() {
@@ -198,8 +238,9 @@ public class AresUsageTests {
         });
     }
 
-    private sealed class Handler(Func<string, string> respond, HttpStatusCode status = HttpStatusCode.OK) : HttpMessageHandler {
+    private sealed class Handler(Func<string, string> respond, HttpStatusCode status = HttpStatusCode.OK, Action<HttpRequestMessage>? inspect = null) : HttpMessageHandler {
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken) {
+            inspect?.Invoke(request);
             string body = await request.Content!.ReadAsStringAsync(cancellationToken);
             return new HttpResponseMessage(status) { Content = new StringContent(respond(body), Encoding.UTF8) };
         }

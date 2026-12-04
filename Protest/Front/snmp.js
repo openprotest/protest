@@ -887,7 +887,8 @@ class Snmp extends Window {
 	}
 
 	ComputeCommonPrefix(parts) {
-		if (parts.length === 0) return '';
+		if (parts.length === 0) return "";
+
 		let prefix = [];
 		for (let i=0; i<parts[0].length; i++) {
 			const token = parts[0][i];
@@ -1011,6 +1012,7 @@ class Snmp extends Window {
 					const siblings = element.parentElement.childNodes;
 					for (let i=0; i<siblings.length; i++) {
 						siblings[i].childNodes[1].className = nextClass;
+
 						const v = siblings[i].childNodes[1].getAttribute("value");
 						siblings[i].childNodes[2].textContent = {
 							"snmp-hex": this.ValueToHex(v),
@@ -1202,7 +1204,6 @@ class Snmp extends Window {
 
 			this.selected.style.backgroundColor = "var(--clr-select)";
 			this.selected.scrollIntoView({block:"nearest"});
-
 		}
 		else if (event.key === "ArrowLeft") {
 			event.preventDefault();

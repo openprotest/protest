@@ -259,7 +259,8 @@ public class AresDesktopTests {
             Assert.That(screenshots, Has.Length.EqualTo(1), "only the newest");
             Assert.That(screenshots[0].GetProperty("images")[0].GetString(), Is.EqualTo(Convert.ToBase64String(Png(960, 540))));
             Assert.That(payloads[^1].RootElement.GetProperty("messages").EnumerateArray().Count(message => message.TryGetProperty("content", out JsonElement content) && content.GetString() == "[An earlier screenshot, left out]"), Is.EqualTo(4));
-            Assert.That(ToolDescription(payloads[1], "remote_desktop"), Does.EndWith($"Open remote desktops, by session id: {desktop.Session.Id} (RDP, 10.0.0.5:3389)."));
+            Assert.That(UserMessage(payloads[1]), Does.EndWith($"[Open now, to reuse by session id: remote_desktop {desktop.Session.Id} (RDP, 10.0.0.5:3389)]"));
+            Assert.That(ToolDescription(payloads[1], "remote_desktop"), Does.Not.Contain(desktop.Session.Id), "the tools stay the same, for the providers' caches");
         });
     }
 
@@ -1025,6 +1026,10 @@ public class AresDesktopTests {
     private static string ToolDescription(JsonDocument payload, string name) => payload.RootElement.GetProperty("tools").EnumerateArray()
         .First(tool => tool.GetProperty("function").GetProperty("name").GetString() == name)
         .GetProperty("function").GetProperty("description").GetString()!;
+
+    //The user's message as the request sends it, the first after the persona.
+    private static string UserMessage(JsonDocument payload) => payload.RootElement.GetProperty("messages").EnumerateArray()
+        .First(message => message.GetProperty("role").GetString() == "user").GetProperty("content").GetString()!;
 
     private static string[] ToolResults(JsonDocument payload) =>
         payload.RootElement.GetProperty("messages").EnumerateArray()

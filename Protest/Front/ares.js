@@ -149,7 +149,6 @@ class Ares extends Window {
 		this.chatBox.className = "ares-box";
 		this.chatPane.appendChild(this.chatBox);
 
-		//a new conversation's suggestions, which show while it has nothing else
 		this.starters = this.CreateStarters();
 		if (!this.args.conversationId) this.chatBox.appendChild(this.starters);
 
@@ -289,7 +288,6 @@ class Ares extends Window {
 		this.modeButton.onclick = ()=> this.SetAutonomous(this.args.autonomous !== true);
 		this.UpdateModeButton();
 
-		//the user's windows that are connected to something, to attach one to the message
 		this.connectionsButton = doc.createElement("button");
 		this.connectionsButton.type = "button";
 		this.connectionsButton.className = "ares-composer-icon ares-connections";
@@ -505,8 +503,6 @@ class Ares extends Window {
 		return this.input.contains(range.commonAncestorContainer) ? range.cloneRange() : null;
 	}
 
-	//A connected window onto the message, as the card of the tool that works in it, above the message.
-	//The message keeps its caret where it was when the list opened, to go on writing.
 	AttachConnection(connection) {
 		const doc = this.input.ownerDocument;
 		const caret = this.connectionsCaret;

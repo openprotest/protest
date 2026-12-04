@@ -521,7 +521,7 @@ internal static partial class Core {
             thousandths: PointsInThousandths(agent.Type, model), onUsage: async usage => {
                 RecordUsage(owner, agent.Name, agent.Type, model, usage);
                 await SendEvent(new { type = "usage", usage = history.AddUsage(turn, usage) }); //a stopped response's too, it runs as its call ends
-            });
+            }, cacheKey: turn.Conversation.Id);
 
             lock (mutex) {
                 current = ReadAgent(agent.Id) == agent;
@@ -637,8 +637,9 @@ internal static partial class Core {
     //Chat Completions refuses function tools with a reasoning level for its newer models.
     private static bool IsOpenAiCompatible(string type) => type is "xai" or "google";
 
-    //title is a request for a conversation's title, which the debug log shows apart.
-    internal static async Task<string> FetchReplyAsync(string type, string key, string model, Message[] messages, HttpClient client, CancellationToken token = default, string endpoint = null, Func<string, Task> onText = null, string reasoning = null, Func<string, Task> onReasoning = null, HttpListenerContext ctx = null, Func<ToolResult, Task> onTool = null, string[] usedTools = null, Func<ToolApproval[], Task<bool?[]>> approve = null, string persona = null, Frame[] frames = null, bool vision = true, Func<object, Task> notify = null, Func<object, Task<bool>> keepGoing = null, bool thousandths = false, Func<TokenUsage, Task> onUsage = null, bool title = false) {
+    //title is a request for a conversation's title, which the debug log shows apart. cacheKey is the conversation's: providers cache
+    //the start of a request, which the conversation's next requests repeat, and read it again for less. Without it, none is asked to.
+    internal static async Task<string> FetchReplyAsync(string type, string key, string model, Message[] messages, HttpClient client, CancellationToken token = default, string endpoint = null, Func<string, Task> onText = null, string reasoning = null, Func<string, Task> onReasoning = null, HttpListenerContext ctx = null, Func<ToolResult, Task> onTool = null, string[] usedTools = null, Func<ToolApproval[], Task<bool?[]>> approve = null, string persona = null, Frame[] frames = null, bool vision = true, Func<object, Task> notify = null, Func<object, Task<bool>> keepGoing = null, bool thousandths = false, Func<TokenUsage, Task> onUsage = null, bool title = false, string cacheKey = null) {
         string address = type switch {
             "openai"    => "https://api.openai.com/v1/responses",
             "xai"       => "https://api.x.ai/v1/chat/completions",
@@ -650,6 +651,8 @@ internal static partial class Core {
 
         if (ctx is not null) stops.AddOrUpdate(ctx, new StrongBox<CancellationToken>(token));
 
+        Tool[] authorizedTools = AuthorizedTools(ctx).Where(tool => vision || tool.Screen is null).ToArray();
+
         //Tool rounds append to requestMessages, the payload holds a reference to the same list.
         List<object> requestMessages = new List<object>();
         if (type != "anthropic") {
@@ -657,17 +660,15 @@ internal static partial class Core {
         }
         requestMessages.AddRange(messages);
 
-        //Images go with the last message, the one they came with.
-        if (frames is { Length: > 0 }) {
-            requestMessages[^1] = WithFrames(type, messages[^1], frames);
-        }
+        //The last message goes with what the user has open now, and with its images.
+        Message last = WithOpenNow(messages[^1], ctx, authorizedTools);
+        requestMessages[^1] = frames is { Length: > 0 } ? WithFrames(type, last, frames) : last;
 
         Dictionary<string, object> payload = new Dictionary<string, object> {
             ["model"] = model, [type == "openai" ? "input" : "messages"] = requestMessages, ["stream"] = onText is not null
         };
 
         //A group is offered as its loader until it is needed, then as its tools. The groups used earlier in the conversation start loaded.
-        Tool[] authorizedTools = AuthorizedTools(ctx).Where(tool => vision || tool.Screen is null).ToArray();
         HashSet<string> groups = authorizedTools.Select(tool => tool.Group).ToHashSet();
         HashSet<string> loaded = new HashSet<string>();
 
@@ -683,8 +684,8 @@ internal static partial class Core {
         void OfferTools() {
             if (authorizedTools.Length == 0) return;
             payload["tools"] = ProviderTools(type, toolGroups.Where(group => groups.Contains(group.Name)).SelectMany(group => loaded.Contains(group.Name)
-                ? authorizedTools.Where(tool => tool.Group == group.Name).Select(tool => DescribeRemote(tool, ctx, authorizedTools, thousandths))
-                : [ToolGateway(group, authorizedTools, ctx)]));
+                ? authorizedTools.Where(tool => tool.Group == group.Name).Select(tool => DescribeRemote(tool, authorizedTools, thousandths))
+                : [ToolGateway(group, authorizedTools)]));
             if (type == "openai" || IsOpenAiCompatible(type)) payload["tool_choice"] = "auto";
         }
 
@@ -703,6 +704,7 @@ internal static partial class Core {
         if (type == "openai") {
             payload["store"] = false;
             payload["max_output_tokens"] = 4096;
+            if (cacheKey is not null) payload["prompt_cache_key"] = cacheKey; //it caches on its own, the key keeps a conversation's requests on the same cache
             if (!String.IsNullOrEmpty(reasoning)) {
                 payload["reasoning"] = new Dictionary<string, string> { ["effort"] = reasoning };
             }
@@ -723,6 +725,7 @@ internal static partial class Core {
         else if (type == "anthropic") {
             payload["system"] = persona ?? PERSONA;
             payload["max_tokens"] = 4096;
+            if (cacheKey is not null) payload["cache_control"] = new { type = "ephemeral" }; //it caches only when asked: up to the last block, as the conversation grows
             if (!String.IsNullOrEmpty(reasoning)) {
                 payload["output_config"] = new Dictionary<string, string> { ["effort"] = reasoning };
             }
@@ -757,6 +760,7 @@ internal static partial class Core {
 
         while (true) {
             using HttpRequestMessage request = ProviderRequest(HttpMethod.Post, address, type, key);
+            if (type == "xai" && cacheKey is not null) request.Headers.Add("x-grok-conv-id", cacheKey); //it caches on its own, per server: the conversation's requests go to the same one
 
             string requestBody = JsonSerializer.Serialize(payload, jsonOptions);
             request.Content = new StringContent(requestBody, Encoding.UTF8, "application/json");

@@ -697,8 +697,8 @@ public class AresToolTests {
             Assert.Multiple(() => {
                 Assert.That(session.Window, Is.True);
                 Assert.That(session.Target, Is.EqualTo(target));
-                Assert.That(ToolDescription(payloads[0], "load_remote_access"), Does.Contain($"{target} (in the user's window, with telnet_session)"), "the loader names the window");
-                Assert.That(ToolDescription(payloads[1], "telnet_session"), Does.Contain($"{session.Id} ({target}, the user's own, open in their window)"));
+                Assert.That(UserMessage(payloads[0]), Does.EndWith($"[Open now, to reuse by session id: telnet_session {session.Id} ({target}, the user's own, open in their window)]"), "the request names the window");
+                Assert.That(ToolDescription(payloads[1], "telnet_session"), Does.Not.Contain(session.Id), "the tools stay the same, for the providers' caches");
                 Assert.That(used.RootElement.GetProperty("output").GetString(), Does.Contain("from-ares"));
                 Assert.That(used.RootElement.GetProperty("window").GetBoolean(), Is.True);
                 Assert.That(used.RootElement.GetProperty("takenOver").GetBoolean(), Is.True);
@@ -997,7 +997,8 @@ public class AresToolTests {
         }
     }
 
-    //Earlier requests reach the model as text only: the session tool and its one-off command name the user's open sessions, so a later request can reuse one.
+    //Earlier requests reach the model as text only: the request lists the user's open sessions after their message, so a later request can reuse one.
+    //The tools stay the same as sessions open and close, providers cache the start of a request, its tools first.
     [Test]
     [Platform(Exclude = "Win")]
     public async Task OpenSessionsAreListedForLaterRequests() {
@@ -1008,12 +1009,13 @@ public class AresToolTests {
             RemoteSession.End(session);
             JsonDocument closed = (await ChatAsync(null, ["terminal_session"], ANSWER))[0];
 
-            //the one-off command names the open sessions too, and nothing when there are none
+            //the one-off command points to the session tool too
             Assert.Multiple(() => {
-                Assert.That(ToolDescription(open, "terminal_session"), Does.Contain(session.Id).And.Contain("reuse"));
-                Assert.That(ToolDescription(open, "terminal_command"), Does.Contain(session.Id).And.Contain("reuse with terminal_session"));
-                Assert.That(ToolDescription(closed, "terminal_session"), Does.Contain("No session of this kind is open now").And.Not.Contain(session.Id));
-                Assert.That(ToolDescription(closed, "terminal_command"), Does.Not.Contain(session.Id).And.Not.Contain("Open sessions"));
+                Assert.That(UserMessage(open), Does.StartWith("Ping 127.0.0.1\n\n[Open now, to reuse by session id: ").And.Contain($"terminal_session {session.Id} (").And.EndWith("]"));
+                Assert.That(UserMessage(closed), Is.EqualTo("Ping 127.0.0.1"), "nothing when none is open");
+                Assert.That(open.RootElement.GetProperty("tools").GetRawText(), Is.EqualTo(closed.RootElement.GetProperty("tools").GetRawText()));
+                Assert.That(ToolDescription(open, "terminal_session"), Does.Contain("reuse").And.Not.Contain(session.Id));
+                Assert.That(ToolDescription(open, "terminal_command"), Does.Contain("To reuse a session open now").And.Contain("call terminal_session"));
             });
         }
         finally {
@@ -1643,6 +1645,10 @@ public class AresToolTests {
     private static string ToolDescription(JsonDocument payload, string name) => payload.RootElement.GetProperty("tools").EnumerateArray()
         .First(tool => tool.GetProperty("function").GetProperty("name").GetString() == name)
         .GetProperty("function").GetProperty("description").GetString()!;
+
+    //The user's message as the request sends it, the first after the persona.
+    private static string UserMessage(JsonDocument payload) => payload.RootElement.GetProperty("messages").EnumerateArray()
+        .First(message => message.GetProperty("role").GetString() == "user").GetProperty("content").GetString()!;
 
     private static string ToolCall(string name, string arguments) =>
         $"{{\"message\":{{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{{\"function\":{{\"name\":\"{name}\",\"arguments\":{arguments}}}}}]}},\"done\":true}}";

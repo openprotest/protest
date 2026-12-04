@@ -110,18 +110,24 @@ internal static partial class Core {
     private static void TakeControl(HttpListenerContext ctx, RemoteDesktop.Session session) =>
         TakeControl(ctx, session, () => session.Control(true), () => session.Control(false));
 
-    //The connections the user has open now, in their windows or as A.R.E.S.'s sessions, which the group's tools can use: its loader names
-    //them, so that a request for one of them loads the tools. Null when there is none.
-    private static string OpenConnections(HttpListenerContext ctx, Tool[] members) {
+    //What the user has open now, for the model to reuse by id: the sessions of their tools, in their windows or A.R.E.S.'s, and their desktops,
+    //each by the tool that uses it. Earlier requests reach the model as text, without their tool results. It goes at the end of the request's
+    //last message, not in the tools: providers cache the start of a request, its tools first, and the open sessions change between requests.
+    private static Message WithOpenNow(Message message, HttpListenerContext ctx, Tool[] authorized) {
+        if (authorized.Length == 0) return message;
+
         string owner = Auth.GetPrincipal(ctx);
-        IEnumerable<string> shells = members.Where(tool => tool.Session is not null).SelectMany(tool => RemoteSession.List(owner, tool.Session)
-            .Select(session => $"{session.Target} ({(session.Window ? "in the user's window" : "an A.R.E.S. session")}, with {tool.Name})"));
-        IEnumerable<string> desktops = members.Any(tool => tool.Screen is not null)
-            ? Desktops(ctx).Select(session => $"{DesktopLabel(session.Kind)} {session.Target} (in the user's window, with remote_desktop)")
+        IEnumerable<string> sessions = authorized.Where(tool => tool.Session is not null).SelectMany(tool => RemoteSession.List(owner, tool.Session)
+            .Select(session => $"{tool.Name} {session.Id} ({session.Target}{WindowNote(session)})"));
+        IEnumerable<string> desktops = authorized.FirstOrDefault(tool => tool.Screen is not null) is Tool screen
+            ? Desktops(ctx).Select(session => $"{screen.Name} {DesktopList([session])}")
             : [];
 
-        string open = String.Join("; ", shells.Concat(desktops));
-        return open.Length == 0 ? null : $"Open now, for them to use: {open}.";
+        string open = String.Join("; ", sessions.Concat(desktops));
+        if (open.Length == 0) return message;
+
+        string note = $"[Open now, to reuse by session id: {open}]";
+        return message with { Content = message.Content.Length == 0 ? note : $"{message.Content}\n\n{note}" };
     }
 
     //The user can attach their connected windows to a message, for A.R.E.S. to use: each by the tool that works in it, a desktop's protocol,
@@ -174,11 +180,11 @@ internal static partial class Core {
     //A shell can also ping or resolve, and models reach for a shell they already use, even on an unrelated request.
     private static readonly string[] CHECK_TOOLS = ["ping", "dns_lookup", "traceroute", "port_scan"];
 
-    //Each request, the remote tools point to what the user has now: their network tools, as a call to a tool they lack fails the response,
-    //and their open sessions, as earlier requests reach the model as text, without tool results.
-    //A one-off tool names the sessions of its route too: models pick it for a single command, even when the user asks for the open session.
-    private static Tool DescribeRemote(Tool tool, HttpListenerContext ctx, Tool[] authorized, bool thousandths = false) {
-        if (tool.Screen is not null) return DescribeDesktop(tool, ctx, thousandths);
+    //The remote tools point to the user's network tools, as a call to a tool they lack fails the response, and to their open sessions, which
+    //the request's last message lists, see WithOpenNow. A one-off tool points to them too: models pick it for a single command, even when the
+    //user asks for the open session.
+    private static Tool DescribeRemote(Tool tool, Tool[] authorized, bool thousandths = false) {
+        if (tool.Screen is not null) return DescribeDesktop(tool, thousandths);
 
         Tool sessionTool = tool.Session is not null ? tool : tools.FirstOrDefault(other => other.Session is not null && other.Path == tool.Path);
         if (sessionTool is null) return tool;
@@ -192,17 +198,11 @@ internal static partial class Core {
                 : $"For a check Pro-test has a tool for ({checks}), call that tool, unless the user asks to run the check from the remote host itself.");
         }
 
-        string open = String.Join("; ", RemoteSession.List(Auth.GetPrincipal(ctx), sessionTool.Session)
-            .Select(session => $"{session.Id} ({session.Target}{WindowNote(session)})"));
+        notes.Add(tool.Session is not null
+            ? "The sessions open now are listed at the end of the user's latest message, by id: reuse one rather than open another."
+            : $"To reuse a session open now, listed at the end of the user's latest message, call {sessionTool.Name} with its id instead.");
 
-        if (tool.Session is not null) {
-            notes.Add(open.Length == 0 ? "No session of this kind is open now." : $"Open sessions to reuse, by id: {open}.");
-        }
-        else if (open.Length > 0) {
-            notes.Add($"Open sessions to reuse with {sessionTool.Name}, by id: {open}.");
-        }
-
-        return notes.Count == 0 ? tool : tool with { Description = String.Join(" ", [tool.Description, .. notes]) };
+        return tool with { Description = String.Join(" ", [tool.Description, .. notes]) };
     }
 
     //A session the user took over stays A.R.E.S.'s too.

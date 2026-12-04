@@ -39,7 +39,6 @@
 	flex-direction: column;
 	gap: 8px;
 	padding: 44px 0 0;
-	background-color: var(--clr-pane);
 	transform: translateX(-50%);
 	opacity: 0;
 	visibility: hidden;
@@ -72,12 +71,13 @@
 
 .ares-sidebar > .ares-history-list {
 	position: relative;
+	color: inherit;
+	background-color: var(--clr-pane);
+	border-radius: 4px;
 	flex: 1;
 	min-height: 0;
 	top: 0;
 	bottom: 0;
-	background: transparent;
-	color: inherit;
 	overflow-y: auto;
 }
 
@@ -131,7 +131,6 @@
 	animation: spin 4s linear infinite;
 }
 
-/*A conversation that waits for the user to allow or deny a tool call shows a shield in place of the spinner.*/
 .ares-conversation-waiting > .ares-conversation-title::before {
 	width: 16px;
 	height: 16px;
@@ -508,6 +507,7 @@
 	gap: 6px;
 	list-style: none;
 	cursor: default;
+	-webkit-user-select: none; user-select: none;
 }
 
 .ares-box .ares-reasoning > summary::-webkit-details-marker {
@@ -641,7 +641,6 @@
 	grid-column: 1 / -1;
 }
 
-/*A call that sends a vault credential to a host outside the devices database says so before it is allowed.*/
 .ares-box .ares-tool-note.ares-tool-caution {
 	color: var(--clr-dark);
 	background-color: var(--clr-warning);
@@ -657,7 +656,6 @@
 	background-repeat: no-repeat;
 }
 
-/*An error spans the card, whatever the tool's columns, and its message wraps.*/
 .ares-box .ares-tool-row.ares-tool-error {
 	display: flex;
 	grid-column: 1 / -1;
@@ -718,7 +716,6 @@
 	white-space: nowrap;
 }
 
-/*Vendor names wrap between words, let the address column give way. Lookups have no status dot.*/
 .ares-box .ares-tool[data-tool="mac_lookup"] > .ares-tool-body {
 	grid-template-columns: minmax(0, auto) minmax(min-content, 1fr) auto;
 }
@@ -731,7 +728,6 @@
 	overflow-wrap: normal;
 }
 
-/*The round-trip time is the point of a trace, keep it visible and let the address column wrap.*/
 .ares-box .ares-tool[data-tool="traceroute"] > .ares-tool-body {
 	grid-template-columns: auto auto minmax(0, 1fr) max-content;
 }
@@ -740,13 +736,10 @@
 	display: block;
 }
 
-/*SNMP, WMI and database rows are a name and a value, which can be long and wraps anywhere.*/
 .ares-box .ares-tool:is([data-tool="snmp_get"], [data-tool="snmp_walk"], [data-tool="wmi_query"], [data-tool="ntp"]) > .ares-tool-body {
 	grid-template-columns: minmax(0, auto) minmax(5em, 1fr) auto;
 }
 
-/*Devices and users: each entry with its type's icon, as in its list, which opens it.
-A single entry's icon takes the place of the card's title, and its attributes have no icon column.*/
 .ares-box .ares-tool:is([data-tool="search_devices"], [data-tool="search_users"]) > .ares-tool-body {
 	grid-template-columns: auto minmax(0, auto) minmax(5em, 1fr) auto;
 	row-gap: 4px;
@@ -761,7 +754,6 @@ A single entry's icon takes the place of the card's title, and its attributes ha
 	display: none;
 }
 
-/*A single entry's name, which expands to its attributes.*/
 .ares-box .ares-tool-attributes {
 	grid-column: 1 / -1;
 	min-width: 0;
@@ -808,7 +800,6 @@ A single entry's icon takes the place of the card's title, and its attributes ha
 	overflow-wrap: anywhere;
 }
 
-/*Terminal output as the shell printed it, columns kept: it scrolls rather than wraps. Then the buttons to continue in a Terminal window.*/
 .ares-box .ares-tool-output {
 	grid-column: 1 / -1;
 	box-sizing: border-box;
@@ -824,7 +815,6 @@ A single entry's icon takes the place of the card's title, and its attributes ha
 	background-color: rgba(0,0,0,.2);
 }
 
-/*the calls of a session card, with a line between them, across the longest line*/
 .ares-box .ares-tool-sections {
 	display: block;
 	width: max-content;
@@ -864,7 +854,6 @@ A single entry's icon takes the place of the card's title, and its attributes ha
 	display: none;
 }
 
-/*a session card with neither a state nor buttons*/
 .ares-box .ares-tool-footer:not(:has(> :not([hidden]))) {
 	display: none;
 }
@@ -881,7 +870,6 @@ A single entry's icon takes the place of the card's title, and its attributes ha
 	display: none;
 }
 
-/*Remote access cards take the whole width, also while they wait for the user.*/
 .ares-box .ares-tool-wide,
 .ares-box .ares-tool-pending:has(> .ares-tool-wide) {
 	align-self: stretch;
@@ -891,7 +879,6 @@ A single entry's icon takes the place of the card's title, and its attributes ha
 	flex: 1 1 auto;
 }
 
-/*A command shows whole, so the user sees all of what they allow. A remote desktop's target stays on its one line.*/
 .ares-box .ares-tool-wide .ares-tool-target {
 	white-space: pre-wrap;
 	overflow-wrap: anywhere;
@@ -901,7 +888,6 @@ A single entry's icon takes the place of the card's title, and its attributes ha
 	white-space: nowrap;
 }
 
-/*A call that waits for the user: its card, and next to it a small box to allow or deny it.*/
 .ares-box .ares-tool-pending {
 	display: flex;
 	align-items: center;
@@ -978,7 +964,6 @@ A single entry's icon takes the place of the card's title, and its attributes ha
 	mask: url(mono/checked.svg) center / contain no-repeat;
 }
 
-/*Log entries keep the time on one line, the text wraps.*/
 .ares-box .ares-tool:is([data-tool="syslog"], [data-tool="snmp_traps"], [data-tool="windows_events"]) > .ares-tool-body {
 	grid-template-columns: auto max-content minmax(5em, 1fr) auto;
 }
@@ -992,7 +977,6 @@ A single entry's icon takes the place of the card's title, and its attributes ha
 	overflow-wrap: anywhere;
 }
 
-/*More than one WMI object is a table, like in the WMI client. It scrolls on its own, within the card.*/
 .ares-box .ares-tool-table {
 	grid-column: 1 / -1;
 	min-width: 0;
@@ -1024,14 +1008,12 @@ A single entry's icon takes the place of the card's title, and its attributes ha
 	padding: 4px 16px 0;
 }
 
-/*until a pending response has more than its placeholder bubble, the response sticks to the bottom of the chat box, with its avatar*/
 .ares-box > .ares-response:has(> .in > .ares-thinking):not(:has(> .ares-reasoning, > .ares-tools, > .in > .ares-bubble:not(.ares-thinking))) {
 	position: sticky;
 	bottom: 0;
 	z-index: 1;
 }
 
-/*then its status, which follows it in the chat box, sticks to the bottom of the whole chat box in the placeholder's place*/
 .ares-box > .ares-response:has(> .ares-reasoning, > .ares-tools) > .in:has(> .ares-thinking) {
 	display: none;
 }
@@ -1166,7 +1148,7 @@ A single entry's icon takes the place of the card's title, and its attributes ha
 	font-family: monospace;
 	padding: .1em .3em;
 	border-radius: 4px;
-	background-color: rgb(0,0,0,.12);
+	background-color: rgb(0,0,0,.2);
 	white-space: pre-wrap;
 }
 
@@ -1180,7 +1162,11 @@ A single entry's icon takes the place of the card's title, and its attributes ha
 	overflow-wrap: normal;
 }
 
-.ares-markdown pre code { padding: 0; background: none; white-space: pre; }
+.ares-markdown pre code {
+	padding: 0;
+	background: none;
+	white-space: pre;
+}
 
 .ares-markdown .ares-code-block { position: relative; max-width: 100%; margin: 0 0 .75em; }
 .ares-markdown .ares-code-block:last-child { margin-bottom: 0; }
@@ -1219,7 +1205,8 @@ A single entry's icon takes the place of the card's title, and its attributes ha
 }
 
 .ares-code-copy:focus-visible {
-	opacity: 1; pointer-events: auto;
+	opacity: 1;
+	pointer-events: auto;
 	transition-delay: 0s;
 }
 
@@ -1787,7 +1774,6 @@ A single entry's icon takes the place of the card's title, and its attributes ha
 	padding: 8px;
 }
 
-/*The connected windows attached to the message, above it, each as the card of the tool that works in it*/
 .ares-attachments {
 	position: absolute;
 	z-index: 1;

@@ -801,12 +801,12 @@ internal static partial class Core {
     //Only the tools the user could also use through their routes.
     private static Tool[] AuthorizedTools(HttpListenerContext ctx) => tools.Where(tool => IsToolAuthorized(ctx, tool)).ToArray();
 
-    //Calling a group's loader loads its tools, and the request is sent again with them. It names the connections open now that its tools
-    //can use, such as the user's SSH window, as the user may ask for one by what it shows.
-    private static Tool ToolGateway(ToolGroup group, IEnumerable<Tool> authorized, HttpListenerContext ctx) {
+    //Calling a group's loader loads its tools, and the request is sent again with them. The connections open now, which its tools can use,
+    //are listed in the request's last message, each by its tool, see WithOpenNow.
+    private static Tool ToolGateway(ToolGroup group, IEnumerable<Tool> authorized) {
         Tool[] members = authorized.Where(tool => tool.Group == group.Name).ToArray();
         string briefs = String.Concat(members.Where(tool => tool.Brief is not null).Select(tool => $" {tool.Name} {tool.Brief}."));
-        string note = String.Concat(new[] { group.Note, OpenConnections(ctx, members) }.Where(text => text is not null).Select(text => $" {text}"));
+        string note = group.Note is null ? String.Empty : $" {group.Note}";
         return new Tool(
             Name        : group.Gateway,
             Group       : group.Name,

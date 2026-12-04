@@ -207,15 +207,12 @@ internal static partial class Core {
     private static string DesktopAction(Dictionary<string, string> parameters) =>
         parameters.GetValueOrDefault("action")?.Trim().ToLowerInvariant() is { Length: > 0 } action ? action : "screenshot";
 
-    //Each request, the tool lists the open desktops, as earlier requests reach the model as text, without tool results.
+    //The open desktops are listed in the request's last message, see WithOpenNow.
     //The points a model gives follow the scale of its kind of model, see PointsInThousandths.
-    private static Tool DescribeDesktop(Tool tool, HttpListenerContext ctx, bool thousandths) {
-        RemoteDesktop.Session[] open = Desktops(ctx);
-        return tool with {
-            Description = $"{DesktopGuidance(thousandths)} {(open.Length == 0 ? "No remote desktop is open now." : $"Open remote desktops, by session id: {DesktopList(open)}.")}",
-            Parameters  = DesktopParameters(thousandths)
-        };
-    }
+    private static Tool DescribeDesktop(Tool tool, bool thousandths) => tool with {
+        Description = $"{DesktopGuidance(thousandths)} The desktops open now are listed at the end of the user's latest message, by session id.",
+        Parameters  = DesktopParameters(thousandths)
+    };
 
     //The context's Notify tells the user's A.R.E.S. window to open a device's window, and Thousandths the scale of the model's points.
     private static (byte[], Frame) UseDesktop(HttpListenerContext ctx, Dictionary<string, string> parameters, ToolContext context) {
