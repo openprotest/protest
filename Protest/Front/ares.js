@@ -2,6 +2,7 @@
 class Ares extends Window {
 	static markdown = null;
 	static speechOwner = null;
+	static dictationOwner = null;
 
 	static MAX_IMAGES       = 3;
 	static MAX_CONNECTIONS  = 4;                //connected windows attached to a message, as the server takes them
@@ -57,6 +58,7 @@ class Ares extends Window {
 		this.speech = null;
 		this.speechSettings = {rate:1, volume:1};
 		this.speechVoice = "";
+		this.dictation = null;       //the speech recognition typing what the user says into the message
 		this.screenStream = null;
 		this.screenCountdown = false;
 		this.attachments = [];       //the connected windows attached to the message: {key, connection, card}
@@ -78,6 +80,7 @@ class Ares extends Window {
 
 	Close() { //overrides
 		this.StopSpeech();
+		this.StopDictation(true);
 		this.StopSharing();
 		for (const request of this.requests.values()) {
 			request.controller.abort();
@@ -115,6 +118,7 @@ class Ares extends Window {
 			}
 
 			this.StopSpeech();
+			this.StopDictation(true);
 			this.StopSharing();
 		}
 
@@ -123,6 +127,7 @@ class Ares extends Window {
 		this.starters.hidden = !this.canUse;
 		this.UpdateSettingsControls();
 		this.UpdateShareControls();
+		this.UpdateMicButton();
 		this.UpdateHistoryControls();
 
 		if (!this.canUse) {
@@ -298,6 +303,11 @@ class Ares extends Window {
 		this.modeButton.onclick = ()=> this.SetAutonomous(this.args.autonomous !== true);
 		this.UpdateModeButton();
 
+		this.micButton = doc.createElement("button");
+		this.micButton.type = "button";
+		this.micButton.className = "ares-composer-icon ares-mic";
+		this.micButton.onclick = ()=> this.IsListening() ? this.StopDictation() : this.StartDictation();
+
 		this.connectionsButton = doc.createElement("button");
 		this.connectionsButton.type = "button";
 		this.connectionsButton.className = "ares-composer-icon ares-connections";
@@ -334,8 +344,9 @@ class Ares extends Window {
 		this.screenVideo.playsInline = true;
 		this.screenVideo.setAttribute("aria-hidden", "true");
 
-		this.settingsMenu.append(this.connectionsButton, this.shareButton, this.screenshotButton, this.screenVideo, this.modeButton, this.settingsSummary, this.settingsPanel, this.connectionsMenu);
+		this.settingsMenu.append(this.micButton, this.connectionsButton, this.shareButton, this.screenshotButton, this.screenVideo, this.modeButton, this.settingsSummary, this.settingsPanel, this.connectionsMenu);
 		this.UpdateShareControls();
+		this.UpdateMicButton();
 		this.chatPane.appendChild(this.settingsMenu);
 
 		this.agentSelect.onchange = ()=> this.LoadModels(this.agentSelect.value);
@@ -759,6 +770,199 @@ class Ares extends Window {
 		this.screenVideo.pause();
 		this.screenVideo.srcObject = null;
 		this.UpdateShareControls();
+	}
+
+	//speech to text, by the browser's speech recognition: on the device where it can, or else through the browser's online service
+	static GetSpeechRecognition() {
+		return window.SpeechRecognition ?? window.webkitSpeechRecognition ?? null;
+	}
+
+	IsListening() {
+		return !!this.dictation && !this.dictation.stopped;
+	}
+
+	UpdateMicButton() {
+		const listening = this.IsListening();
+		this.micButton.hidden = !Ares.GetSpeechRecognition();
+		this.micButton.disabled = !this.canUse;
+		this.micButton.classList.toggle("ares-listening", listening);
+		this.micButton.setAttribute("aria-pressed", String(listening));
+		this.micButton.title = listening ? "Stop talking" : "Talk";
+		this.micButton.setAttribute("aria-label", listening ? "Stop talking to Ares" : "Talk to Ares");
+	}
+
+	//what the user says goes in the message as they say it, until they stop or send it
+	async StartDictation() {
+		const Recognition = Ares.GetSpeechRecognition();
+		if (this.isClosed || !this.canUse || this.IsListening() || !Recognition) return;
+
+		this.StopDictation(true);
+		if (Ares.dictationOwner !== this) Ares.dictationOwner?.StopDictation(true);
+		Ares.speechOwner?.StopSpeech(); //or it types what it reads
+
+		const recognition = new Recognition();
+		recognition.lang = navigator.language || "en-US";
+		recognition.continuous = true;
+		recognition.interimResults = true;
+
+		const state = {recognition, interim:null, error:null, stopped:false, aborted:false};
+		recognition.onresult = event=> this.Dictation_onresult(state, event);
+		recognition.onerror = event=> state.error = event.error;
+		recognition.onend = ()=> this.Dictation_onend(state);
+
+		this.dictation = state;
+		Ares.dictationOwner = this;
+		this.UpdateMicButton();
+
+		//the words go where the caret is, or at the end of the message
+		const selection = this.input.ownerDocument.getSelection();
+		const inside = selection.rangeCount > 0 && this.input.contains(selection.getRangeAt(0).commonAncestorContainer);
+		this.input.focus({preventScroll:true});
+		if (!inside) {
+			selection.selectAllChildren(this.input);
+			selection.collapseToEnd();
+		}
+
+		if (typeof Recognition.available === "function" && "processLocally" in recognition) {
+			try {
+				recognition.processLocally = await Recognition.available({langs:[recognition.lang], processLocally:true}) === "available";
+			}
+			catch {
+				//through the online service
+			}
+		}
+
+		if (this.dictation !== state) return;
+		if (state.stopped) {
+			this.EndDictation(state);
+			return;
+		}
+
+		try {
+			recognition.start();
+		}
+		catch (ex) {
+			this.StopDictation(true);
+			this.ConfirmBox(`Unable to start speech recognition: ${ex.message ?? ex}`, true, "mono/mic.svg");
+		}
+	}
+
+	//stops listening: the words it heard by then still come in, unless it is aborted
+	StopDictation(abort = false) {
+		const state = this.dictation;
+		if (!state) return;
+
+		state.stopped = true;
+		if (abort) {
+			state.aborted = true;
+			state.recognition.abort();
+			this.EndDictation(state);
+		}
+		else {
+			state.recognition.stop();
+			this.UpdateMicButton();
+		}
+	}
+
+	//the words it was still recognizing stay in the message as they are
+	EndDictation(state) {
+		state.interim?.replaceWith(state.interim.textContent);
+		state.interim = null;
+		if (this.dictation !== state) return;
+
+		this.dictation = null;
+		if (Ares.dictationOwner === this) Ares.dictationOwner = null;
+		this.UpdateMicButton();
+	}
+
+	Dictation_onresult(state, event) {
+		if (this.isClosed || state.aborted) return;
+
+		let final = "", interim = "";
+		for (let i = event.resultIndex; i < event.results.length; i++) {
+			const result = event.results[i];
+			if (result.isFinal) final += result[0].transcript;
+			else interim += result[0].transcript;
+		}
+
+		this.TypeDictation(state, final.trim(), interim.trim());
+	}
+
+	Dictation_onend(state) {
+		this.EndDictation(state);
+		if (this.isClosed || state.aborted) return;
+
+		const message = Ares.DictationError(state.error, state.recognition.lang);
+		if (message) this.ConfirmBox(message, true, "mono/mic.svg");
+	}
+
+	//final words go in the message for good: at the caret while it is in the message, or else after the last ones, or else at its end
+	//the words it is still recognizing follow them, greyed out
+	TypeDictation(state, final, interim) {
+		const doc = this.input.ownerDocument;
+		let range = doc.createRange();
+		if (state.interim?.isConnected) {
+			range.setStartBefore(state.interim);
+		}
+		else if (this.input.lastChild?.nodeName === "BR") { //the editor's placeholder for its last line
+			range.setStartBefore(this.input.lastChild);
+		}
+		else {
+			range.selectNodeContents(this.input);
+			range.collapse(false);
+		}
+
+		state.interim?.remove();
+		state.interim = null;
+
+		const selection = doc.getSelection();
+		const caret = doc.activeElement === this.input && selection.rangeCount > 0 && this.input.contains(selection.getRangeAt(0).commonAncestorContainer);
+		if (caret) range = selection.getRangeAt(0).cloneRange();
+
+		if (final) {
+			const text = doc.createTextNode(Ares.DictationSpacing(this.input, range) + final);
+			range.deleteContents();
+			range.insertNode(text);
+			range.setStartAfter(text);
+			range.collapse(true);
+		}
+
+		if (interim) {
+			state.interim = doc.createElement("span");
+			state.interim.className = "ares-dictation";
+			state.interim.contentEditable = "false";
+			state.interim.textContent = Ares.DictationSpacing(this.input, range) + interim;
+			range.deleteContents();
+			range.insertNode(state.interim);
+			range.setStartBefore(state.interim);
+			range.collapse(true);
+		}
+
+		if (caret) {
+			selection.removeAllRanges();
+			selection.addRange(range);
+		}
+	}
+
+	//a space before dictated words that follow a word, none at the start of a line or after a space
+	static DictationSpacing(root, range) {
+		const before = range.cloneRange();
+		before.setStart(root, 0);
+
+		let last = before.cloneContents();
+		while (last.lastChild) last = last.lastChild;
+		return last.nodeName !== "BR" && /\S$/.test(before.toString()) ? " " : "";
+	}
+
+	static DictationError(error, lang) {
+		switch (error) {
+		case "not-allowed":            return "The browser blocked the microphone. Allow it in the site settings: browsers allow it over HTTPS only.";
+		case "service-not-allowed":    return "The browser's speech recognition is turned off or unavailable.";
+		case "audio-capture":          return "No microphone was found.";
+		case "network":                return "Speech recognition is unavailable: the browser could not reach its online service.";
+		case "language-not-supported": return `Speech recognition does not support ${lang}.`;
+		default:                       return null; //no speech, or stopped
+		}
 	}
 
 	//one frame of the shared screen as a JPEG data URL, at most IMAGE_EDGE pixels on its longer side
@@ -2418,6 +2622,9 @@ class Ares extends Window {
 			return;
 		}
 
+		//what it heard goes with the message, and what it hears next does not go in the next one
+		this.StopDictation(true);
+
 		if (this.input.innerHTML.length === 0) return;
 
 		if (this.input.innerHTML === "<br>") {
@@ -3822,6 +4029,7 @@ class Ares extends Window {
 		if (segments.length === 0) return;
 
 		Ares.speechOwner?.StopSpeech();
+		Ares.dictationOwner?.StopDictation(true); //or it types what it reads
 		response.querySelector(":scope > .ares-speech-error")?.remove();
 		let text = "";
 
@@ -4141,7 +4349,7 @@ class Ares extends Window {
 		state.highlight?.classList.remove("ares-speaking");
 		state.button.setAttribute("aria-pressed", "false");
 		state.button.setAttribute("aria-label", "Read response aloud");
-		state.title = "Read aloud";
+		state.button.title = "Read aloud";
 
 		const focusInput = state.panel.contains(state.panel.ownerDocument.activeElement);
 		state.panel.remove();

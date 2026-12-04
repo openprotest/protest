@@ -1603,13 +1603,29 @@
 	color: var(--clr-accent);
 }
 
-.ares-screenshot::before {
-	mask-image: url(mono/screenrecord.svg);
+.ares-mic.ares-listening,
+.ares-mic.ares-listening:not(:disabled):hover {
+	opacity: 1;
+	background-color: var(--clr-accent);
 }
 
-.ares-connections::before {
-	mask-image: url(mono/connect.svg);
+@media (prefers-reduced-motion: no-preference) {
+	.ares-mic.ares-listening {
+		animation: ares-listening 1.6s ease-in-out infinite;
+	}
 }
+
+@keyframes ares-listening {
+	50% { box-shadow: 0 0 0 4px color-mix(in srgb, var(--clr-accent) 40%, transparent); }
+}
+
+.ares-input .ares-dictation {
+	color: color-mix(in srgb, currentColor 55%, transparent);
+}
+
+.ares-screenshot::before { mask-image: url(mono/screenrecord.svg); }
+.ares-mic::before { mask-image: url(mono/mic.svg); }
+.ares-connections::before { mask-image: url(mono/connect.svg); }
 
 .ares-connections[aria-expanded="true"] {
 	background-color: rgba(0,0,0,.2);
@@ -1702,9 +1718,9 @@
 	border: var(--clr-pane) solid 1.5px;
 	border-radius: 8px;
 	box-shadow: 0 4px 12px rgb(0,0,0,.25);
-	color: var(--clr-dark);
 	text-shadow: var(--clr-pane) 0 0 2px;
 	opacity: .95;
+	color: var(--clr-dark);
 	background-color: color-mix(in srgb, var(--clr-pane) 60%, transparent);
 	backdrop-filter: blur(8px) brightness(80%);
 	box-shadow: 0 4px 8px rgba(0,0,0,.2);
@@ -1806,7 +1822,7 @@
 }
 
 .ares-connections-empty {
-	color: color-mix(in srgb, var(--clr-contrast) 80%, transparent);
+	color: color-mix(in srgb, var(--clr-dark) 80%, transparent);
 	padding: 8px;
 }
 
