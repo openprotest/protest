@@ -53,7 +53,7 @@ internal static partial class Core {
                 reasoning: LeastReasoning(reasoning), persona: TITLE_PERSONA, title: true, onUsage: usage => {
                     RecordUsage(owner, agent.Name, agent.Type, model, usage);
                     return Task.CompletedTask;
-                });
+                }, contextSize: agent.Context);
 
             return SummarizedTitle(reply);
         }

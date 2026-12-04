@@ -236,6 +236,8 @@ public class AresStreamingTests {
             using JsonDocument usage = JsonDocument.Parse((await reader.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds(5)))!);
             Assert.That(usage.RootElement.GetProperty("type").GetString(), Is.EqualTo("usage"), "the call's tokens, as it ends");
             Assert.That(usage.RootElement.GetProperty("usage").GetProperty("calls").GetInt32(), Is.EqualTo(1));
+            long context = usage.RootElement.GetProperty("context").GetInt64();
+            Assert.That(context, Is.EqualTo(usage.RootElement.GetProperty("usage").GetProperty("total").GetInt64()), "one call: the context it filled is its own tokens");
 
             using JsonDocument done = JsonDocument.Parse((await reader.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds(5)))!);
             Assert.That(done.RootElement.GetProperty("type").GetString(), Is.EqualTo("done"));
@@ -243,6 +245,7 @@ public class AresStreamingTests {
             await generation;
             Assert.That(Ares.history.Get(owner, conversationId).Messages.Last().ReasoningText, Is.EqualTo("Inspecting the input."));
             Assert.That(Ares.history.Get(owner, conversationId).Messages.Last().Usage?.Calls, Is.EqualTo(1), "the reply keeps its tokens");
+            Assert.That(Ares.history.Get(owner, conversationId).Messages.Last().Context, Is.EqualTo(context), "and the context its last call filled");
         }
         finally {
             headers.TrySetResult();

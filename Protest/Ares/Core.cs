@@ -1,4 +1,5 @@
 using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
 using System.Net;
 using System.Net.Http;
@@ -15,13 +16,16 @@ using Protest.Http;
 namespace Protest.Ares;
 
 internal static partial class Core {
-    //TitleModel is a light model of the same provider that titles new conversations, DefaultModel the one a chat starts with, and Exclude
-    //the keywords, joined by commas, of the models a chat does not offer: each left out of the file while there is none.
+    //TitleModel is a light model of the same provider that titles new conversations, DefaultModel the one a chat starts with, Exclude the
+    //keywords, joined by commas, of the models a chat does not offer, and Context the tokens an Ollama agent's models take in one request,
+    //its num_ctx: each left out of the file while there is none.
     private sealed record Agent(string Id, string Type, string Name, bool Enabled, string Secret, string Endpoint = null,
         [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string TitleModel = null,
         [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string DefaultModel = null,
-        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string Exclude = null);
-    internal sealed record Model(string Id, string Name);
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string Exclude = null,
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] int? Context = null);
+    //Context is the model's context window, where its provider's list says it.
+    internal sealed record Model(string Id, string Name, [property: JsonIgnore] long? Context = null);
     internal sealed record Message(string Role, string Content);
 
     private const int MAX_PAYLOAD = 64 * 1024;
@@ -81,7 +85,8 @@ internal static partial class Core {
                 endpoint = agent.Endpoint,
                 titleModel = agent.TitleModel,
                 defaultModel = agent.DefaultModel,
-                exclude = agent.Exclude
+                exclude = agent.Exclude,
+                context = agent.Context
             });
         }
     }
@@ -98,7 +103,8 @@ internal static partial class Core {
         bool invalidTitleModel = root.TryGetProperty("titleModel", out JsonElement titleModelValue) && titleModelValue.ValueKind is not (JsonValueKind.Null or JsonValueKind.String);
         bool invalidDefaultModel = root.TryGetProperty("defaultModel", out JsonElement defaultModelValue) && defaultModelValue.ValueKind is not (JsonValueKind.Null or JsonValueKind.String);
         bool invalidExclude = root.TryGetProperty("exclude", out JsonElement excludeValue) && excludeValue.ValueKind is not (JsonValueKind.Null or JsonValueKind.String);
-        if (invalidId || invalidKey || invalidEnabled || invalidEndpoint || invalidTitleModel || invalidDefaultModel || invalidExclude) {
+        bool invalidContext = root.TryGetProperty("context", out JsonElement contextValue) && contextValue.ValueKind is not (JsonValueKind.Null or JsonValueKind.Number);
+        if (invalidId || invalidKey || invalidEnabled || invalidEndpoint || invalidTitleModel || invalidDefaultModel || invalidExclude || invalidContext) {
             return Data.CODE_INVALID_ARGUMENT.Array;
         }
 
@@ -144,6 +150,20 @@ internal static partial class Core {
             if (defaultModel is not null && IsExcluded(defaultModel, excluded)) return Error("The default model matches a keyword it excludes");
             string exclude = excluded.Length == 0 ? null : String.Join(", ", excluded);
 
+            //none runs an Ollama model with its server's default, and a request that leaves it out keeps the agent's
+            int? context = null;
+            if (type == "ollama") {
+                if (contextValue.ValueKind == JsonValueKind.Undefined) {
+                    context = existing?.Context;
+                }
+                else if (contextValue.ValueKind == JsonValueKind.Number) {
+                    if (!contextValue.TryGetInt32(out int size) || size < MIN_CONTEXT_SIZE || size > MAX_CONTEXT_SIZE) {
+                        return Error(String.Create(CultureInfo.InvariantCulture, $"Enter a context size of {MIN_CONTEXT_SIZE:N0} to {MAX_CONTEXT_SIZE:N0} tokens, or none for Ollama's default"));
+                    }
+                    context = size;
+                }
+            }
+
             if (name.Length == 0 || name.Length > 64 || name.Any(Char.IsControl)) return Error("Enter a name of up to 64 characters without control characters");
             if (key.Length == 0 && existing is null && type != "ollama") return Error("An API key is required");
             if (key.Length > 512 || key.Any(character => character < '!' || character > '~')) return Error("The API key is not valid");
@@ -153,7 +173,7 @@ internal static partial class Core {
 
             try {
                 string secret = key.Length == 0 ? existing?.Secret ?? String.Empty : Convert.ToBase64String(Cryptography.Encrypt(Encoding.UTF8.GetBytes(key), Configuration.DB_KEY, Configuration.DB_KEY_IV));
-                Agent agent = new Agent(existing?.Id ?? Guid.NewGuid().ToString(), type, name, enabled, secret, endpoint, titleModel, defaultModel, exclude);
+                Agent agent = new Agent(existing?.Id ?? Guid.NewGuid().ToString(), type, name, enabled, secret, endpoint, titleModel, defaultModel, exclude, context);
                 Directory.CreateDirectory(Data.DIR_ARES_AGENTS);
 
                 string path = PathOf(agent.Id);
@@ -210,6 +230,7 @@ internal static partial class Core {
         Model[] models = [];
         string[] reasoning = [];
         bool reasoningLoaded = false;
+        long? context = null;
         try {
             using CancellationTokenSource timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
             string key = ReadKey(agent);
@@ -223,13 +244,23 @@ internal static partial class Core {
             }
             string selectedModel = ctx.Request.QueryString["model"];
 
-            if (offering && models.Any(model => model.Id == selectedModel)) {
+            if (offering && models.FirstOrDefault(model => model.Id == selectedModel) is Model selected) {
+                Task<string[]> reasoningOptions = FetchReasoningOptionsAsync(agent.Type, key, selectedModel, httpClient, timeout.Token, agent.Endpoint);
+                Task<long?> contextWindow = FetchContextWindowAsync(agent.Type, key, selected, httpClient, timeout.Token, agent.Endpoint, agent.Context);
+
                 try {
-                    reasoning = await FetchReasoningOptionsAsync(agent.Type, key, selectedModel, httpClient, timeout.Token, agent.Endpoint);
+                    reasoning = await reasoningOptions;
                     reasoningLoaded = true;
                 }
                 catch (Exception ex) when (ex is HttpRequestException or JsonException or OperationCanceledException) {
                     //Optional metadata is unavailable. Allow Default and retry on the next load.
+                }
+
+                try {
+                    context = await contextWindow;
+                }
+                catch (Exception ex) when (ex is HttpRequestException or JsonException or OperationCanceledException) {
+                    //Unknown, the chat shows no context pie.
                 }
             }
         }
@@ -268,6 +299,7 @@ internal static partial class Core {
             revision = Revision(agent),
             reasoning,
             reasoningLoaded,
+            context,
             defaultModel = models.Any(model => model.Id == agent.DefaultModel) ? agent.DefaultModel : null,
             models = models.Select(model => new { id = model.Id, name = model.Name }).ToArray()
         });
@@ -520,8 +552,8 @@ internal static partial class Core {
             persona: frames.Length > 0 ? GUIDANCE_PERSONA : null, frames: frames, vision: blind is null, notify: value => SendEvent(value, generation), keepGoing: KeepGoingAsync,
             thousandths: PointsInThousandths(agent.Type, model), onUsage: async usage => {
                 RecordUsage(owner, agent.Name, agent.Type, model, usage);
-                await SendEvent(new { type = "usage", usage = history.AddUsage(turn, usage) }); //a stopped response's too, it runs as its call ends
-            }, cacheKey: turn.Conversation.Id);
+                await SendEvent(new { type = "usage", usage = history.AddUsage(turn, usage), context = usage.Total }); //a stopped response's too, it runs as its call ends
+            }, cacheKey: turn.Conversation.Id, contextSize: agent.Context);
 
             lock (mutex) {
                 current = ReadAgent(agent.Id) == agent;
@@ -639,7 +671,8 @@ internal static partial class Core {
 
     //title is a request for a conversation's title, which the debug log shows apart. cacheKey is the conversation's: providers cache
     //the start of a request, which the conversation's next requests repeat, and read it again for less. Without it, none is asked to.
-    internal static async Task<string> FetchReplyAsync(string type, string key, string model, Message[] messages, HttpClient client, CancellationToken token = default, string endpoint = null, Func<string, Task> onText = null, string reasoning = null, Func<string, Task> onReasoning = null, HttpListenerContext ctx = null, Func<ToolResult, Task> onTool = null, string[] usedTools = null, Func<ToolApproval[], Task<bool?[]>> approve = null, string persona = null, Frame[] frames = null, bool vision = true, Func<object, Task> notify = null, Func<object, Task<bool>> keepGoing = null, bool thousandths = false, Func<TokenUsage, Task> onUsage = null, bool title = false, string cacheKey = null) {
+    //contextSize is the tokens an Ollama agent's models take in one request.
+    internal static async Task<string> FetchReplyAsync(string type, string key, string model, Message[] messages, HttpClient client, CancellationToken token = default, string endpoint = null, Func<string, Task> onText = null, string reasoning = null, Func<string, Task> onReasoning = null, HttpListenerContext ctx = null, Func<ToolResult, Task> onTool = null, string[] usedTools = null, Func<ToolApproval[], Task<bool?[]>> approve = null, string persona = null, Frame[] frames = null, bool vision = true, Func<object, Task> notify = null, Func<object, Task<bool>> keepGoing = null, bool thousandths = false, Func<TokenUsage, Task> onUsage = null, bool title = false, string cacheKey = null, int? contextSize = null) {
         string address = type switch {
             "openai"    => "https://api.openai.com/v1/responses",
             "xai"       => "https://api.x.ai/v1/chat/completions",
@@ -732,6 +765,12 @@ internal static partial class Core {
         }
         else if (!String.IsNullOrEmpty(reasoning)) {
             payload["think"] = reasoning switch { "true" => (object)true, "false" => false, _ => reasoning };
+        }
+
+        //Ollama runs a model with the agent's context size, or else with its server's default, and drops the oldest messages of a longer request.
+        //Every request of the agent asks for the same, a model asked for another is loaded again.
+        if (type == "ollama" && contextSize is not null) {
+            payload["options"] = new { num_ctx = contextSize };
         }
 
         //The messages with the screenshots of earlier rounds, and the same messages without them.
@@ -1258,7 +1297,7 @@ internal static partial class Core {
             foreach (JsonElement entry in root.GetProperty(type == "ollama" ? "models" : "data").EnumerateArray()) {
                 string id = type == "ollama" ? GetString(entry, "model") ?? GetString(entry, "name") : GetString(entry, "id");
                 if (String.IsNullOrWhiteSpace(id)) continue;
-                models[id] = new Model(id, GetString(entry, "display_name") ?? id);
+                models[id] = new Model(id, GetString(entry, "display_name") ?? id, ReadContextWindow(entry));
             }
 
             cursor = null;

@@ -148,6 +148,23 @@ public class AresModelChoiceTests {
                 Assert.That(Ids(unlisted), Has.Length.EqualTo(4));
                 Assert.That(unlisted.GetProperty("defaultModel").ValueKind, Is.EqualTo(JsonValueKind.Null), "a default the provider does not list");
             });
+
+            //an Ollama agent's models run with its context size, which the chat reads with the selected model
+            JsonElement tooSmall = await Send("/config/ares/save", new { id = agentId, name, context = 100 });
+            await Send("/config/ares/save", new { id = agentId, name, context = 8192 });
+            JsonElement sized = await Send($"/ares/models?id={agentId}&model=qwen3:8b");
+            await Send("/config/ares/save", new { id = agentId, name });
+            using JsonDocument kept = JsonDocument.Parse(File.ReadAllText(path));
+            JsonElement sizedSettings = await Send($"/config/ares/get?id={agentId}");
+            await Send("/config/ares/save", new { id = agentId, name, context = (int?)null });
+            using JsonDocument unsized = JsonDocument.Parse(File.ReadAllText(path));
+            Assert.Multiple(() => {
+                Assert.That(Error(tooSmall), Does.Contain("context size"));
+                Assert.That(sized.GetProperty("context").GetInt64(), Is.EqualTo(8192));
+                Assert.That(kept.RootElement.GetProperty("context").GetInt32(), Is.EqualTo(8192), "a request that leaves it out keeps it");
+                Assert.That(sizedSettings.GetProperty("context").GetInt32(), Is.EqualTo(8192));
+                Assert.That(unsized.RootElement.TryGetProperty("context", out _), Is.False, "none is left out of the file");
+            });
         }
         finally {
             provider.Stop();

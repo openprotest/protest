@@ -14,7 +14,7 @@ namespace Protest.Ares;
 internal static partial class Core {
     //A window the user attached to their message: the tool that works in it, a remote desktop's protocol, and what it is connected to.
     internal sealed record AttachedConnection(string Tool, string Kind = null, string Target = null);
-    internal sealed record HistoryMessage(string Id, string Role, string Content, long Time, string Status, string RequestId, string Agent = null, string AgentName = null, string Provider = null, string Model = null, string Reasoning = null, string Error = null, string ReasoningText = null, ToolResult[] Tools = null, int? Screenshots = null, TokenUsage Usage = null, AttachedConnection[] Connections = null);
+    internal sealed record HistoryMessage(string Id, string Role, string Content, long Time, string Status, string RequestId, string Agent = null, string AgentName = null, string Provider = null, string Model = null, string Reasoning = null, string Error = null, string ReasoningText = null, ToolResult[] Tools = null, int? Screenshots = null, TokenUsage Usage = null, AttachedConnection[] Connections = null, long? Context = null);
     //Autonomous: the conversation runs tools without asking, otherwise it asks before each one.
     internal sealed record Conversation(int SchemaVersion, string Id, string Owner, string Title, long CreatedAt, long UpdatedAt, int Revision, HistoryMessage[] Messages, bool? Autonomous = null);
     internal sealed record HistoryTurn(Conversation Conversation, string RequestId, string Text, long Time, string Agent = null, string AgentName = null, string Model = null, string Reasoning = null, int Screenshots = 0, AttachedConnection[] Connections = null) {
@@ -31,9 +31,10 @@ internal static partial class Core {
         internal bool Autonomous { get; set; } //the conversation's mode, which can change while it answers
         internal bool AllowRest { get; set; } //the user allowed the rest of this response: its calls run without asking, but for the ones that send a credential
         internal TokenUsage Usage { get; set; } //of the API calls of this response so far
+        internal long? Context { get; set; } //the tokens of its last API call, its input and output: as much of the model's context window
         internal string Title { get; set; } //the title given to the conversation while it answers, the user's or the summarized one, which it is saved with
     }
-    internal sealed record PendingResponse(string RequestId, string Text, long Time, string Agent, string AgentName, string Model, string Reasoning, string Response, string ReasoningText, ToolResult[] Tools, ToolApproval[] Approvals, int? Screenshots = null, TokenUsage Usage = null, AttachedConnection[] Connections = null);
+    internal sealed record PendingResponse(string RequestId, string Text, long Time, string Agent, string AgentName, string Model, string Reasoning, string Response, string ReasoningText, ToolResult[] Tools, ToolApproval[] Approvals, int? Screenshots = null, TokenUsage Usage = null, AttachedConnection[] Connections = null, long? Context = null);
     internal sealed record HistoryState(Conversation Conversation, PendingResponse Pending);
 
     //A message without images leaves the count out.
@@ -101,7 +102,7 @@ internal static partial class Core {
             if (String.IsNullOrEmpty(owner) || !Guid.TryParse(id, out Guid guid)) return null;
             lock (gate) {
                 if (TryGetLive(owner, guid.ToString(), out HistoryTurn turn)) {
-                    return new HistoryState(turn.Conversation with { Title = turn.Title ?? turn.Conversation.Title, Autonomous = turn.Autonomous ? true : null }, new PendingResponse(turn.RequestId, turn.Text, turn.Time, turn.Agent, turn.AgentName, turn.Model, turn.Reasoning, turn.Response.ToString(), turn.ReasoningText.ToString(), turn.Tools.ToArray(), turn.Approvals.ToArray(), ScreenshotCount(turn), turn.Usage, turn.Connections));
+                    return new HistoryState(turn.Conversation with { Title = turn.Title ?? turn.Conversation.Title, Autonomous = turn.Autonomous ? true : null }, new PendingResponse(turn.RequestId, turn.Text, turn.Time, turn.Agent, turn.AgentName, turn.Model, turn.Reasoning, turn.Response.ToString(), turn.ReasoningText.ToString(), turn.Tools.ToArray(), turn.Approvals.ToArray(), ScreenshotCount(turn), turn.Usage, turn.Connections, turn.Context));
                 }
                 Conversation value = Read(owner, guid.ToString());
                 return value is null ? null : new HistoryState(value, null);
@@ -164,9 +165,11 @@ internal static partial class Core {
             }
         }
 
-        //Adds an API call's usage to the response's, and returns the response's so far. It never throws: it runs when a call ends, failed or not.
+        //Adds an API call's usage to the response's, keeps the call's tokens as the context it filled, and returns the response's usage so far.
+        //It never throws: it runs when a call ends, failed or not.
         internal TokenUsage AddUsage(HistoryTurn turn, TokenUsage usage) {
             lock (gate) {
+                if (usage is not null) turn.Context = usage.Total;
                 return turn.Usage += usage;
             }
         }
@@ -382,12 +385,12 @@ internal static partial class Core {
                 HistoryMessage[] messages;
 
                 if (status == "completed") {
-                    HistoryMessage reply = new HistoryMessage(Guid.NewGuid().ToString(), "assistant", text, now, status, turn.RequestId, agent, agentName, provider, model, reasoning, ReasoningText: turn.ReasoningText.Length == 0 ? null : turn.ReasoningText.ToString(), Tools: turn.Tools.Count == 0 ? null : turn.Tools.ToArray(), Usage: turn.Usage);
+                    HistoryMessage reply = new HistoryMessage(Guid.NewGuid().ToString(), "assistant", text, now, status, turn.RequestId, agent, agentName, provider, model, reasoning, ReasoningText: turn.ReasoningText.Length == 0 ? null : turn.ReasoningText.ToString(), Tools: turn.Tools.Count == 0 ? null : turn.Tools.ToArray(), Usage: turn.Usage, Context: turn.Context);
                     messages = [..previous.Messages, user, reply];
                 }
                 else {
                     //the tokens of a response that did not finish were spent all the same
-                    user = user with { Agent = agent, AgentName = agentName, Provider = provider, Model = model, Reasoning = reasoning, Error = error ?? "The response was interrupted.", Usage = turn.Usage };
+                    user = user with { Agent = agent, AgentName = agentName, Provider = provider, Model = model, Reasoning = reasoning, Error = error ?? "The response was interrupted.", Usage = turn.Usage, Context = turn.Context };
                     messages = [..previous.Messages, user];
                 }
 

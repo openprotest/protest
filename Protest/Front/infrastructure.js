@@ -1513,7 +1513,7 @@ class Infrastructure extends Tabs {
 
 		if (this.isClosed || this.args !== "ares") return;
 		const isOllama = provider.type === "ollama";
-		const dialog = this.DialogBox(isOllama ? "490px" : "420px");
+		const dialog = this.DialogBox(isOllama ? "526px" : "420px");
 		if (dialog === null) return;
 		const {okButton, innerBox} = dialog;
 		okButton.value = "Save";
@@ -1565,6 +1565,19 @@ class Infrastructure extends Tabs {
 			endpointInput.value = current?.endpoint ?? "http://localhost:11434";
 			endpointInput.title = "Ollama server URL, reached from the Pro-test server";
 			CreateRow("Server URL", endpointInput);
+		}
+
+		//The tokens an Ollama model takes in one request, its num_ctx: none leaves it at the server's default.
+		const contextInput = document.createElement("input");
+		if (isOllama) {
+			contextInput.type = "number";
+			contextInput.min = 2048;
+			contextInput.max = 16777216;
+			contextInput.step = 1;
+			contextInput.value = current?.context ?? "";
+			contextInput.placeholder = "server default";
+			contextInput.title = "The tokens a model takes in one request, Ollama's num_ctx. Ollama drops the oldest messages of a longer request, and a larger size takes more memory on its server. Empty, the server's default.";
+			CreateRow("Context size", contextInput);
 		}
 
 		const keyInput = document.createElement("input");
@@ -1684,6 +1697,10 @@ class Infrastructure extends Tabs {
 				return;
 			}
 			keyInput.required = false;
+			if (isOllama && !contextInput.checkValidity()) {
+				contextInput.focus();
+				return;
+			}
 			okButton.disabled = true;
 			try {
 				const response = await fetch("config/ares/save", {
@@ -1694,6 +1711,7 @@ class Infrastructure extends Tabs {
 						name: nameInput.value,
 						enabled: enableToggle.checkbox.checked,
 						endpoint: isOllama ? endpointInput.value : undefined,
+						context: isOllama ? (contextInput.value === "" ? null : contextInput.valueAsNumber) : undefined,
 						key: keyInput.value,
 						defaultModel: defaultModelInput.value,
 						exclude: excludeInput.value,

@@ -852,13 +852,9 @@ class Snmp extends Window {
 		await this.GetOid(oid);
 
 		try {
-			let url;
-			if (this.versionInput.value==3) {
-				url = `snmp/walk?target=${encodeURIComponent(this.targetInput.value)}&ver=3&cred=${this.credentialsProfileInput.value}`;
-			}
-			else {
-				url = `snmp/walk?target=${encodeURIComponent(this.targetInput.value)}&ver=${this.versionInput.value}`;
-			}
+			let url = this.versionInput.value == 3
+				? `snmp/walk?target=${encodeURIComponent(this.targetInput.value)}&ver=3&cred=${this.credentialsProfileInput.value}`
+				: `snmp/walk?target=${encodeURIComponent(this.targetInput.value)}&ver=${this.versionInput.value}`;
 
 			const response = await fetch(url, {
 				method: "POST",

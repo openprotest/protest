@@ -53,6 +53,7 @@
 
 .ares-sidebar-heading {
 	position: absolute;
+	color: var(--clr-contrast);
 	top: 8px;
 	left: 44px;
 	right: 8px;
@@ -228,7 +229,6 @@
 }
 
 .ares-sidebar-toggle[aria-expanded="true"]::before {
-	background-color: var(--clr-dark);
 	mask-image: url(mono/guitarpick.svg);
 	transform: rotate(90deg);
 }
@@ -1447,16 +1447,52 @@
 	right: min(64px, 10%);
 	padding-right: 4px;
 	color: color-mix(in srgb, var(--clr-contrast) 80%, transparent);
-	max-width: 30%;
-	overflow: hidden;
-	text-overflow: ellipsis;
+	display: flex;
+	align-items: center;
+	gap: 6px;
 	white-space: nowrap;
 	font-variant-numeric: tabular-nums;
 	cursor: default;
 }
 
-.ares-tokens[hidden] {
+.ares-tokens[hidden], .ares-context[hidden] {
 	display: none;
+}
+
+.ares-tokens > [tip] {
+	position: relative; /*its tip goes with it*/
+}
+
+.ares-tokens > [tip]::before { /*it ends at its element's right, near the window's*/
+	left: auto;
+	right: 0;
+	max-width: none;
+}
+
+.ares-context {
+	display: block;
+	width: 20px;
+	height: 20px;
+}
+
+.ares-context > svg {
+	display: block;
+}
+
+.ares-context circle {
+	fill: none;
+	stroke: color-mix(in srgb, var(--clr-contrast) 80%, transparent);
+	stroke-width: 1.5;
+}
+
+.ares-context-slice {
+	fill: color-mix(in srgb, var(--clr-contrast) 80%, transparent);
+	stroke: color-mix(in srgb, var(--clr-contrast) 80%, transparent);
+	stroke-width: 1.5;
+}
+
+.ares-context.ares-context-full .ares-context-slice {
+	fill: var(--clr-warning);
 }
 
 .ares-mode {

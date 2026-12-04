@@ -39,6 +39,8 @@ class Ares extends Window {
 		this.messages = [];
 		this.savedUsage = null;   //the tokens of the conversation's saved responses
 		this.pendingUsage = null; //and of the response it is giving
+		this.savedContext = null;   //the tokens of the conversation's last API call, as much of the model's context window
+		this.pendingContext = null; //and of the response it is giving
 		this.historyLoading = false;
 		this.historyDeleting = false;
 		this.historyNeedsReload = false;
@@ -157,6 +159,14 @@ class Ares extends Window {
 		this.tokenCounter.setAttribute("role", "status");
 		this.tokenCounter.hidden = true;
 		this.chatPane.appendChild(this.tokenCounter);
+
+		this.tokenCount = document.createElement("span");
+		this.contextPie = document.createElement("span");
+		this.contextPie.className = "ares-context";
+		this.contextPie.setAttribute("role", "img");
+		this.contextPie.hidden = true;
+		this.contextSlice = Ares.CreateContextPie(this.contextPie);
+		this.tokenCounter.append(this.tokenCount, this.contextPie);
 
 		this.attachmentsBox = document.createElement("div");
 		this.attachmentsBox.className = "ares-attachments";
@@ -1251,7 +1261,8 @@ class Ares extends Window {
 				this.connection = Object.freeze({
 					agent:current.agent.id, agentName:current.agent.name, provider:current.agent.type,
 					model:model.id, modelName:model.name, revision:current.revision,
-					reasoning:Object.freeze(current.reasoning ?? [])
+					reasoning:Object.freeze(current.reasoning ?? []),
+					context:Number.isFinite(current.context) ? current.context : null
 				});
 			}
 
@@ -1261,11 +1272,13 @@ class Ares extends Window {
 
 			this.ConfigureReasoningLevels();
 			this.args.reasoning = this.GetReasoningLevel();
+			this.UpdateTokenCounter();
 		}
 		catch (ex) {
 			if (this.IsCurrentSettings(controller)) {
 				this.connection = null;
 				this.ConfigureReasoningLevels();
+				this.UpdateTokenCounter();
 				this.SetSettingsError(ex.message ?? String(ex));
 			}
 		}
@@ -1521,6 +1534,7 @@ class Ares extends Window {
 		this.lastBubble = null;
 		this.historyNeedsReload = false;
 		this.savedUsage = this.pendingUsage = null;
+		this.savedContext = this.pendingContext = null;
 		this.UpdateTokenCounter();
 
 		delete this.args.conversationId;
@@ -1726,7 +1740,7 @@ class Ares extends Window {
 				this.LoadHistoryList();
 			}
 			else if (saved.pending) {
-				if (saved.pending.usage) this.SetPendingUsage(saved.pending.usage);
+				if (saved.pending.usage) this.SetPendingUsage(saved.pending.usage, saved.pending.context);
 				this.RenderPendingReasoning(saved.pending.reasoningText ?? "");
 				this.RenderPendingTools(saved.pending.tools ?? [], saved.pending.approvals ?? []);
 				this.RenderPendingResponse(saved.pending.response ?? "");
@@ -1991,7 +2005,10 @@ class Ares extends Window {
 	CompletePendingResponse(text = null) {
 		this.savedUsage = Ares.SumUsage([this.savedUsage, this.pendingUsage]);
 		this.pendingUsage = null;
+		this.savedContext = this.pendingContext ?? this.savedContext;
+		this.pendingContext = null;
 		this.UpdateTokenCounter();
+		this.RefreshContextWindow();
 
 		const reply = this.pendingResponse.bubble;
 		const response = reply.closest(".ares-response");
@@ -2086,6 +2103,8 @@ class Ares extends Window {
 			this.pendingResponse = saved.pending ?? null;
 			this.savedUsage = Ares.SumUsage(saved.messages.map(message=> message.usage));
 			this.pendingUsage = null;
+			this.savedContext = saved.messages.findLast(message=> Number.isFinite(message.context))?.context ?? null;
+			this.pendingContext = null;
 
 			if (this.pendingResponse) {
 				const pending = this.pendingResponse;
@@ -2112,6 +2131,7 @@ class Ares extends Window {
 				const tools = request?.requestId === pending.requestId && request.tools.length > (pending.tools?.length ?? 0) ? request.tools : pending.tools;
 				const approvals = request?.requestId === pending.requestId ? request.approvals : pending.approvals;
 				this.pendingUsage = (request?.requestId === pending.requestId ? request.usage : null) ?? pending.usage ?? null;
+				this.pendingContext = (request?.requestId === pending.requestId ? request.context : null) ?? pending.context ?? null;
 				this.RenderPendingReasoning(reasoningText ?? "");
 				this.RenderPendingTools(tools ?? [], approvals ?? []);
 				this.RenderPendingResponse(text ?? "");
@@ -2545,7 +2565,8 @@ class Ares extends Window {
 				}
 				else if (event.type === "usage" && request.accepted && event.usage && typeof event.usage === "object") {
 					request.usage = event.usage;
-					if (IsVisible()) this.SetPendingUsage(event.usage);
+					if (Number.isFinite(event.context)) request.context = event.context;
+					if (IsVisible()) this.SetPendingUsage(event.usage, request.context);
 				}
 				else if (event.type === "delta" && request.accepted && typeof event.text === "string") {
 					request.responseText += event.text;
@@ -3470,8 +3491,6 @@ class Ares extends Window {
 		return sections;
 	}
 
-	//The output as the terminal showed it, the calls of a session card apart, with a line between them. An open session can be taken over
-	//in its window, where A.R.E.S. keeps using it too, or closed
 	static RenderRemoteResult(doc, body, args, result, TakeOver) {
 		const session = !!TakeOver;
 		if (typeof result?.output !== "string") return;
@@ -3504,13 +3523,16 @@ class Ares extends Window {
 		const state = session
 			? result.closed ? "Closed" : result.running ? "Still running" : null
 			: result.timedOut ? "Timed out" : typeof result.exitCode === "number" ? `Exit code ${result.exitCode}` : null;
-		const note = Ares.CreateToolNote(doc, state ?? "");
+
+			const note = Ares.CreateToolNote(doc, state ?? "");
 		note.hidden = !state;
 
 		if (!session || result.closed) {
 			body.appendChild(note);
 			//the session's earlier cards lose their buttons too
-			if (session && result.session) queueMicrotask(()=> Ares.ApplySessionStateToAll(doc, result.session, "closed"));
+			if (session && result.session) {
+				queueMicrotask(()=> Ares.ApplySessionStateToAll(doc, result.session, "closed"));
+			}
 			return;
 		}
 
@@ -3591,7 +3613,9 @@ class Ares extends Window {
 			if (states.error) return;
 
 			for (const actions of cards) {
-				if (actions.isConnected) Ares.ApplySessionState(actions, states[actions.dataset.session] ?? "closed");
+				if (actions.isConnected) {
+					Ares.ApplySessionState(actions, states[actions.dataset.session] ?? "closed");
+				}
 			}
 		}
 		catch {}
@@ -3691,7 +3715,8 @@ class Ares extends Window {
 		const RecordColor = type=> typeof DnsLookup === "undefined"
 			? "var(--clr-accent)"
 			: DnsLookup.RECORD_TYPES.find(entry=> entry[0] === type || entry[3] === type)?.[2] ?? "var(--clr-accent)";
-		const RecordName = type=> typeof type === "number" && typeof DnsLookup !== "undefined"
+
+			const RecordName = type=> typeof type === "number" && typeof DnsLookup !== "undefined"
 			? DnsLookup.RECORD_TYPES.find(entry=> entry[3] === type)?.[0] ?? String(type)
 			: String(type);
 
@@ -3808,7 +3833,9 @@ class Ares extends Window {
 			segment.start = text.length;
 
 			text += segment.text;
-			if (!/[.!?]["'’”)\]]*$/.test(segment.text)) text += ".";
+			if (!/[.!?]["'’”)\]]*$/.test(segment.text)) {
+				text += ".";
+			}
 		}
 
 		const state = {response, button, segments, text, index:0, offset:0, boundary:0, paused:false, utterance:null, synth:window.speechSynthesis};
@@ -4315,9 +4342,28 @@ class Ares extends Window {
 		return this.chatBox.scrollTop + this.chatBox.clientHeight - this.chatBox.scrollHeight + grown >= -96;
 	}
 
-	SetPendingUsage(usage) {
+	SetPendingUsage(usage, context = null) {
 		this.pendingUsage = usage;
+		if (Number.isFinite(context)) this.pendingContext = context;
 		this.UpdateTokenCounter();
+	}
+
+	//The context size Ollama runs a model with is known once the model is loaded, as it is after a response, unless its agent sets one.
+	//It may differ from the one read before: Ollama loads a model again for a request that asks for another size, or for its default.
+	async RefreshContextWindow() {
+		const connection = this.connection;
+		if (connection?.provider !== "ollama") return;
+
+		try {
+			const response = await fetch(`ares/models?id=${encodeURIComponent(connection.agent)}&model=${encodeURIComponent(connection.model)}`, {cache:"no-store"});
+			if (response.status !== 200) return;
+			const json = await response.json();
+			if (this.connection !== connection || this.pendingResponse || json.revision !== connection.revision || !Number.isFinite(json.context) || json.context === connection.context) return;
+
+			this.connection = Object.freeze({...connection, context:json.context});
+			this.UpdateTokenCounter();
+		}
+		catch { }
 	}
 
 	//Token usage added up: every count, estimated when any part was.
@@ -4348,15 +4394,63 @@ class Ares extends Window {
 		if (hidden) return;
 
 		const text = `${usage.estimated ? "~" : ""}${Ares.FormatTokens(usage.total)} tokens`;
-		if (this.tokenCounter.textContent !== text) {
-			this.tokenCounter.textContent = text;
+		if (this.tokenCount.textContent !== text) this.tokenCount.textContent = text;
+		Ares.SetTip(this.tokenCount, `${usage.calls.toLocaleString()} ${usage.calls === 1 ? "call" : "calls"}, ${Ares.FormatTokens(usage.input)} input, ${Ares.FormatTokens(usage.output)} output`);
+
+		//how much of the selected model's context window the last call filled, while its size is known
+		const context = this.pendingContext ?? this.savedContext;
+		const size = this.connection?.context ?? null;
+		const known = Number.isFinite(context) && size > 0;
+		if (this.contextPie.hidden === known) {
+			this.contextPie.hidden = !known;
+			this.LayoutComposer();
+		}
+		if (!known) return;
+
+		const path = Ares.ContextPiePath(context / size);
+		if (this.contextSlice.getAttribute("d") !== path) {
+			this.contextSlice.setAttribute("d", path);
 		}
 
-		const title = [
-			`${usage.total.toLocaleString()} tokens in this conversation, in ${usage.calls.toLocaleString()} ${usage.calls === 1 ? "call" : "calls"}`,
-			...Ares.DescribeTokens(usage)
-		].join("\n");
-		if (this.tokenCounter.title !== title) this.tokenCounter.title = title;
+		this.contextPie.classList.toggle("ares-context-full", context / size >= .8);
+		Ares.SetTip(this.contextPie, `Context: ${Ares.FormatTokens(context)} / ${Ares.FormatTokens(size)}`);
+		this.contextPie.setAttribute("aria-label", `Context: ${Ares.FormatTokens(context)} of ${Ares.FormatTokens(size)} tokens`);
+	}
+
+	static SetTip(element, tip) {
+		if (element.getAttribute("tip") !== tip) element.setAttribute("tip", tip);
+	}
+
+	//A pie in the counter's color: its outline, and its slice, of how much of the context window the last call filled. Returns the slice.
+	static CreateContextPie(container) {
+		const doc = container.ownerDocument;
+		const svg = doc.createElementNS("http://www.w3.org/2000/svg", "svg");
+		svg.setAttribute("width", "20");
+		svg.setAttribute("height", "20");
+		svg.setAttribute("viewBox", "0 0 20 20");
+		svg.setAttribute("aria-hidden", "true");
+
+		const slice = doc.createElementNS("http://www.w3.org/2000/svg", "path");
+		slice.setAttribute("class", "ares-context-slice");
+
+		const outline = doc.createElementNS("http://www.w3.org/2000/svg", "circle");
+		outline.setAttribute("cx", "10");
+		outline.setAttribute("cy", "10");
+		outline.setAttribute("r", "9");
+
+		svg.append(slice, outline);
+		container.appendChild(svg);
+		return slice;
+	}
+
+	//The slice of a share, clockwise from the top, the whole pie past it.
+	static ContextPiePath(share) {
+		const angle = Math.min(Math.max(share, 0), 1) * 2 * Math.PI;
+		if (angle === 0) return "";
+		if (angle === 2 * Math.PI) return "M10 1A9 9 0 1 1 10 19A9 9 0 1 1 10 1Z";
+
+		const x = 10 + 9 * Math.sin(angle), y = 10 - 9 * Math.cos(angle);
+		return `M10 10L10 1A9 9 0 ${angle > Math.PI ? 1 : 0} 1 ${x.toFixed(2)} ${y.toFixed(2)}Z`;
 	}
 
 	static FormatTimestamp(time) {
