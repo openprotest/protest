@@ -5,6 +5,7 @@ using System.Net;
 using System.Net.Sockets;
 using System.Runtime.CompilerServices;
 using System.Text.Json;
+using System.Threading;
 using Protest.Http;
 using Protest.Protocols;
 using Protest.Tools;
@@ -266,7 +267,7 @@ internal static partial class Core {
                 RemoteSession.SendAsync(session, input ?? String.Empty, interrupt).GetAwaiter().GetResult();
             }
 
-            (string output, bool running, bool closed) = RemoteSession.ReadAsync(session, TimeSpan.FromSeconds(wait), since).GetAwaiter().GetResult();
+            (string output, bool running, bool closed) = RemoteSession.ReadAsync(session, TimeSpan.FromSeconds(wait), since, Stopping(ctx)).GetAwaiter().GetResult();
             //takenOver: the user has the session open in a window too, its card can not take it over again,
             //and window: the user opened it there, its card has nothing to take over
             return JsonSerializer.SerializeToUtf8Bytes(new {
@@ -281,12 +282,12 @@ internal static partial class Core {
     }
 
     //One command in a short session, for connections without a command channel: what it printed until the output stopped, without what came before.
-    private static byte[] RunInSession(RemoteSession.Session session, string command, int wait) {
+    private static byte[] RunInSession(RemoteSession.Session session, string command, int wait, CancellationToken token) {
         try {
-            RemoteSession.ReadAsync(session, TimeSpan.FromSeconds(3)).GetAwaiter().GetResult(); //the banner and the prompt
+            RemoteSession.ReadAsync(session, TimeSpan.FromSeconds(3), token: token).GetAwaiter().GetResult(); //the banner and the prompt
             long since = Environment.TickCount64;
             RemoteSession.SendAsync(session, command, false).GetAwaiter().GetResult();
-            (string output, bool running, _) = RemoteSession.ReadAsync(session, TimeSpan.FromSeconds(wait), since).GetAwaiter().GetResult();
+            (string output, bool running, _) = RemoteSession.ReadAsync(session, TimeSpan.FromSeconds(wait), since, token).GetAwaiter().GetResult();
             return CommandResultJson(new RemoteSession.CommandResult(null, running, output));
         }
         finally {
@@ -464,7 +465,7 @@ internal static partial class Core {
 
     //Terminal
     private static byte[] RunTerminalCommand(HttpListenerContext ctx, Dictionary<string, string> parameters) => Connect(() =>
-        CommandResultJson(Terminal.RunCommand(RequireCommand(parameters), TimeLimit(parameters), Auth.GetPrincipal(ctx))));
+        CommandResultJson(Terminal.RunCommand(RequireCommand(parameters), TimeLimit(parameters), Auth.GetPrincipal(ctx), Stopping(ctx))));
 
     private static byte[] UseTerminalSession(HttpListenerContext ctx, Dictionary<string, string> parameters) =>
         UseSession(ctx, parameters, "terminal", [], owner => Terminal.OpenSessionAsync(owner).GetAwaiter().GetResult());
@@ -473,7 +474,7 @@ internal static partial class Core {
     private static byte[] RunSshCommand(HttpListenerContext ctx, Dictionary<string, string> parameters) => Connect(() => {
         string command = RequireCommand(parameters);
         Login login = ResolveLogin(ctx, parameters, "ssh", 22, true);
-        return CommandResultJson(Ssh.Run(login.Host, login.Port, LoginUsername(login), SshMethods(login), command, TimeLimit(parameters), Auth.GetPrincipal(ctx), login.Device));
+        return CommandResultJson(Ssh.Run(login.Host, login.Port, LoginUsername(login), SshMethods(login), command, TimeLimit(parameters), Auth.GetPrincipal(ctx), login.Device, Stopping(ctx)));
     });
 
     private static byte[] UseSshSession(HttpListenerContext ctx, Dictionary<string, string> parameters) =>
@@ -521,7 +522,7 @@ internal static partial class Core {
     private const string WINRM_HOSTNAME = "WinRM needs a hostname and often drops a connection to an IP address: give a host by its hostname, which a device's entry or a reverse DNS lookup can tell, and by its IP address only when no hostname is found.";
 
     private static byte[] RunWinRmCommand(HttpListenerContext ctx, Dictionary<string, string> parameters) => Connect(() => OperatingSystem.IsWindows()
-        ? CommandResultJson(WinRM.Run(WinRmHost(ctx, parameters), RequireCommand(parameters), TimeLimit(parameters), Auth.GetPrincipal(ctx)))
+        ? CommandResultJson(WinRM.Run(WinRmHost(ctx, parameters), RequireCommand(parameters), TimeLimit(parameters), Auth.GetPrincipal(ctx), Stopping(ctx)))
         : ToolError(WINDOWS_ONLY));
 
     private static byte[] UseWinRmSession(HttpListenerContext ctx, Dictionary<string, string> parameters) => UseSession(ctx, parameters, "winrm", ["device", "host"], owner => OperatingSystem.IsWindows()
@@ -536,7 +537,7 @@ internal static partial class Core {
 
     private static byte[] RunTelnetCommand(HttpListenerContext ctx, Dictionary<string, string> parameters) => Connect(() => {
         string command = RequireCommand(parameters);
-        return RunInSession(OpenTelnet(ctx, parameters, Auth.GetPrincipal(ctx)), command, ReplyWait(parameters));
+        return RunInSession(OpenTelnet(ctx, parameters, Auth.GetPrincipal(ctx)), command, ReplyWait(parameters), Stopping(ctx));
     });
 
     private static byte[] UseTelnetSession(HttpListenerContext ctx, Dictionary<string, string> parameters) =>
@@ -558,7 +559,7 @@ internal static partial class Core {
 
     private static byte[] RunSerialCommand(HttpListenerContext ctx, Dictionary<string, string> parameters) => Connect(() => {
         string command = RequireCommand(parameters);
-        return RunInSession(OpenSerial(parameters, Auth.GetPrincipal(ctx)), command, ReplyWait(parameters));
+        return RunInSession(OpenSerial(parameters, Auth.GetPrincipal(ctx)), command, ReplyWait(parameters), Stopping(ctx));
     });
 
     private static byte[] UseSerialSession(HttpListenerContext ctx, Dictionary<string, string> parameters) =>

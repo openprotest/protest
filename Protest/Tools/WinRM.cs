@@ -136,7 +136,7 @@ internal static class WinRM {
 
     //One command through Invoke-Command.
     [SupportedOSPlatform("windows")]
-    internal static RemoteSession.CommandResult Run(string host, string command, int timeout, string owner) {
+    internal static RemoteSession.CommandResult Run(string host, string command, int timeout, string owner, CancellationToken token = default) {
         if (IsServerItself(host)) throw new InvalidOperationException(SERVER_ITSELF);
 
         ProcessStartInfo info = new ProcessStartInfo(PowerShell) {
@@ -144,7 +144,7 @@ internal static class WinRM {
             WorkingDirectory = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile)
         };
 
-        return RemoteSession.RunProcess(info, timeout, RemoteSession.AresOrigin(owner), $"remote shell to {host}", command, "winrm", host);
+        return RemoteSession.RunProcess(info, timeout, RemoteSession.AresOrigin(owner), $"remote shell to {host}", command, "winrm", host, token: token);
     }
 
     //The script that runs a command on a host. The command reaches it base64-encoded, which has no quotes: as an escaped string literal,

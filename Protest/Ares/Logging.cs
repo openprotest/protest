@@ -10,10 +10,11 @@ internal static partial class Core {
     [GeneratedRegex(@"[A-Za-z0-9+/]{512,}={0,2}")]
     private static partial Regex LongBase64();
 
-    private static void LogProviderChatJson(string json, bool incoming) {
+    //Outgoing in orange, incoming in green, and a conversation's title, both ways, in aqua.
+    private static void LogProviderChatJson(string json, bool incoming, bool title = false) {
         json = LongBase64().Replace(json, match => $"[{match.Length} base64 characters]");
-        string contentColor = incoming ? "\u001b[38;2;122;212;43m" : "\u001b[38;2;255;128;0m";
-        string mutedColor = incoming ? "\u001b[38;2;85;140;55m" : "\u001b[38;2;166;100;33m";
+        string contentColor = title ? "\u001b[38;2;0;255;255m" : incoming ? "\u001b[38;2;122;212;43m" : "\u001b[38;2;255;128;0m";
+        string mutedColor = title ? "\u001b[38;2;0;150;160m" : incoming ? "\u001b[38;2;85;140;55m" : "\u001b[38;2;166;100;33m";
         string direction = incoming ? "->" : "<-";
         Console.WriteLine($"{mutedColor}{direction} {ColorProviderChatJson(json, contentColor, mutedColor)}\u001b[0m");
     }

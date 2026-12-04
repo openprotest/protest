@@ -38,6 +38,7 @@ class Rdp extends Window {
 		.screen-wrapper:not(.hidden) { display:flex !important; width:100% !important; height:100% !important; overflow:auto !important; }
 		.screen-wrapper.capturing-inputs { outline:none !important; }
 		.screen-viewer {
+			outline: 0;
 			flex:none; margin:auto;
 			width:var(--rdp-width) !important; min-width:var(--rdp-width) !important; max-width:var(--rdp-width) !important;
 			height:var(--rdp-height) !important; min-height:var(--rdp-height) !important; max-height:var(--rdp-height) !important;

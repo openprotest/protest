@@ -30,7 +30,8 @@ class Ares extends Window {
 		delete this.args.coordinates; //the server picks the scale of a model's points
 
 		if (this.args.agent && this.args.model) {
-			this.reasoningPreferences.set(JSON.stringify([this.args.agent, this.args.model]), this.args.reasoning ?? "");
+			//without a level, the model's middle one
+			if (typeof this.args.reasoning === "string") this.reasoningPreferences.set(JSON.stringify([this.args.agent, this.args.model]), this.args.reasoning);
 			this.modelPreferences.set(this.args.agent, this.args.model);
 		}
 
@@ -117,6 +118,7 @@ class Ares extends Window {
 
 		if (!this.input) return;
 
+		this.starters.hidden = !this.canUse;
 		this.UpdateSettingsControls();
 		this.UpdateShareControls();
 		this.UpdateHistoryControls();
@@ -146,6 +148,10 @@ class Ares extends Window {
 		this.chatBox = document.createElement("div");
 		this.chatBox.className = "ares-box";
 		this.chatPane.appendChild(this.chatBox);
+
+		//a new conversation's suggestions, which show while it has nothing else
+		this.starters = this.CreateStarters();
+		if (!this.args.conversationId) this.chatBox.appendChild(this.starters);
 
 		this.tokenCounter = document.createElement("span");
 		this.tokenCounter.className = "ares-tokens";
@@ -1050,7 +1056,7 @@ class Ares extends Window {
 			}));
 		}
 
-		const saved = this.connection ? this.reasoningPreferences.get(this.ConnectionKey()) ?? "" : "";
+		const saved = this.connection ? this.reasoningPreferences.get(this.ConnectionKey()) ?? Ares.MiddleReasoning(levels) : "";
 		const title = this.connection && !levels.length ? "No reasoning levels were provided for this model. The provider default is used." : "";
 		if (this.reasoningValue.title !== title) this.reasoningValue.title = title;
 
@@ -1065,6 +1071,14 @@ class Ares extends Window {
 
 	GetReasoningLevel() {
 		return this.reasoningLevels[Number(this.reasoningRange.value)] ?? "";
+	}
+
+	//The level of a model the user has not chosen one for: medium, or else the one in the middle, the lower of two.
+	//On and off have no middle, and leave it to the provider.
+	static MiddleReasoning(levels) {
+		if (levels.includes("medium")) return "medium";
+		if (!levels.length || levels.every(value=> value === "false" || value === "true")) return "";
+		return levels[Math.floor((levels.length - 1) / 2)];
 	}
 
 	GetReasoningLabel(value) {
@@ -1225,7 +1239,8 @@ class Ares extends Window {
 					(agent.revision && catalog.revision !== agent.revision)) throw new Error("The agent settings changed. Close and reopen this menu to refresh the options.");
 				if (!catalog.models.length) throw new Error("No models are available for this agent.");
 
-				modelId ??= preferred ?? catalog.models[0].id;
+				//the model used last, while the agent offers it, or else the agent's default, or else the first
+				modelId ??= [preferred, catalog.defaultModel].find(id=> id && catalog.models.some(model=> model.id === id)) ?? catalog.models[0].id;
 				current = catalog.models.some(model=> model.id === modelId) ? await ReadOptions(`${url}&model=${encodeURIComponent(modelId)}`) : catalog;
 				if (current.revision !== catalog.revision || current.agent.id !== catalog.agent.id) throw new Error("The agent settings changed. Close and reopen this menu to refresh the options.");
 			}
@@ -1503,7 +1518,7 @@ class Ares extends Window {
 		this.pendingResponse = null;
 
 		this.StopSpeech();
-		this.chatBox.replaceChildren();
+		this.chatBox.replaceChildren(this.starters);
 		this.chatBox.removeAttribute("aria-busy");
 
 		this.messages = [];
@@ -1522,6 +1537,75 @@ class Ares extends Window {
 		this.UpdateHistoryControls();
 
 		this.input.focus({preventScroll:true});
+	}
+
+	//Suggestions for a new conversation: one that is complete is asked at once, and one that needs a detail fills the message box, for
+	//the user to finish
+	static STARTERS = [
+		{icon:"mono/ares.svg",       title:"What can you do?", detail:"Ways A.R.E.S. can help you",        prompt:"What can you help me with?"},
+		{icon:"mono/reportfile.svg", title:"Daily report",     detail:"Watchdog and Issues, today",        prompt:"Give me today's report from Watchdog and Issues: the monitors that are down or had outages in the last day, and the issues found, by severity."},
+		{icon:"mono/log.svg",        title:"Recent errors",    detail:"From syslog and Windows events",    prompt:"Summarize the latest errors and warnings from syslog and Windows events, grouped by device. Point out anything that keeps repeating."},
+		{icon:"mono/lock.svg",       title:"Locked-out users", detail:"Locked or expired domain accounts", prompt:"Which domain users are locked out, or have an expired account or password?"},
+		{icon:"mono/lifeline.svg",   title:"Check a device",   detail:"Its health and recent history",     prompt:"Check the health of ", fill:true}
+	];
+
+	CreateStarters() {
+		const box = document.createElement("div");
+		box.className = "ares-starters";
+
+		const heading = document.createElement("div");
+		heading.className = "ares-starters-heading";
+		heading.textContent = "How can I help?";
+
+		const list = document.createElement("div");
+		list.className = "ares-starters-list";
+
+		for (const starter of Ares.STARTERS) {
+			const button = document.createElement("button");
+			button.type = "button";
+			button.className = "ares-starter";
+			button.title = starter.fill ? `${starter.prompt.trim()}...` : starter.prompt;
+			button.onclick = ()=> this.UseStarter(starter);
+
+			const icon = document.createElement("span");
+			icon.className = "ares-starter-icon";
+			icon.style.maskImage = `url(${starter.icon})`;
+
+			const title = document.createElement("span");
+			title.className = "ares-starter-title";
+			title.textContent = starter.title;
+
+			const detail = document.createElement("span");
+			detail.className = "ares-starter-detail";
+			detail.textContent = starter.detail;
+
+			button.append(icon, title, detail);
+			list.appendChild(button);
+		}
+
+		box.append(heading, list);
+		return box;
+	}
+
+	//A suggestion takes the message box's place, and is sent, or left with the caret at its end
+	UseStarter(starter) {
+		if (this.isClosed || !this.canUse) return;
+
+		this.input.textContent = starter.prompt;
+		this.input.focus({preventScroll:true});
+
+		if (starter.fill) {
+			const doc = this.input.ownerDocument;
+			const range = doc.createRange();
+			range.selectNodeContents(this.input);
+			range.collapse(false);
+			const selection = doc.getSelection();
+			selection.removeAllRanges();
+			selection.addRange(range);
+			return;
+		}
+
+		this.Send();
 	}
 
 	SaveConversationView() {
@@ -2218,9 +2302,7 @@ class Ares extends Window {
 				dialog.Close();
 				if (this.isClosed) return;
 
-				this.conversations = this.conversations.map(entry=> entry.id === id ? {...entry, title:result.title} : entry);
-				this.RenderHistoryList();
-				if (this.args.conversationId === id) this.SetTitle(`A.R.E.S. - ${result.title}`);
+				this.SetConversationTitle(id, result.title);
 				this.LoadHistoryList();
 			}
 			catch (ex) {
@@ -2235,12 +2317,24 @@ class Ares extends Window {
 		};
 	}
 
+	//A conversation's new title, the user's or the one summarized from its first message, in the list and on the window that shows it.
+	//A conversation the list does not have yet shows it once the list loads.
+	SetConversationTitle(id, title) {
+		this.conversations = this.conversations.map(entry=> entry.id === id ? {...entry, title} : entry);
+		this.RenderHistoryList();
+		if (this.args.conversationId === id) this.SetTitle(`A.R.E.S. - ${title}`);
+	}
+
+	//A conversation that answers is deleted all the same: the server stops its response first, and this window's stream of it ends
 	DeleteConversation(id) {
-		if (this.isClosed || !this.canUse || this.historyLoading || this.IsConversationPending(id) || !id) return;
+		if (this.isClosed || !this.canUse || this.historyLoading || !id) return;
 
 		const saved = this.conversations.find(entry=> entry.id === id);
-		this.ConfirmBox(saved ? `Delete conversation "${saved.title}" permanently?` : "Delete this conversation permanently?", false, "mono/delete.svg")?.addEventListener("click", async ()=> {
-			if (this.isClosed || !this.canUse || this.historyLoading || this.IsConversationPending(id)) return;
+		const conversation = saved ? `conversation "${saved.title}"` : "this conversation";
+		const question = this.IsConversationPending(id) ? `Stop the response and delete ${conversation} permanently?` : `Delete ${conversation} permanently?`;
+
+		this.ConfirmBox(question, false, "mono/delete.svg")?.addEventListener("click", async ()=> {
+			if (this.isClosed || !this.canUse || this.historyLoading) return;
 			this.historyLoading = true;
 			this.historyDeleting = true;
 
@@ -2254,6 +2348,9 @@ class Ares extends Window {
 				if (result.error) throw new Error(result.error);
 				if (this.isClosed) return;
 
+				const request = this.requests.get(id);
+				this.requests.delete(id);
+
 				this.conversations = this.conversations.filter(entry=> entry.id !== id);
 				this.RenderHistoryList();
 				await this.LoadHistoryList();
@@ -2265,6 +2362,8 @@ class Ares extends Window {
 					this.NewConversation();
 				}
 
+				//once the conversation is not shown, for its stream's end to show nothing
+				request?.controller.abort();
 				this.conversationViews.delete(id);
 			}
 			catch (ex) {
@@ -2444,6 +2543,9 @@ class Ares extends Window {
 					const kind = typeof event.kind === "string" ? event.kind : undefined;
 					request.tools.push({id:event.id, name:event.name, arguments:event.arguments, result:event.result, image, kind});
 					if (IsVisible() && renderFrame === null) renderFrame = requestAnimationFrame(RenderReply);
+				}
+				else if (event.type === "title" && request.accepted && event.conversationId === conversationId && typeof event.title === "string" && event.title.trim().length > 0) {
+					if (!this.isClosed) this.SetConversationTitle(conversationId, event.title);
 				}
 				else if (event.type === "usage" && request.accepted && event.usage && typeof event.usage === "object") {
 					request.usage = event.usage;
@@ -2852,7 +2954,10 @@ class Ares extends Window {
 
 		const dot = doc.createElement("span");
 		dot.className = "ares-tool-dot";
-		if (color) dot.style.backgroundColor = color;
+		if (color) {
+			dot.style.backgroundColor = color;
+			dot.style.boxShadow = `color-mix(in srgb, ${color} 50%, light-dark(#000, transparent)) 0 0 0 1px inset`;
+		}
 
 		const name = doc.createElement("span");
 		name.className = "ares-tool-label";
@@ -3255,13 +3360,14 @@ class Ares extends Window {
 		return session ? `${tool.name}:${session}` : null;
 	}
 
-	//One card for calls of a session, in order: where the first went, what the latest did, and the output of all of them, with the latest's
-	//state and buttons. Its tooltip says what each call did
+	//One card for calls of a session, in order: where the first went, what the latest did, and the output of all of them, each call's
+	//apart, with the latest's state and buttons. Its tooltip says what each call did
 	static CreateSessionCard(doc, calls) {
 		const parsed = calls.map(call=> ({args:Ares.ParseToolJson(call.arguments) ?? {}, result:Ares.ParseToolJson(call.result) ?? {}}));
 		const first = parsed[0].args, latest = parsed.at(-1);
 		const args = {...latest.args, device:first.device ?? latest.args.device, host:first.host ?? latest.args.host, port:first.port ?? latest.args.port};
-		const result = {...latest.result, output:parsed.map(call=> call.result.output).join("")};
+		const outputs = parsed.map(call=> call.result.output);
+		const result = {...latest.result, output:outputs.join(""), outputs:calls.length > 1 ? outputs : undefined};
 
 		const card = Ares.CreateToolCard(doc, {...calls.at(-1), arguments:JSON.stringify(args), result:JSON.stringify(result)});
 		const target = card.querySelector(":scope > .ares-tool-header > .ares-tool-target");
@@ -3349,7 +3455,27 @@ class Ares extends Window {
 		return [args.device || args.host || args.port, credential, what].filter(Boolean).join(" \u00b7 ");
 	}
 
-	//The output as the terminal showed it. An open session can be taken over in its window, where A.R.E.S. keeps using it too, or closed
+	//The calls of a session card, each one's output apart: the line an output ends in, unfinished, mostly the shell's prompt, starts the
+	//next one's, which goes on with the command it ran. Outputs of nothing are left out.
+	static SessionSections(outputs) {
+		const sections = [];
+		let carried = "";
+		outputs.forEach((output, index)=> {
+			let text = carried + (typeof output === "string" ? output : "");
+			carried = "";
+			if (index < outputs.length - 1) {
+				const end = Math.max(text.lastIndexOf("\n"), text.lastIndexOf("\r")) + 1;
+				carried = text.slice(end);
+				text = text.slice(0, end);
+			}
+			text = text.replace(/^[\r\n]+/, "").replace(/\s+$/, "");
+			if (text) sections.push(text);
+		});
+		return sections;
+	}
+
+	//The output as the terminal showed it, the calls of a session card apart, with a line between them. An open session can be taken over
+	//in its window, where A.R.E.S. keeps using it too, or closed
 	static RenderRemoteResult(doc, body, args, result, TakeOver) {
 		const session = !!TakeOver;
 		if (typeof result?.output !== "string") return;
@@ -3358,7 +3484,24 @@ class Ares extends Window {
 		if (output) {
 			const pre = doc.createElement("pre");
 			pre.className = "ares-tool-output";
-			pre.textContent = output;
+
+			const sections = Array.isArray(result.outputs) ? Ares.SessionSections(result.outputs) : [];
+			if (sections.length > 1) {
+				//as wide as the longest line, for the lines between the calls to go across where it scrolls
+				const box = doc.createElement("span");
+				box.className = "ares-tool-sections";
+				for (const text of sections) {
+					const section = doc.createElement("span");
+					section.className = "ares-tool-section";
+					section.textContent = text;
+					box.appendChild(section);
+				}
+				pre.appendChild(box);
+			}
+			else {
+				pre.textContent = output;
+			}
+
 			body.appendChild(pre);
 		}
 

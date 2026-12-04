@@ -1,3 +1,4 @@
+using System.Threading;
 using System.Threading.Tasks;
 using Protest.Tools;
 using Renci.SshNet;
@@ -11,7 +12,8 @@ internal static partial class Ssh {
     private static ConnectionInfo Connection(string host, int port, string username, AuthenticationMethod[] methods) =>
         new ConnectionInfo(host, port, username, methods) { Timeout = TimeSpan.FromSeconds(15) };
 
-    internal static RemoteSession.CommandResult Run(string host, int port, string username, AuthenticationMethod[] methods, string command, int timeout, string owner, string device) {
+    //token stops the command, with a signal to its process: what it printed is recorded all the same, and the call throws.
+    internal static RemoteSession.CommandResult Run(string host, int port, string username, AuthenticationMethod[] methods, string command, int timeout, string owner, string device, CancellationToken token = default) {
         //logged like a session that opens and closes, the command and its output go to the recording
         string origin = RemoteSession.AresOrigin(owner);
         string target = $"SSH {username}@{host}:{port}";
@@ -27,7 +29,7 @@ internal static partial class Ssh {
 
         Logger.Action(origin, "Remote-access", $"Open {target}");
 
-        bool timedOut = false;
+        bool timedOut = false, stopped = false;
         string output;
         int? exitCode;
         try {
@@ -35,14 +37,17 @@ internal static partial class Ssh {
             ssh_command.CommandTimeout = TimeSpan.FromMilliseconds(timeout);
 
             try {
-                ssh_command.Execute();
+                ssh_command.ExecuteAsync(token).GetAwaiter().GetResult();
             }
             catch (SshOperationTimeoutException) {
                 timedOut = true;
             }
+            catch (OperationCanceledException) when (token.IsCancellationRequested) {
+                stopped = true;
+            }
 
             output = $"{ssh_command.Result}{ssh_command.Error}";
-            exitCode = timedOut ? null : ssh_command.ExitStatus;
+            exitCode = timedOut || stopped ? null : ssh_command.ExitStatus;
         }
         finally { //also when the connection drops during the command
             try {
@@ -56,6 +61,7 @@ internal static partial class Ssh {
         }
 
         RemoteSession.RecordTranscript("ssh", host, port, origin, command, output, device);
+        if (stopped) throw new OperationCanceledException(token);
         return new RemoteSession.CommandResult(exitCode, timedOut, output);
     }
 

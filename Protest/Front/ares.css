@@ -12,6 +12,22 @@
 	left: 240px;
 }
 
+.ares-box {
+	container-name: ares-chat;
+	container-type: inline-size;
+	position: absolute;
+	left: 8px;
+	right: 8px;
+	top: 8px;
+	bottom: 120px;
+	color: var(--clr-light);
+	padding: 4px;
+	margin: 8px;
+	border-radius: 4px;
+	overflow-y: auto;
+	transition: color .2s;
+}
+
 .ares-sidebar {
 	display: flex;
 	box-sizing: border-box;
@@ -288,20 +304,92 @@
 
 .ares-stop[hidden] { display: none; }
 
-.ares-box {
-	container-name: ares-chat;
-	container-type: inline-size;
-	position: absolute;
-	left: 8px;
-	right: 8px;
-	top: 8px;
-	bottom: 120px;
-	color: var(--clr-light);
-	padding: 4px;
-	margin: 8px;
-	border-radius: 4px;
-	overflow-y: auto;
-	transition: color .2s;
+.ares-box > .ares-starters {
+	display: flex;
+	flex-direction: column;
+	align-items: center;
+	justify-content: center;
+	gap: 16px;
+	box-sizing: border-box;
+	min-height: 100%;
+	padding: 16px 8px;
+}
+
+.ares-box > .ares-starters:is([hidden], :not(:only-child)) {
+	display: none;
+}
+
+.ares-starters-heading {
+	color: var(--clr-contrast);
+	font-size: 20px;
+	font-weight: 600;
+}
+
+.ares-starters-list {
+	display: grid;
+	grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
+	gap: 8px;
+	width: 100%;
+	max-width: 760px;
+}
+
+.ares-starter {
+	display: grid;
+	grid-template-columns: 40px minmax(0, 1fr);
+	column-gap: 10px;
+	row-gap: 2px;
+	align-items: center;
+	box-sizing: border-box;
+	min-width: 0;
+	height: auto;
+	margin: 0;
+	padding: 10px 12px;
+	border: 1px solid color-mix(in srgb, var(--clr-contrast) 25%, transparent);
+	border-radius: 8px;
+	font-weight: normal;
+	text-align: left;
+	color: inherit;
+	background-color: transparent;
+}
+
+.ares-starter:hover {
+	border-color: color-mix(in srgb, var(--clr-contrast) 50%, transparent);
+	background-color: color-mix(in srgb, var(--clr-contrast) 10%, transparent);
+}
+
+.ares-starter:focus-visible {
+	border-color: color-mix(in srgb, var(--clr-select) 80%, light-dark(#222,#ccc));
+	background-color: color-mix(in srgb, var(--clr-select) 50%, transparent);
+}
+
+.ares-starter:focus {
+	animation: none;
+}
+
+.ares-starter-icon {
+	grid-row: 1 / 3;
+	width: 32px;
+	height: 32px;
+	background-color: var(--clr-contrast);
+	mask: center / contain no-repeat;
+}
+
+.ares-starter-title,
+.ares-starter-detail {
+	color: var(--clr-contrast);
+	grid-column: 2;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+}
+
+.ares-starter-title {
+	font-weight: 600;
+}
+
+.ares-starter-detail {
+	color: color-mix(in srgb, var(--clr-contrast) 80%, transparent);
+	font-size: smaller;
 }
 
 .ares-box .ares-group {
@@ -407,6 +495,7 @@
 	padding: 4px 8px;
 	font-size: 14px;
 	color: var(--clr-contrast);
+	border: 1px solid color-mix(in srgb, var(--clr-contrast) 20%, transparent);
 	border-left: 2px solid var(--clr-contrast);
 	border-radius: 2px 4px 4px 2px;
 	background-color: light-dark(rgb(150,150,150), rgb(36,36,36));
@@ -460,9 +549,10 @@
 	box-sizing: border-box;
 	min-width: min(240px, 100%);
 	max-width: 100%;
-	padding: 4px 8px;
+	padding: 4px 4px 4px 8px;
 	font-size: 14px;
 	color: light-dark(var(--clr-dark), var(--clr-light));
+	border: 1px solid color-mix(in srgb, var(--clr-contrast) 20%, transparent);
 	border-left: 2px solid var(--clr-contrast);
 	border-radius: 2px 4px 4px 2px;
 	background-color: light-dark(rgb(150,150,150), rgb(36,36,36));
@@ -489,12 +579,12 @@
 }
 
 :is(.ares-box, .ares-attachments) .ares-tool-target {
+	color: color-mix(in srgb, var(--clr-contrast) 80%, transparent);
 	min-width: 0;
 	overflow: hidden;
 	text-overflow: ellipsis;
 	white-space: nowrap;
 	font-family: monospace;
-	opacity: .75;
 }
 
 .ares-box .ares-tool-body {
@@ -533,8 +623,8 @@
 }
 
 .ares-box .ares-tool-detail {
+	color: color-mix(in srgb, var(--clr-contrast) 80%, transparent);
 	font-size: 12px;
-	opacity: .7;
 	white-space: nowrap;
 }
 
@@ -547,8 +637,8 @@
 }
 
 .ares-box .ares-tool-note {
+	color: color-mix(in srgb, var(--clr-contrast) 80%, transparent);
 	grid-column: 1 / -1;
-	opacity: .75;
 }
 
 /*A call that sends a vault credential to a host outside the devices database says so before it is allowed.*/
@@ -606,10 +696,10 @@
 }
 
 .ares-box .ares-tool-hostname {
+	color: color-mix(in srgb, var(--clr-contrast) 80%, transparent);
 	display: inline-block;
 	max-width: 100%;
 	margin-left: 8px;
-	opacity: .7;
 	overflow-wrap: anywhere;
 }
 
@@ -706,7 +796,7 @@ A single entry's icon takes the place of the card's title, and its attributes ha
 }
 
 .ares-box .ares-tool-entry[role="button"]:hover {
-	opacity: .7;
+	opacity: .8;
 }
 
 .ares-box .ares-tool-entry[role="button"]:focus-visible {
@@ -732,6 +822,23 @@ A single entry's icon takes the place of the card's title, and its attributes ha
 	font-size: 12px;
 	white-space: pre;
 	background-color: rgba(0,0,0,.2);
+}
+
+/*the calls of a session card, with a line between them, across the longest line*/
+.ares-box .ares-tool-sections {
+	display: block;
+	width: max-content;
+	min-width: 100%;
+}
+
+.ares-box .ares-tool-section {
+	display: block;
+}
+
+.ares-box .ares-tool-section + .ares-tool-section {
+	margin-top: 6px;
+	padding-top: 6px;
+	border-top: 2px dotted currentColor;
 }
 
 .ares-box .ares-tool-footer {
@@ -857,7 +964,7 @@ A single entry's icon takes the place of the card's title, and its attributes ha
 }
 
 .ares-box .ares-approval:not([data-answer=""]) {
-	opacity: .7;
+	opacity: .8;
 }
 
 .ares-box .ares-approval > button[hidden] {
@@ -1351,13 +1458,13 @@ A single entry's icon takes the place of the card's title, and its attributes ha
 .ares-tokens {
 	position: absolute; /*its bottom follows the input's top*/
 	right: min(64px, 10%);
-	color: var(--clr-contrast);
+	padding-right: 4px;
+	color: color-mix(in srgb, var(--clr-contrast) 80%, transparent);
 	max-width: 30%;
 	overflow: hidden;
 	text-overflow: ellipsis;
 	white-space: nowrap;
 	font-variant-numeric: tabular-nums;
-	opacity: .8;
 	cursor: default;
 }
 
@@ -1517,12 +1624,12 @@ A single entry's icon takes the place of the card's title, and its attributes ha
 
 .ares-box .ares-image-note {
 	display: flex;
+	color: color-mix(in srgb, var(--clr-contrast) 80%, transparent);
+	font-size: small;
 	justify-content: flex-end;
 	align-items: center;
 	gap: 4px;
 	margin-top: 4px;
-	font-size: small;
-	opacity: .75;
 }
 
 .ares-box .ares-image-note::before {
@@ -1671,13 +1778,13 @@ A single entry's icon takes the place of the card's title, and its attributes ha
 }
 
 .ares-connection-note {
+	color: color-mix(in srgb, var(--clr-contrast) 80%, transparent);
 	font-size: smaller;
-	opacity: .75;
 }
 
 .ares-connections-empty {
+	color: color-mix(in srgb, var(--clr-contrast) 80%, transparent);
 	padding: 8px;
-	opacity: .75;
 }
 
 /*The connected windows attached to the message, above it, each as the card of the tool that works in it*/
@@ -1731,6 +1838,7 @@ A single entry's icon takes the place of the card's title, and its attributes ha
 	height: 8px;
 	border-radius: 4px;
 	background-color: var(--ares-status-color, currentColor);
+	box-shadow: color-mix(in srgb, var(--ares-status-color, currentColor) 50%, light-dark(#000, transparent)) 0 0 0 1px inset;
 }
 
 .ares-attachment-remove {
@@ -1745,7 +1853,7 @@ A single entry's icon takes the place of the card's title, and its attributes ha
 	border-radius: 4px;
 	color: inherit;
 	background-color: transparent;
-	opacity: .7;
+	opacity: .8;
 }
 
 .ares-attachment-remove::before {
@@ -1805,6 +1913,6 @@ A single entry's icon takes the place of the card's title, and its attributes ha
 	height: var(--ares-reasoning-spinner-size);
 	border-color: var(--clr-accent) rgba(32,32,32,.1) rgba(32,32,32,.1) var(--clr-accent);
 	border-width: 3px;
-	animation: spin 4s linear infinite;
+	animation: spin 1s linear infinite;
 }
 .ares-reasoning-setting > output { grid-column: 4; text-align: right; overflow-wrap: anywhere; }

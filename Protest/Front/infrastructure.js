@@ -1513,7 +1513,7 @@ class Infrastructure extends Tabs {
 
 		if (this.isClosed || this.args !== "ares") return;
 		const isOllama = provider.type === "ollama";
-		const dialog = this.DialogBox(isOllama ? "370px" : "300px");
+		const dialog = this.DialogBox(isOllama ? "490px" : "420px");
 		if (dialog === null) return;
 		const {okButton, innerBox} = dialog;
 		okButton.value = "Save";
@@ -1576,6 +1576,94 @@ class Infrastructure extends Tabs {
 		keyInput.title = keyHints[provider.type] ?? "API key";
 		CreateRow("API key", keyInput);
 
+		//A chat starts with the default model, unless it used another before: one of the models a chat offers, the first unless another is
+		//chosen, as the keywords exclude them while they are typed.
+		const defaultModelInput = document.createElement("select");
+		defaultModelInput.title = "The model a chat starts with, unless it used another before.";
+		CreateRow("Default model", defaultModelInput);
+
+		const excludeInput = document.createElement("input");
+		excludeInput.type = "text";
+		excludeInput.maxLength = 4096;
+		excludeInput.value = current?.exclude ?? "";
+		excludeInput.placeholder = "none";
+		excludeInput.title = "Keywords, separated by commas, of the models a chat does not offer. A keyword matches a model whose id has a word that begins with it, apart from case: \"mini\" excludes gpt-5-mini, but not gemini-2.5-pro.";
+		CreateRow("Exclude models", excludeInput);
+
+		//A light model of this provider titles new conversations in a few words, while they are answered: any of its models, the excluded too.
+		const titleModelInput = document.createElement("select");
+		titleModelInput.title = "A light model of this provider, which titles new conversations in a few words while they are answered. Off, a conversation's title is its first message.";
+		CreateRow("Title model", titleModelInput);
+
+		//As the server matches them: a keyword excludes the models whose id has a word that begins with it, apart from case, and one that
+		//begins with a symbol, like -mini or :latest, the ones it is found anywhere in.
+		const IsWordCharacter = character=> /[\p{L}\p{Nd}]/u.test(character);
+		const ExcludedKeywords = ()=> [...new Set(excludeInput.value.split(/[,\r\n]/).map(keyword=> keyword.trim().toLowerCase()).filter(Boolean))];
+		const IsExcluded = (id, keywords)=> keywords.some(keyword=> {
+			const model = id.toLowerCase();
+			const word = IsWordCharacter(keyword[0]);
+			for (let index = model.indexOf(keyword); index >= 0; index = model.indexOf(keyword, index + 1)) {
+				if (!word || index === 0 || !IsWordCharacter(model[index - 1])) return true;
+			}
+			return false;
+		});
+
+		let listedModels = null; //once the provider listed them
+		let modelsStatus = current ? "Loading models..." : "Save the agent to list its models";
+		let defaultChoice = current?.defaultModel ?? "";
+		let titleChoice = current?.titleModel ?? "";
+		defaultModelInput.onchange = ()=> defaultChoice = defaultModelInput.value;
+		titleModelInput.onchange = ()=> titleChoice = titleModelInput.value;
+
+		//a saved model the provider no longer lists stays, until another is chosen
+		const ModelOptions = (models, saved)=> {
+			const options = models.map(model=> new Option(typeof model.name === "string" && model.name !== model.id ? `${model.name} (${model.id})` : model.id, model.id));
+			if (saved && !models.some(model=> model.id === saved)) options.unshift(new Option(listedModels ? `${saved} (not listed)` : saved, saved));
+			return options;
+		};
+
+		const ListDefaultModels = ()=> {
+			const keywords = ExcludedKeywords();
+			const offered = (listedModels ?? []).filter(model=> !IsExcluded(model.id, keywords));
+			const options = ModelOptions(offered, IsExcluded(defaultChoice, keywords) ? "" : defaultChoice);
+			if (!listedModels) options.push(new Option(modelsStatus, ""));
+			else if (!options.length) options.push(new Option("No models to offer", ""));
+			defaultModelInput.replaceChildren(...options);
+			defaultModelInput.value = options.some(option=> option.value === defaultChoice) ? defaultChoice : options[0].value;
+			defaultModelInput.disabled = !listedModels || defaultModelInput.value === "";
+		};
+
+		const ListTitleModels = ()=> {
+			const options = [new Option("Off", ""), ...ModelOptions(listedModels ?? [], titleChoice)];
+			if (!listedModels) {
+				const status = new Option(modelsStatus, "");
+				status.disabled = true;
+				options.push(status);
+			}
+			titleModelInput.replaceChildren(...options);
+			titleModelInput.value = titleChoice;
+			titleModelInput.disabled = !current;
+		};
+
+		const ListModels = ()=> {
+			ListDefaultModels();
+			ListTitleModels();
+		};
+
+		ListModels();
+		excludeInput.addEventListener("input", ListDefaultModels);
+
+		if (current) {
+			fetch(`config/ares/models?id=${encodeURIComponent(current.id)}`)
+				.then(response=> response.status === 200 ? response.json() : null)
+				.then(json=> {
+					if (Array.isArray(json?.models)) listedModels = json.models.filter(model=> typeof model?.id === "string");
+					else modelsStatus = typeof json?.error === "string" ? json.error : "Unable to list the models";
+				})
+				.catch(()=> modelsStatus = "Unable to list the models")
+				.finally(ListModels);
+		}
+
 		const errorBox = document.createElement("div");
 		errorBox.style.minHeight = "20px";
 		errorBox.style.paddingTop = "8px";
@@ -1606,7 +1694,10 @@ class Infrastructure extends Tabs {
 						name: nameInput.value,
 						enabled: enableToggle.checkbox.checked,
 						endpoint: isOllama ? endpointInput.value : undefined,
-						key: keyInput.value
+						key: keyInput.value,
+						defaultModel: defaultModelInput.value,
+						exclude: excludeInput.value,
+						titleModel: titleModelInput.value
 					})
 				});
 				if (response.status !== 200) LOADER.HttpErrorHandler(response.status);

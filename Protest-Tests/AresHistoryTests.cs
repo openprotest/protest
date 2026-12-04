@@ -183,6 +183,62 @@ public class AresHistoryTests {
         });
     }
 
+    //A title summarized from the first message takes the place of the cut one: on the response that answers, which is saved with it, on the
+    //saved conversation, and on a later response that answers already. Never over the user's title, before the summary or after it.
+    [Test]
+    public void SummarizedTitlesGiveWayToTheUsers() {
+        Ares.HistoryTurn first = Begin();
+        bool whileAnswering = store.Summarize(first, "  Printer\nqueue stuck ");
+        string listed = store.List("alice").Single().Title;
+        Ares.Conversation saved = Save(first);
+        store.Release(first);
+
+        Ares.HistoryTurn renamedFirst = Begin();
+        store.Rename("alice", renamedFirst.Conversation.Id, "Mine");
+        bool overRename = store.Summarize(renamedFirst, "Printer queue stuck");
+        Ares.Conversation renamed = Save(renamedFirst);
+        store.Release(renamedFirst);
+
+        Ares.HistoryTurn late = Begin();
+        Ares.Conversation lateSaved = Save(late);
+        store.Release(late);
+        Ares.HistoryTurn next = Begin("alice", lateSaved.Id, lateSaved.Revision);
+        bool afterSave = store.Summarize(late, "DNS lookup failures");
+        Ares.Conversation summarizedFile = store.Get("alice", lateSaved.Id);
+        Ares.Conversation nextSaved = Save(next);
+        store.Release(next);
+
+        Ares.HistoryTurn renamedLater = Begin();
+        Ares.Conversation renamedLaterSaved = Save(renamedLater);
+        store.Release(renamedLater);
+        store.Rename("alice", renamedLaterSaved.Id, "Also mine");
+        bool afterRename = store.Summarize(renamedLater, "Backup job failures");
+
+        Ares.HistoryTurn blank = Begin();
+        bool blankSummary = store.Summarize(blank, " \n ");
+        store.Release(blank);
+
+        Assert.Multiple(() => {
+            Assert.That(whileAnswering, Is.True);
+            Assert.That(listed, Is.EqualTo("Printer queue stuck"), "the list shows it while it answers");
+            Assert.That(saved.Title, Is.EqualTo("Printer queue stuck"));
+
+            Assert.That(overRename, Is.False);
+            Assert.That(renamed.Title, Is.EqualTo("Mine"));
+
+            Assert.That(afterSave, Is.True);
+            Assert.That(summarizedFile.Title, Is.EqualTo("DNS lookup failures"));
+            Assert.That(summarizedFile.Revision, Is.EqualTo(lateSaved.Revision), "not a new revision");
+            Assert.That(summarizedFile.UpdatedAt, Is.EqualTo(lateSaved.UpdatedAt), "nor an update");
+            Assert.That(nextSaved.Title, Is.EqualTo("DNS lookup failures"), "the later response keeps it");
+
+            Assert.That(afterRename, Is.False);
+            Assert.That(store.Get("alice", renamedLaterSaved.Id).Title, Is.EqualTo("Also mine"));
+
+            Assert.That(blankSummary, Is.False, "a blank title is none");
+        });
+    }
+
     [Test]
     public void ConversationsAreIsolatedByOwnerAndPathsAreNotUserControlled() {
         Ares.HistoryTurn turn = Begin();
@@ -213,7 +269,6 @@ public class AresHistoryTests {
         Assert.Throws<InvalidOperationException>(() => Begin(id: id));
         Assert.Throws<InvalidOperationException>(() => Begin(id: id, revision: 1, request: first.RequestId));
         Ares.HistoryTurn next = Begin(id: id, revision: 1);
-        Assert.Throws<InvalidOperationException>(() => store.Delete("alice", id));
         saved = Save(next);
         store.Release(next);
 

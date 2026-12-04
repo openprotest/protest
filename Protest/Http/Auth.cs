@@ -806,6 +806,7 @@ internal static class Auth {
                 path.Add("/config/ares/save");
                 path.Add("/config/ares/delete");
                 path.Add("/config/ares/test");
+                path.Add("/config/ares/models");
                 path.Add("/config/ares/usage");
                 path.Add("/config/zones/list");
                 path.Add("/config/zones/save");

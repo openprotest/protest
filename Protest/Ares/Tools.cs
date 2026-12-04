@@ -1,9 +1,11 @@
 using System.Collections.Generic;
 using System.Net;
+using System.Runtime.CompilerServices;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Text.Json.Serialization;
+using System.Threading;
 using System.Threading.Tasks;
 using Protest.Http;
 
@@ -846,6 +848,13 @@ internal static partial class Core {
     //and Thousandths says the model gives a screenshot's points on a scale of 0 to 1000, as its kind of model does, rather than in pixels.
     private sealed record ToolContext(Func<object, Task> Notify, bool Thousandths);
 
+    //What stops each A.R.E.S. response, by its chat request: once it is stopped, the calls of its round that did not run do not, and
+    //a call that waits, such as for a command's output, stops waiting.
+    private static readonly ConditionalWeakTable<HttpListenerContext, StrongBox<CancellationToken>> stops = new ConditionalWeakTable<HttpListenerContext, StrongBox<CancellationToken>>();
+
+    private static CancellationToken Stopping(HttpListenerContext ctx) =>
+        ctx is not null && stops.TryGetValue(ctx, out StrongBox<CancellationToken> stop) ? stop.Value : CancellationToken.None;
+
     //A call that passed its checks, with an id and a kind that follow it from its approval to its result.
     //Arguments are the call's as its card shows them and its history keeps them: by the names of the tool's parameters.
     private sealed record PreparedTool(string Id, ToolCall Call, Tool Tool, Dictionary<string, string> Parameters, string Refusal, string Kind, string Arguments);
@@ -961,6 +970,8 @@ internal static partial class Core {
 
     //Refusals and unanswered or denied calls are reported to the model, which can tell the user, like any other tool error.
     private static ToolResult RunTool(HttpListenerContext ctx, PreparedTool prepared, bool? allowed, ToolContext context) {
+        Stopping(ctx).ThrowIfCancellationRequested();
+
         //access can change while the user is asked
         if (prepared.Refusal is null && allowed == true && !IsToolAuthorized(ctx, prepared.Tool)) {
             throw new InvalidOperationException($"You are not authorized to use the {prepared.Tool.Name} tool.");

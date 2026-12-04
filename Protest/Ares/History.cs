@@ -24,11 +24,14 @@ internal static partial class Core {
         internal List<ToolApproval> Approvals { get; } = new List<ToolApproval>();
         internal Dictionary<string, TaskCompletionSource<bool>> Answers { get; } = new Dictionary<string, TaskCompletionSource<bool>>();
         internal CancellationTokenSource Generation { get; } = new CancellationTokenSource();
+        internal CancellationTokenSource Deletion { get; } = new CancellationTokenSource(); //what runs beside the response, such as its title
+        internal TaskCompletionSource Ended { get; } = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        internal bool Deleted { get; set; } //the user deleted the conversation while it answered: the response stops, and is not saved
         internal bool Saved { get; set; }
         internal bool Autonomous { get; set; } //the conversation's mode, which can change while it answers
         internal bool AllowRest { get; set; } //the user allowed the rest of this response: its calls run without asking, but for the ones that send a credential
         internal TokenUsage Usage { get; set; } //of the API calls of this response so far
-        internal string Title { get; set; } //the title the user gave the conversation while it answers, which it is saved with
+        internal string Title { get; set; } //the title given to the conversation while it answers, the user's or the summarized one, which it is saved with
     }
     internal sealed record PendingResponse(string RequestId, string Text, long Time, string Agent, string AgentName, string Model, string Reasoning, string Response, string ReasoningText, ToolResult[] Tools, ToolApproval[] Approvals, int? Screenshots = null, TokenUsage Usage = null, AttachedConnection[] Connections = null);
     internal sealed record HistoryState(Conversation Conversation, PendingResponse Pending);
@@ -57,6 +60,10 @@ internal static partial class Core {
         private string OwnerPath(string owner) => Path.Join(directory, OwnerKey(owner));
         private string FilePath(string owner, string id) => Path.Join(OwnerPath(owner), $"{Guid.Parse(id):D}.json");
         private static string Key(string owner, string id) => $"{OwnerKey(owner)}/{id}";
+
+        //The response a conversation is giving, but for one the user deleted, which is only ending. Callers hold the gate.
+        private bool TryGetLive(string owner, string id, out HistoryTurn turn) =>
+            active.TryGetValue(Key(owner, id), out turn) && !turn.Deleted;
 
         private Conversation Read(string owner, string id) {
             if (String.IsNullOrEmpty(owner) || !Guid.TryParse(id, out Guid guid)) return null;
@@ -93,7 +100,7 @@ internal static partial class Core {
         internal HistoryState GetState(string owner, string id) {
             if (String.IsNullOrEmpty(owner) || !Guid.TryParse(id, out Guid guid)) return null;
             lock (gate) {
-                if (active.TryGetValue(Key(owner, guid.ToString()), out HistoryTurn turn)) {
+                if (TryGetLive(owner, guid.ToString(), out HistoryTurn turn)) {
                     return new HistoryState(turn.Conversation with { Title = turn.Title ?? turn.Conversation.Title, Autonomous = turn.Autonomous ? true : null }, new PendingResponse(turn.RequestId, turn.Text, turn.Time, turn.Agent, turn.AgentName, turn.Model, turn.Reasoning, turn.Response.ToString(), turn.ReasoningText.ToString(), turn.Tools.ToArray(), turn.Approvals.ToArray(), ScreenshotCount(turn), turn.Usage, turn.Connections));
                 }
                 Conversation value = Read(owner, guid.ToString());
@@ -104,7 +111,7 @@ internal static partial class Core {
         internal bool IsActive(string owner, string id) {
             if (String.IsNullOrEmpty(owner) || !Guid.TryParse(id, out Guid guid)) return false;
             lock (gate) {
-                return active.ContainsKey(Key(owner, guid.ToString()));
+                return TryGetLive(owner, guid.ToString(), out _);
             }
         }
 
@@ -112,7 +119,7 @@ internal static partial class Core {
         internal bool IsWaiting(string owner, string id) {
             if (String.IsNullOrEmpty(owner) || !Guid.TryParse(id, out Guid guid)) return false;
             lock (gate) {
-                return active.TryGetValue(Key(owner, guid.ToString()), out HistoryTurn turn) && turn.Approvals.Any(approval => approval.Allowed is null);
+                return TryGetLive(owner, guid.ToString(), out HistoryTurn turn) && turn.Approvals.Any(approval => approval.Allowed is null);
             }
         }
 
@@ -120,7 +127,7 @@ internal static partial class Core {
             if (String.IsNullOrEmpty(owner) || !Guid.TryParse(id, out Guid conversation) || !Guid.TryParse(requestId, out Guid request)) return false;
 
             lock (gate) {
-                if (!active.TryGetValue(Key(owner, conversation.ToString()), out HistoryTurn turn) || turn.RequestId != request.ToString() || turn.Saved) return false;
+                if (!TryGetLive(owner, conversation.ToString(), out HistoryTurn turn) || turn.RequestId != request.ToString() || turn.Saved) return false;
                 turn.Generation.Cancel();
                 return true;
             }
@@ -184,7 +191,7 @@ internal static partial class Core {
             if (String.IsNullOrEmpty(owner) || !Guid.TryParse(id, out Guid conversation) || !Guid.TryParse(requestId, out Guid request) || String.IsNullOrEmpty(approvalId)) return false;
 
             lock (gate) {
-                if (!active.TryGetValue(Key(owner, conversation.ToString()), out HistoryTurn turn) || turn.RequestId != request.ToString() || turn.Saved) return false;
+                if (!TryGetLive(owner, conversation.ToString(), out HistoryTurn turn) || turn.RequestId != request.ToString() || turn.Saved) return false;
                 if (!rest) return Answer(turn, approvalId, allow);
 
                 ToolApproval answered = turn.Approvals.FirstOrDefault(approval => approval.Id == approvalId && approval.Allowed is null);
@@ -208,7 +215,7 @@ internal static partial class Core {
             bool found = false;
 
             lock (gate) {
-                if (active.TryGetValue(Key(owner, conversationId), out HistoryTurn turn) && !turn.Saved) {
+                if (TryGetLive(owner, conversationId, out HistoryTurn turn) && !turn.Saved) {
                     turn.Autonomous = autonomous;
                     if (autonomous) {
                         foreach (ToolApproval approval in turn.Approvals.Where(approval => approval.Allowed is null && approval.Name != KEEP_GOING && !approval.Always).ToArray()) Answer(turn, approval.Id, true);
@@ -238,7 +245,7 @@ internal static partial class Core {
             bool found = false;
 
             lock (gate) {
-                if (active.TryGetValue(Key(owner, conversationId), out HistoryTurn turn) && !turn.Saved) {
+                if (TryGetLive(owner, conversationId, out HistoryTurn turn) && !turn.Saved) {
                     turn.Title = title;
                     found = true;
                 }
@@ -251,6 +258,32 @@ internal static partial class Core {
             }
 
             return found ? title : null;
+        }
+
+        //A title summarized from a conversation's first message takes the place of the one cut from it, unless the user renamed the
+        //conversation in the meantime: on the response that answers, which is saved with it, and on the saved conversation, which a later
+        //response may answer already. Not a new revision, nor an update. first is the turn of the first message.
+        internal bool Summarize(HistoryTurn first, string title) {
+            title = ConversationTitle(title);
+            if (title.Length == 0) return false;
+
+            string owner = first.Conversation.Owner, id = first.Conversation.Id, cut = first.Conversation.Title;
+            bool summarized = false;
+
+            lock (gate) {
+                if (TryGetLive(owner, id, out HistoryTurn turn) && !turn.Saved && turn.Title is null && turn.Conversation.Title == cut) {
+                    turn.Title = title;
+                    summarized = true;
+                }
+
+                Conversation saved = Read(owner, id);
+                if (saved is not null && saved.Title == cut) {
+                    Write(saved with { Title = title });
+                    summarized = true;
+                }
+            }
+
+            return summarized;
         }
 
         internal bool Answer(HistoryTurn turn, string approvalId, bool allow) {
@@ -284,7 +317,7 @@ internal static partial class Core {
                 }
 
                 foreach (HistoryTurn turn in active.Values) {
-                    if (turn.Conversation.Owner == owner) {
+                    if (turn.Conversation.Owner == owner && !turn.Deleted) {
                         result[turn.Conversation.Id] = turn.Conversation with { Title = turn.Title ?? turn.Conversation.Title, UpdatedAt = turn.Time };
                     }
                 }
@@ -317,7 +350,9 @@ internal static partial class Core {
                 }
 
                 string key = Key(owner, conversation.Id);
-                if (active.ContainsKey(key)) throw new InvalidOperationException("A response is already being generated for this conversation.");
+                if (active.TryGetValue(key, out HistoryTurn ending)) {
+                    throw new InvalidOperationException(ending.Deleted ? "This conversation was deleted. Start a new conversation." : "A response is already being generated for this conversation.");
+                }
 
                 HistoryTurn turn = new HistoryTurn(conversation, request.ToString(), text, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), agent, agentName, model, reasoning, screenshots, connections is { Length: > 0 } ? connections : null) { Autonomous = autonomous };
                 active.Add(key, turn);
@@ -326,8 +361,10 @@ internal static partial class Core {
             }
         }
 
+        //Null for a response whose conversation the user deleted: nothing is saved.
         internal Conversation Complete(HistoryTurn turn, string text, string status, string agent, string agentName, string provider, string model, string reasoning, string error = null) {
             lock (gate) {
+                if (turn.Deleted) return null;
                 Conversation previous = turn.Conversation;
                 Conversation current = Read(previous.Owner, previous.Id);
 
@@ -403,22 +440,37 @@ internal static partial class Core {
 
         internal void Release(HistoryTurn turn) {
             lock (gate) {
-                if (!IsCurrent(turn)) return;
-                active.Remove(Key(turn.Conversation.Owner, turn.Conversation.Id));
-                turn.Generation.Dispose();
+                if (IsCurrent(turn)) {
+                    active.Remove(Key(turn.Conversation.Owner, turn.Conversation.Id));
+                    turn.Generation.Dispose();
+                }
             }
+            turn.Ended.TrySetResult();
         }
 
-        internal bool Delete(string owner, string id) {
-            lock (gate) {
-                Conversation conversation = Read(owner, id);
-                if (conversation is null) return false;
+        internal bool Delete(string owner, string id) => Delete(owner, id, out _);
 
-                if (active.ContainsKey(Key(owner, conversation.Id))) {
-                    throw new InvalidOperationException("Wait for the response to finish before deleting this conversation.");
+        //A conversation that answers is deleted all the same: its response stops, and so does what runs beside it, such as its title, and
+        //nothing of it is saved. ended completes once the response ended: its calls end where they wait, others as they finish.
+        //It is not listed meanwhile, and its conversation can not take another message.
+        internal bool Delete(string owner, string id, out Task ended) {
+            ended = Task.CompletedTask;
+            if (String.IsNullOrEmpty(owner) || !Guid.TryParse(id, out Guid guid)) return false;
+            string conversationId = guid.ToString();
+
+            lock (gate) {
+                Conversation conversation = Read(owner, conversationId);
+                bool answering = TryGetLive(owner, conversationId, out HistoryTurn turn);
+                if (conversation is null && !answering) return false;
+
+                if (answering) {
+                    turn.Deleted = true;
+                    turn.Deletion.Cancel();
+                    turn.Generation.Cancel();
+                    ended = turn.Ended.Task;
                 }
 
-                File.Delete(FilePath(owner, conversation.Id));
+                if (conversation is not null) File.Delete(FilePath(owner, conversationId));
                 return true;
             }
         }
@@ -556,19 +608,28 @@ internal static partial class Core {
         }
     }
 
-    public static byte[] DeleteHistory(HttpListenerContext ctx) {
+    //How long deleting a conversation that answers waits for its response to end. Past it, the conversation is deleted all the same:
+    //a call that does not wait on the stop, such as a scan, ends at its own time limit, and its response saves nothing.
+    private static readonly TimeSpan DELETE_WAIT = TimeSpan.FromSeconds(15);
+
+    public static async Task<byte[]> DeleteHistoryAsync(HttpListenerContext ctx) {
         string owner = Auth.GetPrincipal(ctx);
         if (owner is null) return Data.CODE_NOT_FOUND.Array;
 
+        Task ended;
         try {
-            return history.Delete(owner, ctx.Request.QueryString["id"]) ? Data.CODE_OK.Array : Data.CODE_NOT_FOUND.Array;
-        }
-        catch (InvalidOperationException ex) {
-            return Error(ex.Message);
+            if (!history.Delete(owner, ctx.Request.QueryString["id"], out ended)) return Data.CODE_NOT_FOUND.Array;
         }
         catch (Exception ex) {
             Logger.Error(ex);
             return Error("Unable to delete this conversation");
         }
+
+        try {
+            await ended.WaitAsync(DELETE_WAIT);
+        }
+        catch (TimeoutException) { }
+
+        return Data.CODE_OK.Array;
     }
 }

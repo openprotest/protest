@@ -277,12 +277,14 @@ internal static partial class RemoteSession {
     //Waits for output that came since then, such as since input was typed, and until it stops for a moment, or for wait at most,
     //and returns what A.R.E.S. has not read yet, older output included. Output that does not end at a prompt has to stop for longer:
     //a command can pause before it prints, after its echo. Running is true when the wait ran out first, or the output stopped
-    //without a prompt: the command may still be printing, not have printed yet, or wait for input.
-    internal static async Task<(string output, bool running, bool closed)> ReadAsync(Session session, TimeSpan wait, long since = 0) {
+    //without a prompt: the command may still be printing, not have printed yet, or wait for input. token stops the wait, and the output
+    //stays to read.
+    internal static async Task<(string output, bool running, bool closed)> ReadAsync(Session session, TimeSpan wait, long since = 0, CancellationToken token = default) {
         long deadline = Environment.TickCount64 + (long)wait.TotalMilliseconds;
         bool running;
 
         while (true) {
+            token.ThrowIfCancellationRequested();
             Task changed;
             bool fresh, closed;
             long last;
@@ -304,7 +306,7 @@ internal static partial class RemoteSession {
             if (now >= deadline) { running = true; break; }
 
             long until = fresh ? Math.Min(deadline, last + quiet) : deadline;
-            await Task.WhenAny(changed, Task.Delay(TimeSpan.FromMilliseconds(Math.Max(1, until - now))));
+            await Task.WhenAny(changed, Task.Delay(TimeSpan.FromMilliseconds(Math.Max(1, until - now)), token));
         }
 
         lock (session.Gate) {
@@ -513,7 +515,8 @@ internal static partial class RemoteSession {
 
     //A command in a process without a terminal: its input is closed, so it can not wait for an answer.
     //Long output keeps its start and its end. It is logged like a session that opens and closes, its transcript is recorded like one.
-    internal static CommandResult RunProcess(ProcessStartInfo info, int timeout, string origin, string target, string command, string recordingKind, string recordingHost, int recordingPort = 0) {
+    //token stops it: the process ends, what it printed is recorded all the same, and the call throws.
+    internal static CommandResult RunProcess(ProcessStartInfo info, int timeout, string origin, string target, string command, string recordingKind, string recordingHost, int recordingPort = 0, CancellationToken token = default) {
         info.RedirectStandardInput  = true;
         info.RedirectStandardOutput = true;
         info.RedirectStandardError  = true;
@@ -540,24 +543,33 @@ internal static partial class RemoteSession {
         process.BeginOutputReadLine();
         process.BeginErrorReadLine();
 
-        bool exited = process.WaitForExit(timeout);
+        bool exited;
+        using (token.Register(() => EndProcess(process))) {
+            exited = process.WaitForExit(timeout) && !token.IsCancellationRequested;
+        }
+
         if (exited) {
             process.WaitForExit(); //the rest of the output
         }
         else {
-            try {
-                process.Kill(true);
-            }
-            catch (Exception ex) {
-                Logger.Debug(ex);
-            }
+            EndProcess(process);
         }
 
         Logger.Action(origin, "Remote-access", $"Close {target}");
 
         string text = output.ToString();
         RecordTranscript(recordingKind, recordingHost, recordingPort, origin, command, text);
+        token.ThrowIfCancellationRequested();
         return new CommandResult(exited ? process.ExitCode : null, !exited, text);
+    }
+
+    private static void EndProcess(Process process) {
+        try {
+            process.Kill(true);
+        }
+        catch (Exception ex) {
+            Logger.Debug(ex);
+        }
     }
 
     internal static void RecordTranscript(string kind, string host, int port, string origin, string command, string output, string device = null) {

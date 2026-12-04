@@ -19,7 +19,7 @@ internal static partial class Terminal {
 
     private static string Target => $"local shell ({Path.GetFileName(LocalShell())})";
 
-    internal static RemoteSession.CommandResult RunCommand(string command, int timeout, string username) {
+    internal static RemoteSession.CommandResult RunCommand(string command, int timeout, string username, CancellationToken token = default) {
         ProcessStartInfo info = new ProcessStartInfo(LocalShell()) {
             WorkingDirectory = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile)
         };
@@ -38,7 +38,7 @@ internal static partial class Terminal {
             }
         }
 
-        return RemoteSession.RunProcess(info, timeout, RemoteSession.AresOrigin(username), Target, command, "terminal", Environment.MachineName);
+        return RemoteSession.RunProcess(info, timeout, RemoteSession.AresOrigin(username), Target, command, "terminal", Environment.MachineName, token: token);
     }
 
     internal static async Task<RemoteSession.Session> OpenSessionAsync(string owner) {

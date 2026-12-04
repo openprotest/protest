@@ -87,7 +87,7 @@
 
 .pty-content .xterm-cursor.xterm-cursor-blink.xterm-cursor-bar {
 	border-left: 2px solid var(--clr-accent);
-	animation: pty-blinking ease-in-out 1.5s infinite !important;
+	animation: pty-blinking ease-in-out 1.2s infinite !important;
 }
 
 .pty-content .xterm.pty-bell .xterm-cursor.xterm-cursor-bar {

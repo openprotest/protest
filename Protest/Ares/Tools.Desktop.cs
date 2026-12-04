@@ -228,7 +228,8 @@ internal static partial class Core {
 
         TakeControl(ctx, session);
         int wait = ReadNumber(parameters, "wait", DEFAULT_DESKTOP_WAIT, 0, MAX_DESKTOP_WAIT);
-        using CancellationTokenSource cts = new CancellationTokenSource(DESKTOP_CALL_TIMEOUT + wait * 1000);
+        using CancellationTokenSource cts = CancellationTokenSource.CreateLinkedTokenSource(Stopping(ctx));
+        cts.CancelAfter(DESKTOP_CALL_TIMEOUT + wait * 1000);
         string done = null, screen = null;
 
         try {
@@ -310,7 +311,8 @@ internal static partial class Core {
 
         string owner = Auth.GetPrincipal(ctx);
         string label = $"{DesktopLabel(target.Kind)} {target.Host}:{target.Port}";
-        using CancellationTokenSource cts = new CancellationTokenSource(DESKTOP_OPEN_TIMEOUT);
+        using CancellationTokenSource cts = CancellationTokenSource.CreateLinkedTokenSource(Stopping(ctx));
+        cts.CancelAfter(DESKTOP_OPEN_TIMEOUT);
 
         RemoteDesktop.Session session = Desktops(ctx).FirstOrDefault(open => open.Kind == target.Kind && (target.File is not null ? open.Device == target.File : open.Target == $"{target.Host}:{target.Port}"));
         string done = session is null ? $"Opened {label}" : $"{label} was open already";

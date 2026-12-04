@@ -192,6 +192,7 @@ internal static class Router {
         ["/config/ares/save"]                    = new Route((ctx, username) => new(Ares.Core.Save(ctx, username)), "POST"),
         ["/config/ares/delete"]                  = new Route((ctx, username) => new(Ares.Core.Delete(ctx, username)), "POST"),
         ["/config/ares/test"]                    = new Route(async (ctx, username) => await Ares.Core.TestAsync(ctx, username), "POST"),
+        ["/config/ares/models"]                  = new Route(async (ctx, username) => await Ares.Core.GetAllModelsAsync(ctx, username)),
         ["/config/ares/usage"]                   = new Route((ctx, username) => new(Ares.Core.GetUsage(ctx))),
 
         ["/ares/history/list"]                   = new Route((ctx, username) => new(Ares.Core.ListHistory(ctx))),
@@ -203,7 +204,7 @@ internal static class Router {
         ["/ares/session/close"]                  = new Route((ctx, username) => new(Tools.RemoteSession.CloseHandler(ctx)), "POST"),
         ["/ares/session/state"]                  = new Route((ctx, username) => new(Tools.RemoteSession.StateHandler(ctx))),
         ["/ares/history/rename"]                 = new Route((ctx, username) => new(Ares.Core.RenameHistory(ctx)), "POST"),
-        ["/ares/history/delete"]                 = new Route((ctx, username) => new(Ares.Core.DeleteHistory(ctx)), "POST"),
+        ["/ares/history/delete"]                 = new Route(async (ctx, username) => await Ares.Core.DeleteHistoryAsync(ctx), "POST"),
         ["/ares/agents"]                         = new Route((ctx, username) => new(Ares.Core.List(true))),
         ["/ares/models"]                         = new Route(async (ctx, username) => await Ares.Core.GetModelsAsync(ctx, username)),
         ["/ares/chat"]                           = new Route(async (ctx, username) => await Ares.Core.ChatAsync(ctx), "POST", StreamsResponse:true),

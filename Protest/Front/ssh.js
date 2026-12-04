@@ -293,7 +293,7 @@ class Ssh extends PtyHost {
 		};
 
 		this.ws.onerror = err=> {
-			console.log(err);
+			console.error(err);
 		};
 
 		this.ws.onclose = ()=> {

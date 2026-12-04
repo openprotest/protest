@@ -3,9 +3,11 @@ using System.IO;
 using System.Net;
 using System.Net.Http;
 using System.Net.Http.Headers;
+using System.Runtime.CompilerServices;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using System.Threading;
 using System.Threading.Tasks;
 using Protest.Http;
@@ -13,7 +15,12 @@ using Protest.Http;
 namespace Protest.Ares;
 
 internal static partial class Core {
-    private sealed record Agent(string Id, string Type, string Name, bool Enabled, string Secret, string Endpoint = null);
+    //TitleModel is a light model of the same provider that titles new conversations, DefaultModel the one a chat starts with, and Exclude
+    //the keywords, joined by commas, of the models a chat does not offer: each left out of the file while there is none.
+    private sealed record Agent(string Id, string Type, string Name, bool Enabled, string Secret, string Endpoint = null,
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string TitleModel = null,
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string DefaultModel = null,
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string Exclude = null);
     internal sealed record Model(string Id, string Name);
     internal sealed record Message(string Role, string Content);
 
@@ -21,6 +28,8 @@ internal static partial class Core {
     private const int MAX_CHAT_PAYLOAD = 1024 * 1024;
     private const int MAX_CHAT_REQUEST = 8 * 1024 * 1024; //with images
     private const int MAX_TEXT_LENGTH = 8192;
+    private const int MAX_EXCLUDED = 64;        //keywords of the models an agent's chat does not offer
+    private const int MAX_EXCLUDED_LENGTH = 64; //characters of each
 
     private static readonly Lock mutex = new Lock();
     private static readonly Dictionary<string, string> errors = new Dictionary<string, string>();
@@ -69,7 +78,10 @@ internal static partial class Core {
                 type = agent.Type,
                 name = agent.Name,
                 enabled = agent.Enabled,
-                endpoint = agent.Endpoint
+                endpoint = agent.Endpoint,
+                titleModel = agent.TitleModel,
+                defaultModel = agent.DefaultModel,
+                exclude = agent.Exclude
             });
         }
     }
@@ -83,7 +95,10 @@ internal static partial class Core {
         bool invalidKey = root.TryGetProperty("key", out JsonElement keyValue) && keyValue.ValueKind != JsonValueKind.String;
         bool invalidEnabled = root.TryGetProperty("enabled", out JsonElement enabledValue) && enabledValue.ValueKind is not (JsonValueKind.True or JsonValueKind.False);
         bool invalidEndpoint = root.TryGetProperty("endpoint", out JsonElement endpointValue) && endpointValue.ValueKind is not (JsonValueKind.Null or JsonValueKind.String);
-        if (invalidId || invalidKey || invalidEnabled || invalidEndpoint) {
+        bool invalidTitleModel = root.TryGetProperty("titleModel", out JsonElement titleModelValue) && titleModelValue.ValueKind is not (JsonValueKind.Null or JsonValueKind.String);
+        bool invalidDefaultModel = root.TryGetProperty("defaultModel", out JsonElement defaultModelValue) && defaultModelValue.ValueKind is not (JsonValueKind.Null or JsonValueKind.String);
+        bool invalidExclude = root.TryGetProperty("exclude", out JsonElement excludeValue) && excludeValue.ValueKind is not (JsonValueKind.Null or JsonValueKind.String);
+        if (invalidId || invalidKey || invalidEnabled || invalidEndpoint || invalidTitleModel || invalidDefaultModel || invalidExclude) {
             return Data.CODE_INVALID_ARGUMENT.Array;
         }
 
@@ -112,6 +127,23 @@ internal static partial class Core {
 
             bool enabled = root.TryGetProperty("enabled", out JsonElement flag) ? flag.ValueKind == JsonValueKind.True : existing?.Enabled ?? true;
 
+            //none leaves a conversation's title as its first message, and a request that leaves it out keeps the agent's
+            string titleModel = titleModelValue.ValueKind == JsonValueKind.Undefined ? existing?.TitleModel : GetString(root, "titleModel")?.Trim();
+            if (String.IsNullOrEmpty(titleModel)) titleModel = null;
+            if (titleModel?.Length > 256 || titleModel?.Any(Char.IsControl) == true) return Error("Enter a title model of up to 256 characters without control characters");
+
+            //none starts a chat with the model last used, or the first; and a request that leaves either out keeps the agent's
+            string defaultModel = defaultModelValue.ValueKind == JsonValueKind.Undefined ? existing?.DefaultModel : GetString(root, "defaultModel")?.Trim();
+            if (String.IsNullOrEmpty(defaultModel)) defaultModel = null;
+            if (defaultModel?.Length > 256 || defaultModel?.Any(Char.IsControl) == true) return Error("Enter a default model of up to 256 characters without control characters");
+
+            string[] excluded = ExcludedKeywords(excludeValue.ValueKind == JsonValueKind.Undefined ? existing?.Exclude : GetString(root, "exclude"));
+            if (excluded.Length > MAX_EXCLUDED || excluded.Any(keyword => keyword.Length > MAX_EXCLUDED_LENGTH || keyword.Any(Char.IsControl))) {
+                return Error($"Enter up to {MAX_EXCLUDED} keywords to exclude, of up to {MAX_EXCLUDED_LENGTH} characters each, separated by commas");
+            }
+            if (defaultModel is not null && IsExcluded(defaultModel, excluded)) return Error("The default model matches a keyword it excludes");
+            string exclude = excluded.Length == 0 ? null : String.Join(", ", excluded);
+
             if (name.Length == 0 || name.Length > 64 || name.Any(Char.IsControl)) return Error("Enter a name of up to 64 characters without control characters");
             if (key.Length == 0 && existing is null && type != "ollama") return Error("An API key is required");
             if (key.Length > 512 || key.Any(character => character < '!' || character > '~')) return Error("The API key is not valid");
@@ -121,7 +153,7 @@ internal static partial class Core {
 
             try {
                 string secret = key.Length == 0 ? existing?.Secret ?? String.Empty : Convert.ToBase64String(Cryptography.Encrypt(Encoding.UTF8.GetBytes(key), Configuration.DB_KEY, Configuration.DB_KEY_IV));
-                Agent agent = new Agent(existing?.Id ?? Guid.NewGuid().ToString(), type, name, enabled, secret, endpoint);
+                Agent agent = new Agent(existing?.Id ?? Guid.NewGuid().ToString(), type, name, enabled, secret, endpoint, titleModel, defaultModel, exclude);
                 Directory.CreateDirectory(Data.DIR_ARES_AGENTS);
 
                 string path = PathOf(agent.Id);
@@ -160,14 +192,19 @@ internal static partial class Core {
 
     public static Task<byte[]> TestAsync(HttpListenerContext ctx, string origin) => GetModelsAsync(ctx, origin, true);
 
-    public static async Task<byte[]> GetModelsAsync(HttpListenerContext ctx, string origin, bool test = false) {
+    //The models of an agent in its settings, with the ones its chat does not offer, for an agent that is disabled too.
+    public static Task<byte[]> GetAllModelsAsync(HttpListenerContext ctx, string origin) => GetModelsAsync(ctx, origin, all: true);
+
+    //The models a chat offers: the ones the provider lists, but for the ones the agent excludes, with its default when it is one of them.
+    public static async Task<byte[]> GetModelsAsync(HttpListenerContext ctx, string origin, bool test = false, bool all = false) {
         Agent agent;
         lock (mutex) {
             agent = ReadAgent(RequestId(ctx));
         }
 
         if (agent is null) return Data.CODE_NOT_FOUND.Array;
-        if (!test && !agent.Enabled) return Error("The selected agent is disabled. Select an enabled agent.");
+        bool offering = !test && !all; //to a chat
+        if (offering && !agent.Enabled) return Error("The selected agent is disabled. Select an enabled agent.");
 
         string error = null;
         Model[] models = [];
@@ -179,9 +216,14 @@ internal static partial class Core {
             models = await FetchModelsAsync(agent.Type, key, httpClient, timeout.Token, agent.Endpoint);
 
             if (models.Length == 0) error = "The provider returned no available models";
+            if (offering) {
+                string[] excluded = ExcludedKeywords(agent.Exclude);
+                models = models.Where(model => !IsExcluded(model.Id, excluded)).ToArray();
+                if (models.Length == 0) error ??= "Every model of this agent is excluded. Remove keywords from its exclusions in Infrastructure → A.R.E.S.";
+            }
             string selectedModel = ctx.Request.QueryString["model"];
 
-            if (!test && models.Any(model => model.Id == selectedModel)) {
+            if (offering && models.Any(model => model.Id == selectedModel)) {
                 try {
                     reasoning = await FetchReasoningOptionsAsync(agent.Type, key, selectedModel, httpClient, timeout.Token, agent.Endpoint);
                     reasoningLoaded = true;
@@ -226,9 +268,24 @@ internal static partial class Core {
             revision = Revision(agent),
             reasoning,
             reasoningLoaded,
+            defaultModel = models.Any(model => model.Id == agent.DefaultModel) ? agent.DefaultModel : null,
             models = models.Select(model => new { id = model.Id, name = model.Name }).ToArray()
         });
     }
+
+    //Keywords, separated by commas or lines, each once, apart from case, in the order given.
+    internal static string[] ExcludedKeywords(string value) => String.IsNullOrWhiteSpace(value) ? [] :
+        value.Split([',', '\n', '\r'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+
+    //A keyword excludes the models whose id has a word that begins with it, apart from case: mini excludes gpt-5-mini, but not gemini-2.5-pro.
+    //One that begins with a symbol, like -mini or :latest, is found anywhere in the id.
+    internal static bool IsExcluded(string model, string[] keywords) => keywords.Any(keyword => {
+        bool word = Char.IsLetterOrDigit(keyword[0]);
+        for (int index = model.IndexOf(keyword, StringComparison.OrdinalIgnoreCase); index >= 0; index = model.IndexOf(keyword, index + 1, StringComparison.OrdinalIgnoreCase)) {
+            if (!word || index == 0 || !Char.IsLetterOrDigit(model[index - 1])) return true;
+        }
+        return false;
+    });
 
     public static async Task<byte[]> ChatAsync(HttpListenerContext ctx) {
         using JsonDocument doc = ReadJsonBody(ctx, MAX_CHAT_REQUEST);
@@ -280,6 +337,10 @@ internal static partial class Core {
             return Error("The agent settings changed. Reopen A.R.E.S. and confirm your selection.");
         }
 
+        if (IsExcluded(model, ExcludedKeywords(agent.Exclude))) {
+            return Error("This agent excludes the selected model. Choose another model.");
+        }
+
         if (root.TryGetProperty("autonomous", out JsonElement autonomousValue) && autonomousValue.ValueKind is not (JsonValueKind.True or JsonValueKind.False or JsonValueKind.Null)) return Data.CODE_INVALID_ARGUMENT.Array;
         bool autonomous = autonomousValue.ValueKind == JsonValueKind.True;
 
@@ -327,10 +388,13 @@ internal static partial class Core {
         bool connected = true;
         bool refreshOptions = false;
 
+        //One event at a time: a conversation's title comes from its own task, while the response goes on.
+        SemaphoreSlim sending = new SemaphoreSlim(1, 1);
         async Task SendEvent(object value, CancellationToken token = default) {
-            if (!connected) return;
+            await sending.WaitAsync(token);
 
             try {
+                if (!connected) return;
                 await WriteChatEventAsync(ctx, value, token);
             }
             catch (HttpListenerException) {
@@ -341,6 +405,22 @@ internal static partial class Core {
             }
             catch (ObjectDisposedException) {
                 connected = false;
+            }
+            finally {
+                sending.Release();
+            }
+        }
+
+        Task titling = Task.CompletedTask;
+        async Task TitleAsync() {
+            try {
+                string title = await SummarizeTitleAsync(agent, owner, text, turn.Deletion.Token);
+                if (title is not null && history.Summarize(turn, title)) {
+                    await SendEvent(new { type = "title", conversationId = turn.Conversation.Id, title });
+                }
+            }
+            catch (Exception ex) {
+                Logger.Error(ex);
             }
         }
 
@@ -422,6 +502,10 @@ internal static partial class Core {
                 throw new InvalidOperationException("The agent settings or your access changed. Reopen A.R.E.S.");
             }
 
+            if (turn.Conversation.Revision == 0 && agent.TitleModel is not null && !String.IsNullOrWhiteSpace(text)) {
+                titling = Task.Run(TitleAsync);
+            }
+
             await FetchReplyAsync(agent.Type, ReadKey(agent), model, messages, httpClient, generation, agent.Endpoint, async delta => {
                 history.Append(turn, delta);
                 await SendEvent(new { type = "delta", text = delta }, generation);
@@ -478,11 +562,20 @@ internal static partial class Core {
         //the windows it worked in are no longer controlled by it
         ReleaseControl(ctx);
 
+        //A title on its way is saved with the response, and comes before its end. One that takes longer is saved when it comes, for the
+        //history to show. A stopped response does not wait for it.
+        if (!titling.IsCompleted && !generation.IsCancellationRequested) {
+            try {
+                await titling.WaitAsync(TITLE_WAIT);
+            }
+            catch (TimeoutException) { }
+        }
+
         Conversation saved = null;
         try {
             saved = history.Complete(turn, reply.ToString(), complete ? "completed" : "interrupted", agent.Id, agent.Name, agent.Type, model, reasoning, error);
-            complete = saved.Messages[^1].Status == "completed";
-            if (!complete) error = saved.Messages[^1].Error;
+            complete = saved?.Messages[^1].Status == "completed";
+            if (!complete) error = saved is null ? "This conversation was deleted." : saved.Messages[^1].Error;
         }
         catch (Exception ex) {
             Logger.Error(ex);
@@ -499,6 +592,11 @@ internal static partial class Core {
         else {
             await SendEvent(new { type = "error", error, conversationId = saved?.Id ?? turn.Conversation.Id, conversationRevision = saved?.Revision ?? turn.Conversation.Revision, historySaved = saved is not null, refreshOptions });
         }
+
+        //nothing comes after the end, such as a title that came late
+        await sending.WaitAsync();
+        connected = false;
+        sending.Release();
 
         return null;
     }
@@ -539,7 +637,8 @@ internal static partial class Core {
     //Chat Completions refuses function tools with a reasoning level for its newer models.
     private static bool IsOpenAiCompatible(string type) => type is "xai" or "google";
 
-    internal static async Task<string> FetchReplyAsync(string type, string key, string model, Message[] messages, HttpClient client, CancellationToken token = default, string endpoint = null, Func<string, Task> onText = null, string reasoning = null, Func<string, Task> onReasoning = null, HttpListenerContext ctx = null, Func<ToolResult, Task> onTool = null, string[] usedTools = null, Func<ToolApproval[], Task<bool?[]>> approve = null, string persona = null, Frame[] frames = null, bool vision = true, Func<object, Task> notify = null, Func<object, Task<bool>> keepGoing = null, bool thousandths = false, Func<TokenUsage, Task> onUsage = null) {
+    //title is a request for a conversation's title, which the debug log shows apart.
+    internal static async Task<string> FetchReplyAsync(string type, string key, string model, Message[] messages, HttpClient client, CancellationToken token = default, string endpoint = null, Func<string, Task> onText = null, string reasoning = null, Func<string, Task> onReasoning = null, HttpListenerContext ctx = null, Func<ToolResult, Task> onTool = null, string[] usedTools = null, Func<ToolApproval[], Task<bool?[]>> approve = null, string persona = null, Frame[] frames = null, bool vision = true, Func<object, Task> notify = null, Func<object, Task<bool>> keepGoing = null, bool thousandths = false, Func<TokenUsage, Task> onUsage = null, bool title = false) {
         string address = type switch {
             "openai"    => "https://api.openai.com/v1/responses",
             "xai"       => "https://api.x.ai/v1/chat/completions",
@@ -548,6 +647,8 @@ internal static partial class Core {
             "ollama"    => OllamaAddress(endpoint, "/api/chat"),
             _ => throw new ArgumentException("Unsupported agent provider", nameof(type))
         };
+
+        if (ctx is not null) stops.AddOrUpdate(ctx, new StrongBox<CancellationToken>(token));
 
         //Tool rounds append to requestMessages, the payload holds a reference to the same list.
         List<object> requestMessages = new List<object>();
@@ -660,7 +761,7 @@ internal static partial class Core {
             string requestBody = JsonSerializer.Serialize(payload, jsonOptions);
             request.Content = new StringContent(requestBody, Encoding.UTF8, "application/json");
 #if DEBUG
-            LogProviderChatJson(requestBody, false);
+            LogProviderChatJson(requestBody, false, title);
 #endif
 
             using HttpResponseMessage response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, token);
@@ -686,7 +787,7 @@ internal static partial class Core {
                     if (root.ValueKind != JsonValueKind.Object) throw new JsonException("Invalid provider response");
                     if (IsProviderError(root)) throw new InvalidOperationException(ReadProviderError(type, null, root, key));
 #if DEBUG
-                    LogProviderChatJson(responseBody, true);
+                    LogProviderChatJson(responseBody, true, title);
 #endif
                     usage.Read(root);
                     reply = ParseProviderReply(type, root);

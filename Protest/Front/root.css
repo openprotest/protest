@@ -145,8 +145,8 @@ div, svg {
 }
 
 ::selection {
-	color: var(--clr-light);
-	background: var(--clr-dark);
+	color: var(--clr-dark);
+	background: var(--clr-select);
 }
 
 .focusable-element {
