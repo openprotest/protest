@@ -1730,7 +1730,9 @@ class Ares extends Window {
 		this.historySearch.className = "ares-history-search";
 		this.historySearch.placeholder = "Search";
 		this.historySearch.setAttribute("aria-label", "Search conversations");
-		
+
+		this.findConversationButton.onmousedown = event=> event.preventDefault();
+
 		this.historySearch.oninput = ()=> {
 			clearTimeout(this.historySearchTimer);
 			this.historySearchTimer = setTimeout(()=> this.SearchHistory(), 300);
@@ -2144,7 +2146,6 @@ class Ares extends Window {
 		return box;
 	}
 
-	//A suggestion takes the message box's place, and is sent, or left with the caret at its end
 	UseStarter(starter) {
 		if (this.isClosed || !this.canUse) return;
 
