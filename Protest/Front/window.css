@@ -461,7 +461,7 @@
 
 .win-drop-area.win-drop-area-visible {
 	visibility: visible;
-	opacity: 1;
+	opacity: .95;
 	transform: none;
 }
 

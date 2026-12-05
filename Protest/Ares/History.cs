@@ -340,8 +340,9 @@ internal static partial class Core {
                 if (conversation is null) {
                     if (revision != 0 || (id is not null && !Guid.TryParse(id, out _))) throw new InvalidOperationException("Conversation not found");
                     long now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
-                    string title = ConversationTitle(text);
+                    string title = ConversationTitle(WithoutFiles(text));
                     if (title.Length == 0 && screenshots > 0) title = ImageCount(screenshots);
+                    if (title.Length == 0) title = ConversationTitle(String.Join(", ", FileNames(text)));
                     conversation = new Conversation(1, id is null ? Guid.NewGuid().ToString() : Guid.Parse(id).ToString(), owner, title, now, now, 0, []);
                 }
                 else if (conversation.Revision != revision) {

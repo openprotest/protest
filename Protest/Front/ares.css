@@ -303,6 +303,14 @@
 
 .ares-stop[hidden] { display: none; }
 
+.win-drop-area.ares-drop-area {
+	z-index: 7;
+	inset: auto calc(min(64px, 10%) - 20px);
+	box-sizing: border-box;
+	padding: 0 12px;
+	text-align: center;
+}
+
 .ares-box > .ares-starters {
 	display: flex;
 	flex-direction: column;
@@ -501,7 +509,7 @@
 	-webkit-user-select: text; user-select: text;
 }
 
-.ares-box .ares-reasoning > summary {
+.ares-box :is(.ares-reasoning, .ares-tool-attributes, .ares-file) > summary {
 	display: flex;
 	align-items: center;
 	gap: 6px;
@@ -510,11 +518,11 @@
 	-webkit-user-select: none; user-select: none;
 }
 
-.ares-box .ares-reasoning > summary::-webkit-details-marker {
+.ares-box :is(.ares-reasoning, .ares-tool-attributes, .ares-file) > summary::-webkit-details-marker {
 	display: none;
 }
 
-.ares-box .ares-reasoning > summary::before {
+.ares-box :is(.ares-reasoning, .ares-tool-attributes, .ares-file) > summary::before {
 	content: "";
 	flex: none;
 	width: 10px;
@@ -525,7 +533,7 @@
 	transition: transform .2s;
 }
 
-.ares-box .ares-reasoning[open] > summary::before {
+.ares-box :is(.ares-reasoning, .ares-tool-attributes, .ares-file)[open] > summary::before {
 	transform: none;
 }
 
@@ -759,11 +767,6 @@
 	min-width: 0;
 }
 
-.ares-box .ares-tool-attributes > summary {
-	cursor: pointer;
-	user-select: none;
-}
-
 .ares-box .ares-tool-attribute-list {
 	display: grid;
 	grid-template-columns: minmax(0, auto) minmax(5em, 1fr) auto;
@@ -771,7 +774,7 @@
 	align-items: center;
 	column-gap: 8px;
 	row-gap: 2px;
-	margin: 4px 0 0 18px;
+	margin: 4px 0 0 16px;
 }
 
 .ares-box .ares-tool-entry {
@@ -1625,6 +1628,7 @@
 
 .ares-screenshot::before { mask-image: url(mono/screenrecord.svg); }
 .ares-mic::before { mask-image: url(mono/mic.svg); }
+.ares-attach-file::before { mask-image: url(mono/paperclip.svg); }
 .ares-connections::before { mask-image: url(mono/connect.svg); }
 
 .ares-connections[aria-expanded="true"] {
@@ -1663,7 +1667,7 @@
 
 .ares-box .ares-image-note {
 	display: flex;
-	color: color-mix(in srgb, var(--clr-contrast) 80%, transparent);
+	color: color-mix(in srgb, currentColor 80%, transparent);
 	font-size: small;
 	justify-content: flex-end;
 	align-items: center;
@@ -1917,6 +1921,45 @@
 	outline: 2px solid var(--clr-accent);
 	outline-offset: 1px;
 }
+
+.ares-attached-file .ares-tool-title {
+	flex: 0 1 auto;
+	min-width: 0;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+}
+
+.ares-attached-file .ares-tool-target { flex: none; }
+.ares-attached-file .ares-attachment-remove { margin-left: auto; }
+
+.ares-markdown .ares-file {
+	max-width: 100%;
+	margin: 0 0 .75em;
+	border-radius: 6px;
+	background-color: rgb(0,0,0,.15);
+}
+
+.ares-markdown .ares-file:last-child { margin-bottom: 0; }
+
+.ares-markdown .ares-file > summary { padding: 6px 10px; }
+
+.ares-markdown .ares-file-name {
+	min-width: 0;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+	font-weight: 600;
+}
+
+.ares-markdown .ares-file-size {
+	flex: none;
+	font-size: small;
+	opacity: .8;
+}
+
+.ares-markdown .ares-file .ares-code-block { margin: 0; }
+.ares-markdown .ares-file pre { max-height: 360px; overflow: auto; background: none; }
 
 .ares-settings-panel select {
 	font-weight: 600;

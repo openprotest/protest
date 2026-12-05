@@ -331,16 +331,23 @@ internal static partial class Core {
             return frameError.Length == 0 ? Data.CODE_INVALID_ARGUMENT.Array : Error(frameError);
         }
 
+        if (ReadFiles(root, out AttachedFile[] files) is string fileError) {
+            return fileError.Length == 0 ? Data.CODE_INVALID_ARGUMENT.Array : Error(fileError);
+        }
+
         if (ReadConnections(root, out AttachedConnection[] connections) is not null) return Data.CODE_INVALID_ARGUMENT.Array;
 
         //Older clients may start a new conversation with one user message, never supply saved history.
         if (text is null && ReadMessages(root) is Message[] legacy && legacy.Length == 1) text = legacy[0].Content;
 
-        //a message can be its images alone, without text
-        if (frames.Length > 0 && String.IsNullOrWhiteSpace(text)) text = String.Empty;
-        if (String.IsNullOrWhiteSpace(model) || model.Length > 256 || model.Any(Char.IsControl) || (String.IsNullOrWhiteSpace(text) && frames.Length == 0) || text.Length > MAX_TEXT_LENGTH) {
+        //a message can be its images or its files alone, without text
+        if ((frames.Length > 0 || files.Length > 0) && String.IsNullOrWhiteSpace(text)) text = String.Empty;
+        if (String.IsNullOrWhiteSpace(model) || model.Length > 256 || model.Any(Char.IsControl) || (String.IsNullOrWhiteSpace(text) && frames.Length == 0 && files.Length == 0) || text.Length > MAX_TEXT_LENGTH) {
             return Error("Enter a text message of up to 8192 characters.");
         }
+
+        //the files go in the message, which keeps them for the rest of the conversation
+        text = WithFiles(text, files);
 
         string owner = Auth.GetPrincipal(ctx);
         if (owner is null) return Data.CODE_NOT_FOUND.Array;
@@ -405,7 +412,9 @@ internal static partial class Core {
 
         if (JsonSerializer.SerializeToUtf8Bytes(messages, jsonOptions).Length > MAX_CHAT_PAYLOAD) {
             history.Release(turn);
-            return Error("This conversation is too long. Start a new conversation.");
+            return Error(files.Length > 0
+                ? "The attached files are too long for this conversation. Attach shorter files, or start a new conversation."
+                : "This conversation is too long. Start a new conversation.");
         }
 
         ctx.Response.ContentType = "application/x-ndjson; charset=utf-8";
@@ -446,7 +455,7 @@ internal static partial class Core {
         Task titling = Task.CompletedTask;
         async Task TitleAsync() {
             try {
-                string title = await SummarizeTitleAsync(agent, owner, text, turn.Deletion.Token);
+                string title = await SummarizeTitleAsync(agent, owner, TitleText(text), turn.Deletion.Token);
                 if (title is not null && history.Summarize(turn, title)) {
                     await SendEvent(new { type = "title", conversationId = turn.Conversation.Id, title });
                 }
@@ -783,9 +792,10 @@ internal static partial class Core {
         bool stopped = false;
 
         //What brought outside content into this response, which anyone could have written to steer the model: the images the user attached,
-        //then the tools of earlier rounds that read some. The calls of a round are chosen before any of them ran, so only the rounds before
+        //the files of the conversation, then the tools of earlier rounds that read some. The calls of a round are chosen before any of them ran, so only the rounds before
         //it count. Earlier responses reach the model only as the text it wrote, which the user read.
         List<string> exposure = frames is { Length: > 0 } ? ["the attached images"] : [];
+        if (messages.Any(message => message.Role == "user" && HasFiles(message.Content))) exposure.Add("the attached files");
 
         //Separate the text of consecutive tool rounds, so it does not run together.
         bool separate = false;

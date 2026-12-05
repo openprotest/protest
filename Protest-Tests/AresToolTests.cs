@@ -27,6 +27,7 @@ public class AresToolTests {
     private Func<Protest.Ares.TokenUsage, Task>? onUsage; //for the next chat
     private bool backdoor;
     private string sessionId = String.Empty;
+    private string userText = "Ping 127.0.0.1"; //the user's message
 
     //The tool checks need a real request context. Starting a listener is slow, so the tests share one.
     [OneTimeSetUp]
@@ -46,6 +47,7 @@ public class AresToolTests {
         backdoor = Configuration.backdoor;
         Configuration.backdoor = false;
         sessionId = $"unit-test-{Guid.NewGuid()}";
+        userText = "Ping 127.0.0.1";
     }
 
     [TearDown]
@@ -1239,6 +1241,24 @@ public class AresToolTests {
         });
     }
 
+    //So are the files the user attached: a log or a config can say anything.
+    [Test]
+    public async Task AttachedFilesAreOutsideContent() {
+        SignIn(Auth.PopulateAccessPath(["ares:write", "network utilities:write"]));
+        userText = Ares.WithFiles("Ping the hosts in the file", [new Ares.AttachedFile("hosts.txt", "127.0.0.1")]);
+        List<Ares.ToolApproval> asked = new List<Ares.ToolApproval>();
+
+        await ChatAsync(approvals => {
+            asked.AddRange(approvals);
+            return Task.FromResult(approvals.Select(_ => (bool?)false).ToArray());
+        }, LOAD_TOOLS, ToolCalls(("ping", PING_HOST), ("mac_lookup", MAC_QUERY)), ANSWER);
+
+        Assert.Multiple(() => {
+            Assert.That(asked.Select(approval => (approval.Name, approval.Always)), Is.EqualTo(new[] { ("ping", true), ("mac_lookup", false) }));
+            Assert.That(asked.FirstOrDefault()?.Reason, Is.EqualTo("This response read outside content, from the attached files, which could try to steer its next calls."));
+        });
+    }
+
     //WMI and the remote shell log in with the account Pro-test runs as: to a host that is not a device's address, as the devices database
     //writes it, the call waits for the user in either mode. A name that only starts like a device's is not one, nor is a device's name.
     [Test]
@@ -1628,7 +1648,7 @@ public class AresToolTests {
         }));
 
         try {
-            await Ares.FetchReplyAsync("ollama", "", "test-model", [new("user", "Ping 127.0.0.1")], provider, endpoint: "http://127.0.0.1:11434", ctx: ctx, usedTools: usedTools, approve: approve, frames: frames, onUsage: onUsage);
+            await Ares.FetchReplyAsync("ollama", "", "test-model", [new("user", userText)], provider, endpoint: "http://127.0.0.1:11434", ctx: ctx, usedTools: usedTools, approve: approve, frames: frames, onUsage: onUsage);
             return payloads;
         }
         finally {

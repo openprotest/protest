@@ -6,6 +6,8 @@ class Ares extends Window {
 
 	static MAX_IMAGES       = 3;
 	static MAX_CONNECTIONS  = 4;                //connected windows attached to a message, as the server takes them
+	static MAX_FILES        = 4;                //text files attached to a message, as the server takes them
+	static MAX_FILE_LENGTH  = 128 * 1024;       //characters of each
 	static MAX_TITLE_LENGTH = 80;               //of a conversation's title, as the server keeps it
 	static IMAGE_EDGE       = 1600;             //pixels on the longer side, enough to read a screen
 	static IMAGE_QUALITY    = .85;
@@ -62,6 +64,7 @@ class Ares extends Window {
 		this.screenStream = null;
 		this.screenCountdown = false;
 		this.attachments = [];       //the connected windows attached to the message: {key, connection, card}
+		this.files = [];             //the text files attached to the message: {name, text, card}
 		this.attachmentsTimer = null;
 
 		Window.AddCssDependencies("ares.css");
@@ -176,7 +179,7 @@ class Ares extends Window {
 		this.attachmentsBox = document.createElement("div");
 		this.attachmentsBox.className = "ares-attachments";
 		this.attachmentsBox.setAttribute("role", "group");
-		this.attachmentsBox.setAttribute("aria-label", "Attached connections");
+		this.attachmentsBox.setAttribute("aria-label", "Attachments");
 		this.attachmentsBox.hidden = true;
 		this.chatPane.appendChild(this.attachmentsBox);
 
@@ -210,17 +213,29 @@ class Ares extends Window {
 		this.input.onkeydown = event=> this.Input_onkeydown(event);
 
 		//pasted or dropped html can carry an <img> to any url, loaded with the session the moment it lands in the message:
-		//only plain text and image files get in, the images as base64, like the team chat
+		//only plain text and files get in, the images as base64, like the team chat
 		this.input.onpaste = event=> {
 			event.preventDefault();
 			this.InsertTransfer(event.clipboardData);
 		};
 
-		this.input.ondrop = event=> {
-			event.preventDefault();
-			this.input.focus({preventScroll:true});
-			this.InsertTransfer(event.dataTransfer);
-		};
+		//dropped on the message, like in SFTP: the overlay goes beside it, out of the editable text
+		const drop = this.AddDropTarget(this.input, {
+			accept : [Window.DRAG_FILES, "text/plain"],
+			text   : "Drop files here to attach...",
+			onEnter: format=> {
+				if (format !== Window.DRAG_FILES) drop.overlay.textContent = "Drop text here to add it to the message...";
+			},
+			onDrop : (format, data, event)=> this.Input_ondrop(event)
+		});
+		this.dropArea = drop.overlay;
+		this.dropArea.classList.add("ares-drop-area");
+		this.input.after(this.dropArea);
+	}
+
+	Input_ondrop(event) {
+		this.input.focus({preventScroll:true});
+		this.InsertTransfer(event.dataTransfer);
 	}
 
 	InitializeSettings() {
@@ -308,6 +323,23 @@ class Ares extends Window {
 		this.micButton.className = "ares-composer-icon ares-mic";
 		this.micButton.onclick = ()=> this.IsListening() ? this.StopDictation() : this.StartDictation();
 
+		this.fileButton = doc.createElement("button");
+		this.fileButton.type = "button";
+		this.fileButton.className = "ares-composer-icon ares-attach-file";
+		this.fileButton.title = "Attach files";
+		this.fileButton.setAttribute("aria-label", "Attach files to the message");
+
+		this.filePicker = doc.createElement("input");
+		this.filePicker.type = "file";
+		this.filePicker.multiple = true;
+		this.filePicker.hidden = true;
+		this.filePicker.onchange = ()=> {
+			const files = [...this.filePicker.files];
+			this.filePicker.value = "";
+			this.InsertFiles(files);
+		};
+		this.fileButton.onclick = ()=> this.filePicker.click();
+
 		this.connectionsButton = doc.createElement("button");
 		this.connectionsButton.type = "button";
 		this.connectionsButton.className = "ares-composer-icon ares-connections";
@@ -344,7 +376,7 @@ class Ares extends Window {
 		this.screenVideo.playsInline = true;
 		this.screenVideo.setAttribute("aria-hidden", "true");
 
-		this.settingsMenu.append(this.micButton, this.connectionsButton, this.shareButton, this.screenshotButton, this.screenVideo, this.modeButton, this.settingsSummary, this.settingsPanel, this.connectionsMenu);
+		this.settingsMenu.append(this.micButton, this.fileButton, this.filePicker, this.connectionsButton, this.shareButton, this.screenshotButton, this.screenVideo, this.modeButton, this.settingsSummary, this.settingsPanel, this.connectionsMenu);
 		this.UpdateShareControls();
 		this.UpdateMicButton();
 		this.chatPane.appendChild(this.settingsMenu);
@@ -572,21 +604,23 @@ class Ares extends Window {
 		if (index < 0) return;
 
 		this.attachments.splice(index, 1)[0].card.remove();
-		this.attachmentsBox.hidden = this.attachments.length === 0;
+		this.attachmentsBox.hidden = this.attachments.length + this.files.length === 0;
 		this.WatchAttachments();
 		this.LayoutComposer();
 		this.input.focus({preventScroll:true});
 	}
 
-	//Each conversation keeps its own attachments, like its draft, and an empty list clears them. The windows of a conversation the user comes back to
+	//Each conversation keeps its own attachments, like its draft, and empty lists clear them. The windows of a conversation the user comes back to
 	//may have disconnected since, which their cards say.
-	SetAttachments(connections) {
-		if (!connections.length && !this.attachments.length) return;
+	SetAttachments(connections, files = []) {
+		if (!connections.length && !files.length && !this.attachments.length && !this.files.length) return;
 
 		this.attachments = [];
+		this.files = [];
 		this.attachmentsBox.replaceChildren();
 		this.attachmentsBox.hidden = true;
 		for (const connection of connections) this.AddAttachment(connection);
+		for (const file of files) this.AddFile(file.name, file.text);
 
 		this.WatchAttachments();
 		this.CheckAttachments();
@@ -700,8 +734,9 @@ class Ares extends Window {
 		}
 	}
 
-	//the connections and share buttons, and the screenshot one beside them while sharing
+	//the files, connections and share buttons, and the screenshot one beside them while sharing
 	UpdateShareControls() {
+		this.fileButton.disabled = !this.canUse;
 		this.connectionsButton.disabled = !this.canUse;
 		if (!this.canUse) this.SetConnectionsOpen(false);
 
@@ -796,8 +831,7 @@ class Ares extends Window {
 		const Recognition = Ares.GetSpeechRecognition();
 		if (this.isClosed || !this.canUse || this.IsListening() || !Recognition) return;
 
-		this.StopDictation(true);
-		if (Ares.dictationOwner !== this) Ares.dictationOwner?.StopDictation(true);
+		Ares.dictationOwner?.StopDictation(true);
 		Ares.speechOwner?.StopSpeech(); //or it types what it reads
 
 		const recognition = new Recognition();
@@ -1037,20 +1071,26 @@ class Ares extends Window {
 		return false;
 	}
 
-	//text as plain text, and image files as base64 images in the message
-	async InsertTransfer(data) {
+	//text as plain text, or else its files
+	InsertTransfer(data) {
 		if (!data) return;
 
-		const files = [...data.files].filter(file=> file.type.startsWith("image/"));
-		if (!files.length) {
-			const text = data.getData("text/plain");
-			if (text) this.input.ownerDocument.execCommand("insertText", false, text);
+		if (data.files.length) {
+			this.InsertFiles([...data.files]);
 			return;
 		}
 
-		if (!this.canUse) return;
+		const text = data.getData("text/plain");
+		if (text) this.input.ownerDocument.execCommand("insertText", false, text);
+	}
 
-		for (const file of files) {
+	//image files as base64 images in the message, and the rest attached as text files
+	async InsertFiles(files) {
+		if (!this.canUse || !files.length) return;
+
+		await this.AttachFiles(files.filter(file=> !file.type.startsWith("image/")));
+
+		for (const file of files.filter(file=> file.type.startsWith("image/"))) {
 			if (!this.HasRoomForImage()) return;
 
 			if (file.size > Ares.MAX_IMAGE_FILE) {
@@ -1076,6 +1116,168 @@ class Ares extends Window {
 			if (this.isClosed) return;
 			this.InsertImage(image);
 		}
+	}
+
+	//text files as cards above the message, sent with it, where the server puts each in a code block
+	async AttachFiles(files) {
+		for (const file of files) {
+			if (this.files.length >= Ares.MAX_FILES) {
+				this.ConfirmBox(`A message can have up to ${Ares.MAX_FILES} files.`, true, "mono/file.svg");
+				break;
+			}
+
+			const tooLong = `${file.name} is too long. A file can have up to ${(Ares.MAX_FILE_LENGTH / 1024).toLocaleString()}K characters.`;
+			if (file.size > Ares.MAX_FILE_LENGTH * 4) { //each character is at most 4 bytes in UTF-8
+				this.ConfirmBox(tooLong, true, "mono/file.svg");
+				continue;
+			}
+
+			const text = await file.text().catch(()=> null);
+			if (this.isClosed) return;
+
+			if (text === null) {
+				this.ConfirmBox(`Unable to read ${file.name}.`, true, "mono/file.svg");
+				continue;
+			}
+
+			//a binary file, or text in another encoding than UTF-8
+			if (text.includes("\0") || text.includes("\uFFFD")) {
+				this.ConfirmBox(`${file.name} is not a text file, or is not in UTF-8.`, true, "mono/file.svg");
+				continue;
+			}
+
+			const normalized = text.replace(/^\uFEFF/, "").replace(/\r\n?/g, "\n");
+			if (normalized.length > Ares.MAX_FILE_LENGTH) {
+				this.ConfirmBox(tooLong, true, "mono/file.svg");
+				continue;
+			}
+
+			//another drop may have filled the message, or attached the same file, while this one was read
+			if (this.files.length >= Ares.MAX_FILES) break;
+			if (this.files.some(attached=> attached.name === file.name && attached.text === normalized)) continue;
+			this.AddFile(file.name, normalized);
+		}
+
+		this.LayoutComposer();
+	}
+
+	AddFile(name, text) {
+		const doc = this.input.ownerDocument;
+		const file = {name, text, card:Ares.CreateFileCard(doc, name, text)};
+
+		const remove = doc.createElement("button");
+		remove.type = "button";
+		remove.className = "ares-attachment-remove";
+		remove.title = "Remove";
+		remove.setAttribute("aria-label", `Remove ${name}`);
+		remove.onclick = ()=> this.DetachFile(file);
+		file.card.querySelector(".ares-tool-header").appendChild(remove);
+
+		this.files.push(file);
+		this.attachmentsBox.appendChild(file.card);
+		this.attachmentsBox.hidden = false;
+	}
+
+	DetachFile(file) {
+		const index = this.files.indexOf(file);
+		if (index < 0) return;
+
+		this.files.splice(index, 1);
+		file.card.remove();
+		this.attachmentsBox.hidden = this.attachments.length + this.files.length === 0;
+		this.LayoutComposer();
+		this.input.focus({preventScroll:true});
+	}
+
+	//an attached text file, as a card like a connection's: its name, lines and size
+	static CreateFileCard(doc, name, text) {
+		const card = doc.createElement("div");
+		card.className = "ares-tool ares-attached-file";
+
+		const header = doc.createElement("div");
+		header.className = "ares-tool-header";
+
+		const icon = doc.createElement("span");
+		icon.className = "ares-tool-icon";
+		icon.style.maskImage = "url(mono/file.svg)";
+
+		const title = doc.createElement("span");
+		title.className = "ares-tool-title";
+		title.textContent = name;
+		title.title = name;
+
+		const size = doc.createElement("span");
+		size.className = "ares-tool-target";
+		size.textContent = Ares.DescribeFile(text);
+
+		header.append(icon, title, size);
+		card.appendChild(header);
+		return card;
+	}
+
+	//its lines and size as its message keeps it, without the line breaks at its end
+	static DescribeFile(text) {
+		text = text.replace(/\n+$/, "");
+		const lines = text.length === 0 ? 0 : text.split("\n").length;
+		return `${lines.toLocaleString()} ${lines === 1 ? "line" : "lines"}, ${UI.SizeToString(new TextEncoder().encode(text).length)}`;
+	}
+
+	//A message as the server keeps it: its text, then each file in a code block labeled file and its name, with a fence longer than
+	//any run of backticks in the file. The server writes the message it saves, this one is shown until then.
+	static WithFiles(text, files) {
+		const blocks = files.map(file=> {
+			const longest = (file.text.match(/`+/g) ?? []).reduce((max, run)=> Math.max(max, run.length), 0);
+			const fence = "`".repeat(Math.max(3, longest + 1));
+			return `${fence}file ${file.name.trim().replaceAll("`", "'")}\n${file.text.replace(/\n+$/, "")}\n${fence}`;
+		});
+		return [text, ...blocks].filter(part=> part.length > 0).join("\n\n");
+	}
+
+	static FILE_BLOCK = /^(`{3,})file ([^`\n]+)\n([\s\S]*?)\n\1$/gm;
+
+	//a message's text and its files, taken out of it
+	static SplitFiles(text) {
+		const files = [];
+		const rest = text.replace(Ares.FILE_BLOCK, (block, fence, name, content)=> {
+			files.push({name, text:content});
+			return "";
+		});
+		return {text:files.length ? rest.trim() : text, files};
+	}
+
+	//a message the user sent: its text, then its files, collapsed to their names
+	static RenderUserMessage(element, text) {
+		const message = Ares.SplitFiles(text);
+		Ares.RenderMarkdown(element, message.text);
+
+		for (const file of message.files) {
+			element.appendChild(Ares.CreateFileBlock(element.ownerDocument, file));
+		}
+	}
+
+	static CreateFileBlock(doc, file) {
+		const details = doc.createElement("details");
+		details.className = "ares-file";
+
+		const summary = doc.createElement("summary");
+		const name = doc.createElement("span");
+		name.className = "ares-file-name";
+		name.textContent = file.name;
+		name.title = file.name;
+
+		const size = doc.createElement("span");
+		size.className = "ares-file-size";
+		size.textContent = Ares.DescribeFile(file.text);
+		summary.append(name, size);
+
+		const pre = doc.createElement("pre");
+		const code = doc.createElement("code");
+		code.textContent = file.text;
+		pre.appendChild(code);
+
+		details.append(summary, pre);
+		Ares.AddCodeCopyButtons(details);
+		return details;
 	}
 
 	//an image into the message, at the caret when it is there, ready to be sent with it
@@ -1243,6 +1445,10 @@ class Ares extends Window {
 		const counter = this.tokenCounter.hidden ? 0 : this.tokenCounter.offsetHeight + 4;
 		this.tokenCounter.style.bottom = `${height + this.input.offsetHeight + 20 + attached}px`;
 		this.chatBox.style.bottom = `${height + this.input.offsetHeight + 24 + attached + counter}px`;
+
+		//the drop area reaches 20px past each side of the message
+		this.dropArea.style.bottom = `${height - 4}px`;
+		this.dropArea.style.height = `${this.input.offsetHeight + 40}px`;
 	}
 
 	ConnectionKey() {
@@ -1824,14 +2030,14 @@ class Ares extends Window {
 
 	SaveConversationView() {
 		this.conversationViews.set(this.args.conversationId ?? null, {
-			draft:this.input.innerHTML, connections:this.attachments.map(attachment=> attachment.connection), scroll:this.chatBox.scrollTop, follow:this.IsScrolledToBottom()
+			draft:this.input.innerHTML, connections:this.attachments.map(attachment=> attachment.connection), files:this.files.map(({name, text})=> ({name, text})), scroll:this.chatBox.scrollTop, follow:this.IsScrolledToBottom()
 		});
 	}
 
 	RestoreConversationView(id) {
 		const view = this.conversationViews.get(id);
 		this.input.innerHTML = view?.draft ?? "";
-		this.SetAttachments(view?.connections ?? []);
+		this.SetAttachments(view?.connections ?? [], view?.files ?? []);
 		this.chatBox.scrollTop = !view || view.follow ? this.chatBox.scrollHeight : view.scroll;
 	}
 
@@ -2614,7 +2820,7 @@ class Ares extends Window {
 		this.input.textContent = "";
 	}
 
-	async Send() {
+	async Send(confirmed = false) {
 		if (this.isClosed || !this.canUse || !this.connection || this.settingsBusy || this.historyLoading || this.IsThinking()) return;
 
 		if (this.historyNeedsReload) {
@@ -2622,12 +2828,10 @@ class Ares extends Window {
 			return;
 		}
 
-		//what it heard goes with the message, and what it hears next does not go in the next one
-		this.StopDictation(true);
+		const files = this.files.map(({name, text})=> ({name, text}));
+		if (this.input.innerHTML.length === 0 && !files.length) return;
 
-		if (this.input.innerHTML.length === 0) return;
-
-		if (this.input.innerHTML === "<br>") {
+		if (this.input.innerHTML === "<br>" && !files.length) {
 			this.ClearInput();
 			return;
 		}
@@ -2646,16 +2850,28 @@ class Ares extends Window {
 			return;
 		}
 
-		//a message of images alone says so
+		//a message of images alone says so, one of files alone is its files
 		if (text.trim().length === 0) {
-			if (!images.length) return;
-			text = Ares.AttachedImagesText(images.length);
+			if (!images.length && !files.length) return;
+			text = images.length ? Ares.AttachedImagesText(images.length) : "";
 		}
 
 		if (!this.CheckAttachments()) {
 			this.ConfirmBox("An attached window is no longer connected. Reconnect it, or remove its card.", true, "mono/connect.svg");
 			return;
 		}
+
+		//files that would overflow the model's context window, which drops the start of the conversation to fit, or refuses it
+		const fileTokens = Math.ceil(files.reduce((sum, file)=> sum + file.text.length, 0) / 4);
+		const contextSize = this.connection.context ?? 0;
+		if (!confirmed && fileTokens > 0 && contextSize > 0 && (this.savedContext ?? 0) + fileTokens > contextSize) {
+			this.ConfirmBox(`The attached files take about ${Ares.FormatTokens(fileTokens)} tokens, more than the model's context window of ${Ares.FormatTokens(contextSize)} has room for. Send them anyway?`, false, "mono/file.svg")
+				?.addEventListener("click", ()=> this.Send(true));
+			return;
+		}
+
+		//what it heard goes with the message, and what it hears next does not go in the next one
+		this.StopDictation(true);
 
 		const attached = this.attachments.map(({connection})=> ({tool:connection.tool, kind:connection.kind ?? undefined, target:connection.target || undefined}));
 
@@ -2674,11 +2890,12 @@ class Ares extends Window {
 		this.UpdateHistoryControls();
 		this.chatBox.setAttribute("aria-busy", "true");
 
-		const messages = [...this.messages, {role:"user", content:text}];
+		const shown = Ares.WithFiles(text, files);
+		const messages = [...this.messages, {role:"user", content:shown}];
 		const now = Date.now();
 		const nowString = Ares.FormatTimestamp(now);
 
-		const bubble = this.CreateTextBubble(text, "out", KEEP.username, "", KEEP.color, nowString);
+		const bubble = this.CreateTextBubble(shown, "out", KEEP.username, "", KEEP.color, nowString);
 		for (const image of images) bubble.appendChild(this.CreateImageThumbnail(image));
 		for (const attachment of attached) bubble.appendChild(Ares.CreateConnectionCard(bubble.ownerDocument, attachment, "attached"));
 		bubble.style.color = "var(--clr-pane)";
@@ -2686,7 +2903,7 @@ class Ares extends Window {
 		bubble.style.boxShadow = "var(--clr-pane) 0 0 0 2px inset";
 
 		const reply = this.CreateThinkingBubble(connection.agent, connection.agentName, connection.modelName, nowString);
-		this.pendingResponse = {requestId, text, time:now, agent:connection.agent, agentName:connection.agentName, model:connection.model, reasoning, response:"", reasoningText:"", tools:[], approvals:[], screenshots:images.length, connections:attached, bubble:reply};
+		this.pendingResponse = {requestId, text:shown, time:now, agent:connection.agent, agentName:connection.agentName, model:connection.model, reasoning, response:"", reasoningText:"", tools:[], approvals:[], screenshots:images.length, connections:attached, bubble:reply};
 		this.ClearInput();
 		this.SetAttachments([]);
 
@@ -2708,7 +2925,7 @@ class Ares extends Window {
 			const response = await fetch(`ares/chat?id=${encodeURIComponent(connection.agent)}`, {
 				method: "POST",
 				headers: {"Content-Type":"application/json"},
-				body: JSON.stringify({model:connection.model, revision:connection.revision, text, conversationId, conversationRevision, requestId, reasoning:reasoning || undefined, autonomous:this.args.autonomous === true, frames:images.length ? images : undefined, connections:attached.length ? attached : undefined}),
+				body: JSON.stringify({model:connection.model, revision:connection.revision, text, conversationId, conversationRevision, requestId, reasoning:reasoning || undefined, autonomous:this.args.autonomous === true, frames:images.length ? images : undefined, files:files.length ? files : undefined, connections:attached.length ? attached : undefined}),
 				signal: controller.signal
 			});
 
@@ -4750,7 +4967,8 @@ class Ares extends Window {
 		if (text.length === 0) return;
 
 		const bubble = this.CreateBubble(direction, sender, alias, color, time);
-		Ares.RenderMarkdown(bubble, text);
+		if (direction === "out") Ares.RenderUserMessage(bubble, text);
+		else Ares.RenderMarkdown(bubble, text);
 
 		if (direction === "in") {
 			const response = bubble.closest(".ares-response");

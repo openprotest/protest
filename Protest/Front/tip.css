@@ -1,7 +1,7 @@
 *[tip]::before, *[tip]::after {
 	pointer-events: none;
 	position: absolute;
-	filter: opacity(0);
+	opacity: 0;
 	visibility: hidden;
 	transform: translateY(8px);
 	z-index: 5;
@@ -31,6 +31,7 @@
 *[tip]::after {
 	border: solid;
 	border-color: rgb(52,52,52) transparent;
+	filter: drop-shadow(rgba(192,192,192,.25) 0 1px 0);
 	border-width: 6px 6px 0 6px;
 	top: -12px;
 	content: "";
@@ -41,7 +42,7 @@
 *[tip]:hover::before, *[tip]:hover::after {
 	transition-delay: .2s;
 	visibility: visible;
-	filter: opacity(1);
+	opacity: 1;
 	transform: translateY(0);
 }
 
