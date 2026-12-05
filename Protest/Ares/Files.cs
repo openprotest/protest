@@ -72,6 +72,8 @@ internal static partial class Core {
 
     internal static string WithoutFiles(string text) => FileBlock().Replace(text, String.Empty).Trim();
 
+    internal static string WithFileNames(string text) => FileBlock().Replace(text, match => $"[{match.Groups["name"].Value}]");
+
     //What a title is summarized from: the text of the first message without its files, then their names.
     internal static string TitleText(string text) {
         string[] names = FileNames(text);

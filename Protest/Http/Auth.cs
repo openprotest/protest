@@ -752,6 +752,7 @@ internal static class Auth {
                 path.Add("/ares/models");
                 path.Add("/ares/chat");
                 path.Add("/ares/history/list");
+                path.Add("/ares/history/search");
                 path.Add("/ares/history/get");
                 path.Add("/ares/history/branch");
                 path.Add("/ares/history/stop");

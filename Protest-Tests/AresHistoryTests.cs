@@ -183,6 +183,53 @@ public class AresHistoryTests {
         });
     }
 
+    //A search finds the conversations with each of its words starting a word of their title or messages, ignoring case and accents, each with a snippet
+    //of its first message with one: none when only the title has them. Attached files are found by their names, not what is in them.
+    [Test]
+    public void SearchFindsWordsInTitlesAndMessages() {
+        Ares.Conversation Converse(string owner, string text, string reply) {
+            Ares.HistoryTurn turn = store.Begin(owner, null, 0, Guid.NewGuid().ToString(), text);
+            Ares.Conversation saved = store.Complete(turn, reply, "completed", "agent", "Agent name", "openai", "model", "high");
+            store.Release(turn);
+            return saved;
+        }
+
+        Ares.Conversation printer = Converse("alice", "Check the Printer on the second floor", "Its queue has 3 jobs,\nand the toner is low.");
+        Ares.Conversation attached = Converse("alice", "What does this say?\n\n```file printer.log\ntoner empty\n```", "Ο έλεγχος ολοκληρώθηκε.");
+        Ares.Conversation renamed = Converse("alice", "Hello", "Hi.");
+        store.Rename("alice", renamed.Id, "Quarterly backup");
+        Ares.Conversation longer = Converse("alice", "Long", String.Concat(Enumerable.Repeat("word ", 50)) + "needle" + String.Concat(Enumerable.Repeat(" word", 50)));
+        Converse("bob", "Printer", "Bob's printer.");
+
+        string[] Found(string query) => store.Search("alice", query).Select(match => match.Conversation.Id).ToArray();
+        string? SnippetOf(string query) => store.Search("alice", query).Single().Snippet;
+
+        Assert.Multiple(() => {
+            Assert.That(Found("printer"), Is.EquivalentTo(new[] { printer.Id, attached.Id }), "not bob's");
+            Assert.That(Found("TONER low"), Is.EqualTo(new[] { printer.Id }), "each word, in any case");
+            Assert.That(SnippetOf("TONER low"), Is.EqualTo("Its queue has 3 jobs, and the toner is low."));
+            Assert.That(Found("printer jobs floor"), Is.EqualTo(new[] { printer.Id }), "the title's words with the messages'");
+            Assert.That(Found("ελεγχος"), Is.EqualTo(new[] { attached.Id }), "without accents");
+            Assert.That(Found("rinter"), Is.Empty, "only where a word starts");
+            Assert.That(Found("log"), Is.EqualTo(new[] { attached.Id }), "printer.log");
+
+            Assert.That(Found("printer.log"), Is.EqualTo(new[] { attached.Id }));
+            Assert.That(SnippetOf("printer.log"), Is.EqualTo("What does this say? [printer.log]"));
+            Assert.That(Found("empty"), Is.Empty, "not what is in a file");
+
+            Assert.That(Found("quarterly"), Is.EqualTo(new[] { renamed.Id }));
+            Assert.That(SnippetOf("quarterly"), Is.Null, "only the title has it");
+
+            string? snippet = SnippetOf("needle");
+            Assert.That(snippet, Does.StartWith("…word ").And.EndWith(" word…").And.Contain("needle"));
+            Assert.That(snippet!.Length, Is.LessThanOrEqualTo(122));
+
+            Assert.That(store.Search("carol", "printer"), Is.Empty);
+            Assert.That(Auth.PopulateAccessPath(["ares:write"]), Does.Contain("/ares/history/search"));
+            Assert.That(Router.routes["/ares/history/search"].RequiredMethod, Is.EqualTo("POST"));
+        });
+    }
+
     //A title summarized from the first message takes the place of the cut one: on the response that answers, which is saved with it, on the
     //saved conversation, and on a later response that answers already. Never over the user's title, before the summary or after it.
     [Test]

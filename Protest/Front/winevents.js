@@ -538,7 +538,6 @@ class WinEvents extends Window {
 			}
 			else if (json.error) { //the device failed, the list is what was stored before
 				this.statusLabel.textContent = `Showing cached data. ${json.error}`;
-				this.statusLabel.title = json.error;
 			}
 		}
 		catch (ex) {
@@ -561,7 +560,6 @@ class WinEvents extends Window {
 		const count = this.EntryCount();
 		this.listBox.counter.textContent = count;
 		this.statusLabel.textContent = this.isLoading && count === 0 ? "Loading..." : "";
-		this.statusLabel.title = "";
 	}
 
 	static SeverityCell(severity) {

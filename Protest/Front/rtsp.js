@@ -731,7 +731,6 @@ class Rtsp extends Window {
 		this.statusBox.style.display = "initial";
 		this.statusBox.style.backgroundImage = `url(${icon})`;
 		this.statusBox.textContent = text;
-		this.statusBox.title = text;
 		this.content.appendChild(this.statusBox);
 	}
 

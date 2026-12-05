@@ -1,9 +1,11 @@
 using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
 using System.Net;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
@@ -36,6 +38,13 @@ internal static partial class Core {
     }
     internal sealed record PendingResponse(string RequestId, string Text, long Time, string Agent, string AgentName, string Model, string Reasoning, string Response, string ReasoningText, ToolResult[] Tools, ToolApproval[] Approvals, int? Screenshots = null, TokenUsage Usage = null, AttachedConnection[] Connections = null, long? Context = null);
     internal sealed record HistoryState(Conversation Conversation, PendingResponse Pending);
+    internal sealed record HistoryMatch(Conversation Conversation, string Snippet);
+
+    private sealed record HistoryEntry(string Id, string Title, long CreatedAt, long UpdatedAt, int Revision, bool Pending, bool Waiting,
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string Snippet = null);
+
+    private static HistoryEntry ListEntry(string owner, Conversation value, string snippet = null) =>
+        new HistoryEntry(value.Id, value.Title, value.CreatedAt, value.UpdatedAt, value.Revision, history.IsActive(owner, value.Id), history.IsWaiting(owner, value.Id), snippet);
 
     //A message without images leaves the count out.
     private static int? ScreenshotCount(HistoryTurn turn) => turn.Screenshots > 0 ? turn.Screenshots : null;
@@ -50,6 +59,54 @@ internal static partial class Core {
         return title[..(Char.IsHighSurrogate(title[MAX_TITLE_LENGTH - 1])
             ? MAX_TITLE_LENGTH - 1
             : MAX_TITLE_LENGTH)].TrimEnd();
+    }
+
+    internal const int MAX_SEARCH_LENGTH = 256;
+    private const int SNIPPET_LEAD = 24;    //characters of a snippet before its match
+    private const int SNIPPET_LENGTH = 120;
+
+    private const CompareOptions SEARCH_OPTIONS = CompareOptions.IgnoreCase | CompareOptions.IgnoreNonSpace;
+
+    private static int SearchIndex(string text, string word) {
+        for (int from = 0; from < text.Length;) {
+            int index = CultureInfo.InvariantCulture.CompareInfo.IndexOf(text, word, from, SEARCH_OPTIONS);
+            if (index < 0) return -1;
+            if (index == 0 || !Char.IsLetterOrDigit(text[index - 1])) return index;
+            from = index + 1;
+        }
+
+        return -1;
+    }
+
+    private static string SearchText(HistoryMessage message) =>
+        Regex.Replace(message.Role == "user" ? WithFileNames(message.Content) : message.Content, @"\s+", " ").Trim();
+
+    private static string Snippet(IEnumerable<string> texts, string[] words) {
+        foreach (string text in texts) {
+            int index = words.Select(word => SearchIndex(text, word)).Where(i => i >= 0).DefaultIfEmpty(-1).Min();
+            if (index < 0) continue;
+
+            //from the start of the text when the match is near it
+            int start = index <= SNIPPET_LEAD * 2 ? 0 : index - SNIPPET_LEAD;
+            if (start > 0) {
+                int space = text.IndexOf(' ', start, index - start);
+                if (space >= 0) start = space + 1;
+            }
+
+            int end = Math.Min(text.Length, start + SNIPPET_LENGTH);
+            if (end < text.Length) {
+                int space = text.LastIndexOf(' ', end, end - index);
+                if (space > index) end = space;
+            }
+
+            //not within a character
+            if (start > 0 && Char.IsLowSurrogate(text[start])) start++;
+            if (end < text.Length && Char.IsLowSurrogate(text[end])) end--;
+
+            return $"{(start > 0 ? "…" : String.Empty)}{text[start..end]}{(end < text.Length ? "…" : String.Empty)}";
+        }
+
+        return null;
     }
 
     internal static readonly HistoryStore history = new HistoryStore(Data.DIR_ARES_HISTORY);
@@ -329,6 +386,20 @@ internal static partial class Core {
             }
         }
 
+        internal HistoryMatch[] Search(string owner, string query) {
+            string[] words = query.Split((char[])null, StringSplitOptions.RemoveEmptyEntries);
+            List<HistoryMatch> matches = new List<HistoryMatch>();
+
+            foreach (Conversation conversation in List(owner)) {
+                string[] texts = conversation.Messages.Select(SearchText).ToArray();
+                if (words.All(word => SearchIndex(conversation.Title ?? String.Empty, word) >= 0 || texts.Any(text => SearchIndex(text, word) >= 0))) {
+                    matches.Add(new HistoryMatch(conversation, Snippet(texts, words)));
+                }
+            }
+
+            return matches.ToArray();
+        }
+
         //screenshots is how many images came with the text: they are not saved, the conversation only says they were there.
         internal HistoryTurn Begin(string owner, string id, int revision, string requestId, string text, string agent = null, string agentName = null, string model = null, string reasoning = null, int screenshots = 0, bool autonomous = false, AttachedConnection[] connections = null) {
             if (String.IsNullOrEmpty(owner) || !Guid.TryParse(requestId, out Guid request)) {
@@ -516,11 +587,28 @@ internal static partial class Core {
         if (owner is null) return Data.CODE_NOT_FOUND.Array;
 
         try {
-            return JsonSerializer.SerializeToUtf8Bytes(history.List(owner).Select(value => new { value.Id, value.Title, value.CreatedAt, value.UpdatedAt, value.Revision, pending = history.IsActive(owner, value.Id), waiting = history.IsWaiting(owner, value.Id) }), jsonOptions);
+            return JsonSerializer.SerializeToUtf8Bytes(history.List(owner).Select(value => ListEntry(owner, value)), jsonOptions);
         }
         catch (Exception ex) {
             Logger.Error(ex);
             return Error("Unable to load conversation history");
+        }
+    }
+
+    public static byte[] SearchHistory(HttpListenerContext ctx) {
+        string owner = Auth.GetPrincipal(ctx);
+        if (owner is null) return Data.CODE_NOT_FOUND.Array;
+
+        using JsonDocument body = ReadJsonBody(ctx, 4096);
+        string query = body?.RootElement.ValueKind == JsonValueKind.Object ? GetString(body.RootElement, "query")?.Trim() : null;
+        if (String.IsNullOrEmpty(query) || query.Length > MAX_SEARCH_LENGTH) return Data.CODE_INVALID_ARGUMENT.Array;
+
+        try {
+            return JsonSerializer.SerializeToUtf8Bytes(history.Search(owner, query).Select(match => ListEntry(owner, match.Conversation, match.Snippet)), jsonOptions);
+        }
+        catch (Exception ex) {
+            Logger.Error(ex);
+            return Error("Unable to search conversation history");
         }
     }
 

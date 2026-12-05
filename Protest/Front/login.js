@@ -182,7 +182,6 @@ const HandleResponse = json => {
 
 		const optImage = document.createElement("img");
 		optImage.src = "mono/mfa.svg";
-		optImage.title = "OTP";
 		optImage.width = 28;
 		optImage.height = 28;
 		inputBox.appendChild(optImage);

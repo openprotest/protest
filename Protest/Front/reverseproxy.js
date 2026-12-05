@@ -886,7 +886,6 @@ class ReverseProxy extends List {
 				const removeButton = document.createElement("input");
 				removeButton.type = "button";
 				removeButton.value = " ";
-				removeButton.title = "Remove";
 				removeButton.disabled = isRunning;
 				removeButton.style.width = "28px";
 				removeButton.style.minWidth = "28px";

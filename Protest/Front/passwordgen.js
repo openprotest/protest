@@ -210,7 +210,6 @@ class PassGen extends Window {
 		stampButton.style.borderRadius = "0 4px 4px 0";
 
 		this.ttcLabel = document.createElement("div");
-		this.ttcLabel.title = "Average time to crack: a fast, unsalted hash on an 8-GPU rig, at 3 trillion guesses per second.";
 		this.ttcLabel.style.color = "var(--clr-contrast)";
 		this.ttcLabel.style.whiteSpace = "nowrap";
 		this.content.appendChild(this.ttcLabel);

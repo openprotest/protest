@@ -2572,7 +2572,7 @@ class DeviceView extends View {
 
 	SetLogStatus(logBox, text, isError) {
 		logBox.status.textContent = text;
-		logBox.status.title = text; //the whole text, when it does not fit
+		logBox.status.title = text;
 		logBox.status.classList.toggle("error", isError);
 	}
 

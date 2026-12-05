@@ -38,7 +38,7 @@
 	color: var(--clr-dark);
 	flex-direction: column;
 	gap: 8px;
-	padding: 44px 0 0;
+	padding: 5px 0 0;
 	transform: translateX(-50%);
 	opacity: 0;
 	visibility: hidden;
@@ -51,23 +51,42 @@
 	visibility: visible;
 }
 
-.ares-sidebar-heading {
-	position: absolute;
-	color: var(--clr-contrast);
-	top: 8px;
-	left: 44px;
-	right: 8px;
-	overflow: hidden;
-	text-overflow: ellipsis;
-	white-space: nowrap;
-	font-weight: 600;
+.ares-sidebar-toolbar {
+	display: flex;
+	flex: none;
+	margin-left: 36px;
 }
 
-.ares-sidebar > .ares-new-chat {
-	margin: 0 64px;
+.ares-sidebar-toolbar > button {
+	margin: 0 4px;
 	padding: 0 0 0 32px;
-	flex: none;
 	text-align: left;
+}
+
+.ares-sidebar-toolbar > .ares-new-chat { background-image: url(mono/add.svg?light); }
+.ares-sidebar-toolbar > .ares-find-chat { background-image: url(mono/search.svg?light); }
+
+.ares-sidebar > .ares-history-search {
+	flex: none;
+	box-sizing: border-box;
+	height: 30px;
+	margin: 0 8px;
+	padding-left: 32px;
+	background-image: url(mono/search.svg);
+	background-size: 24px 24px;
+	background-position: 2px 50%;
+	background-repeat: no-repeat;
+	transition: all .2s, border 0s, visibility 0s;
+}
+
+.ares-sidebar:not(.ares-history-finding) > .ares-history-search {
+	height: 0;
+	margin-top: -8px;
+	padding-block: 0;
+	border-block-width: 0;
+	opacity: 0;
+	visibility: hidden;
+	transition: all .2s, border 0s, visibility 0s .2s;
 }
 
 .ares-sidebar > .ares-history-list {
@@ -110,6 +129,33 @@
 	white-space: nowrap;
 	overflow: hidden;
 	text-overflow: ellipsis;
+}
+
+.ares-history-list > .ares-conversation-match {
+	height: 62px;
+	contain-intrinsic-size: 63px;
+}
+
+.ares-history-list > .list-element > .ares-conversation-snippet {
+	left: 8px;
+	right: 8px;
+	top: 28px;
+	display: -webkit-box;
+	-webkit-box-orient: vertical;
+	-webkit-line-clamp: 2;
+	overflow: hidden;
+	white-space: normal;
+	overflow-wrap: anywhere;
+	font-size: small;
+	line-height: 16px;
+	opacity: .8;
+}
+
+.ares-history-list mark {
+	color: inherit;
+	text-decoration: underline;
+	background-color: var(--clr-accent);
+	border-radius: 4px;
 }
 
 .ares-history-list > .list-element:hover .ares-conversation-title {
@@ -186,11 +232,16 @@
 
 .ares-history-empty {
 	position: absolute;
-	top: 96px;
+	top: 57px;
 	left: 12px;
 	right: 12px;
 	font-size: small;
 	text-align: center;
+	transition: top .2s;
+}
+
+.ares-history-finding > .ares-history-empty {
+	top: 95px;
 }
 
 .ares-sidebar > .ares-error {
@@ -342,7 +393,7 @@
 
 .ares-starter {
 	display: grid;
-	grid-template-columns: 40px minmax(0, 1fr);
+	grid-template-columns: 28px minmax(0, 1fr);
 	column-gap: 10px;
 	row-gap: 2px;
 	align-items: center;

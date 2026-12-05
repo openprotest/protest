@@ -196,6 +196,7 @@ internal static class Router {
         ["/config/ares/usage"]                   = new Route((ctx, username) => new(Ares.Core.GetUsage(ctx))),
 
         ["/ares/history/list"]                   = new Route((ctx, username) => new(Ares.Core.ListHistory(ctx))),
+        ["/ares/history/search"]                 = new Route((ctx, username) => new(Ares.Core.SearchHistory(ctx)), "POST"),
         ["/ares/history/get"]                    = new Route((ctx, username) => new(Ares.Core.GetHistory(ctx))),
         ["/ares/history/branch"]                 = new Route((ctx, username) => new(Ares.Core.BranchHistory(ctx)), "POST"),
         ["/ares/history/stop"]                   = new Route((ctx, username) => new(Ares.Core.StopHistory(ctx)), "POST"),

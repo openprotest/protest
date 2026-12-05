@@ -486,7 +486,6 @@ class RustDesk extends Window {
 		this.encryptionWarning = document.createElement("div");
 		this.encryptionWarning.className = "rustdesk-encryption-warning";
 		this.encryptionWarning.textContent = "Connection not encrypted";
-		this.encryptionWarning.title = "The connection between the Pro-test server and the host isn't encrypted, so what the session shows and what you type can be read on the network in between.";
 		this.content.appendChild(this.encryptionWarning);
 
 		this.fitButton.onclick        = ()=> this.ToggleScaling();

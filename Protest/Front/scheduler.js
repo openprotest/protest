@@ -32,7 +32,6 @@ class Scheduler extends List {
 		this.runButton = this.AddToolbarButton("Run now", "mono/play.svg?light");
 		this.toolbar.appendChild(this.AddToolbarSeparator());
 		this.createButton = this.AddToolbarButton("Create task", "mono/add.svg?light");
-		this.createButton.title = "Custom script jobs coming soon";
 
 		this.editButton.onclick = ()=> this.EditDialog();
 		this.runButton.onclick = ()=> this.RunSelectedJob();

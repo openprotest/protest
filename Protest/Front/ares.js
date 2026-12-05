@@ -49,6 +49,8 @@ class Ares extends Window {
 		this.historyNeedsReload = false;
 		this.historyController = null;
 		this.historyListController = null;
+		this.historyQuery = "";
+		this.historyLoadedQuery = "";
 		this.conversations = [];
 		this.requests = new Map();
 		this.conversationViews = new Map();
@@ -95,6 +97,7 @@ class Ares extends Window {
 		this.StopHistoryPolling();
 		this.layoutObserver?.disconnect();
 		clearInterval(this.attachmentsTimer);
+		clearTimeout(this.historySearchTimer);
 		super.Close();
 	}
 
@@ -1703,17 +1706,43 @@ class Ares extends Window {
 		this.sidebar.id = `ares-sidebar-${UI.GenerateUuid()}`;
 		this.sidebar.setAttribute("aria-label", "Conversations");
 
-		const heading = doc.createElement("div");
-		heading.className = "ares-sidebar-heading";
-		heading.textContent = "Conversations";
+		//beside the sidebar's toggle
+		const toolbar = doc.createElement("div");
+		toolbar.className = "ares-sidebar-toolbar";
 
 		this.newConversationButton = doc.createElement("button");
 		this.newConversationButton.type = "button";
 		this.newConversationButton.className = "with-icon ares-new-chat";
-		this.newConversationButton.style.backgroundImage = "url(mono/add.svg?light)";
-		this.newConversationButton.textContent = "New chat";
+		this.newConversationButton.style.marginLeft = "20px";
+		this.newConversationButton.textContent = "New";
 		this.newConversationButton.onclick = ()=> this.NewConversation();
-		this.sidebar.append(heading, this.newConversationButton);
+
+		this.findConversationButton = doc.createElement("button");
+		this.findConversationButton.type = "button";
+		this.findConversationButton.className = "with-icon ares-find-chat";
+		this.findConversationButton.textContent = "Find";
+		this.findConversationButton.onclick = ()=> this.SetHistorySearchOpen(true);
+
+		toolbar.append(this.newConversationButton, this.findConversationButton);
+
+		this.historySearch = doc.createElement("input");
+		this.historySearch.type = "search";
+		this.historySearch.className = "ares-history-search";
+		this.historySearch.placeholder = "Search";
+		this.historySearch.setAttribute("aria-label", "Search conversations");
+		
+		this.historySearch.oninput = ()=> {
+			clearTimeout(this.historySearchTimer);
+			this.historySearchTimer = setTimeout(()=> this.SearchHistory(), 300);
+		};
+
+		this.historySearch.onblur = ()=> {
+			if (this.historySearch.value.trim().length === 0) {
+				this.SetHistorySearchOpen(false);
+			}
+		};
+
+		this.sidebar.append(toolbar, this.historySearch);
 
 		this.historyList = new ListBox({onSelect: (id, element)=> {
 			if (!this.canUse || this.historyDeleting) return;
@@ -1737,9 +1766,11 @@ class Ares extends Window {
 		});
 
 		this.historyList.inflate = (element, entry)=> {
+			const words = Ares.SearchWords(this.historyLoadedQuery);
+
 			const label = element.ownerDocument.createElement("div");
 			label.className = "ares-conversation-title";
-			label.textContent = entry.title;
+			Ares.Highlight(label, entry.title, words);
 
 			const rename = element.ownerDocument.createElement("span");
 			rename.className = "ares-conversation-rename";
@@ -1752,6 +1783,13 @@ class Ares extends Window {
 			remove.setAttribute("aria-label", `Remove conversation: ${entry.title}`);
 
 			element.append(label, rename, remove);
+
+			if (entry.snippet) {
+				const snippet = element.ownerDocument.createElement("div");
+				snippet.className = "ares-conversation-snippet";
+				Ares.Highlight(snippet, entry.snippet, words);
+				element.appendChild(snippet);
+			}
 
 			rename.onclick = event=> {
 				event.stopPropagation();
@@ -1820,6 +1858,65 @@ class Ares extends Window {
 		}
 	}
 
+	static SearchWords(query) {
+		return query ? query.split(/\s+/).filter(Boolean) : [];
+	}
+
+	static Highlight(element, text, words) {
+		if (words.length === 0) {
+			element.textContent = text;
+			return;
+		}
+
+		const {folded, map} = Ares.Fold(text);
+		const ranges = [];
+		for (const word of words) {
+			const target = Ares.Fold(word).folded;
+			if (target.length === 0) continue;
+
+			for (let i = folded.indexOf(target); i >= 0; i = folded.indexOf(target, i + 1)) {
+				if (i === 0 || !/[\p{L}\p{N}]/u.test(folded[i - 1])) ranges.push([map[i], map[i + target.length]]);
+			}
+		}
+
+		//one mark for the words that overlap or touch
+		const merged = [];
+		for (const [start, end] of ranges.sort((a, b)=> a[0] - b[0])) {
+			const previous = merged.at(-1);
+			if (previous && start <= previous[1]) previous[1] = Math.max(previous[1], end);
+			else merged.push([start, end]);
+		}
+
+		const nodes = [];
+		let last = 0;
+		for (const [start, end] of merged) {
+			if (start > last) nodes.push(text.slice(last, start));
+
+			const mark = element.ownerDocument.createElement("mark");
+			mark.textContent = text.slice(start, end);
+			nodes.push(mark);
+			last = end;
+		}
+
+		nodes.push(text.slice(last));
+		element.replaceChildren(...nodes);
+	}
+
+	static Fold(text) {
+		let folded = "";
+		const map = [];
+		for (let i = 0; i < text.length;) {
+			const character = String.fromCodePoint(text.codePointAt(i));
+			const plain = character.normalize("NFD").replace(/\p{M}/gu, "").toLowerCase().replace(/ς/g, "σ");
+			folded += plain;
+			for (let j = 0; j < plain.length; j++) map.push(i);
+			i += character.length;
+		}
+
+		map.push(text.length);
+		return {folded, map};
+	}
+
 	RenderHistoryList() {
 		const scroll = this.historyList.list.scrollTop;
 		if (this.historyList.list.contains(this.content.ownerDocument.activeElement)) {
@@ -1827,9 +1924,42 @@ class Ares extends Window {
 		}
 
 		this.historyList.SetItems(this.conversations);
+
+		for (const element of this.historyList.list.children) {
+			element.classList.toggle("ares-conversation-match", !!element._data.snippet);
+		}
+
 		this.historyList.list.scrollTop = scroll;
-		this.historyEmpty.hidden = this.conversations.length > 0;
+		this.historyList.UpdateViewport();
+		this.UpdateHistoryEmpty();
 		this.UpdateHistoryControls();
+	}
+
+	UpdateHistoryEmpty() {
+		this.historyEmpty.textContent = this.historyLoadedQuery ? "No conversations match." : "No saved conversations.";
+		this.historyEmpty.hidden = this.conversations.length > 0;
+	}
+
+	SetHistorySearchOpen(open) {
+		this.sidebar.classList.toggle("ares-history-finding", open);
+
+		if (open) {
+			this.historySearch.focus({preventScroll:true});
+		}
+		else {
+			this.historySearch.value = "";
+			this.SearchHistory();
+		}
+	}
+
+	SearchHistory() {
+		clearTimeout(this.historySearchTimer);
+		const query = this.historySearch.value.trim();
+		if (query === this.historyQuery) return;
+
+		this.historyQuery = query;
+		this.historyList.list.scrollTop = 0;
+		this.LoadHistoryList();
 	}
 
 	async LoadHistoryList() {
@@ -1841,8 +1971,12 @@ class Ares extends Window {
 		this.historyList.list.setAttribute("aria-busy", "true");
 		this.historyError.hidden = true;
 
+		const query = this.historyQuery;
+
 		try {
-			const response = await fetch("ares/history/list", {signal:controller.signal});
+			const response = query
+				? await fetch("ares/history/search", {method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify({query}), signal:controller.signal})
+				: await fetch("ares/history/list", {signal:controller.signal});
 			if (response.status !== 200) LOADER.HttpErrorHandler(response.status);
 
 			const saved = await response.json();
@@ -1851,17 +1985,18 @@ class Ares extends Window {
 
 			if (controller.signal.aborted || this.isClosed || !this.canUse) return;
 
-			const changed = saved.length !== this.conversations.length || saved.some((entry, index)=> {
+			const changed = query !== this.historyLoadedQuery || saved.length !== this.conversations.length || saved.some((entry, index)=> {
 				const old = this.conversations[index];
-				return entry.id !== old.id || entry.title !== old.title || entry.updatedAt !== old.updatedAt || entry.revision !== old.revision || entry.pending !== old.pending || entry.waiting !== old.waiting;
+				return entry.id !== old.id || entry.title !== old.title || entry.updatedAt !== old.updatedAt || entry.revision !== old.revision || entry.pending !== old.pending || entry.waiting !== old.waiting || entry.snippet !== old.snippet;
 			});
 
 			this.conversations = saved;
+			this.historyLoadedQuery = query;
 			if (changed) {
 				this.RenderHistoryList();
 			}
 			else {
-				this.historyEmpty.hidden = saved.length > 0;
+				this.UpdateHistoryEmpty();
 			}
 		}
 		catch (ex) {
@@ -1884,6 +2019,8 @@ class Ares extends Window {
 
 		const disabled = !this.canUse || this.historyDeleting;
 		this.newConversationButton.disabled = disabled;
+		this.findConversationButton.disabled = !this.canUse;
+		this.historySearch.disabled = !this.canUse;
 		this.sidebarToggle.disabled = !this.canUse;
 		this.historyList.list.setAttribute("aria-disabled", String(disabled));
 		this.historyList.selected = null;
