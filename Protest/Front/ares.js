@@ -3398,6 +3398,13 @@ class Ares extends Window {
 			target : args=> [args.device, `${args.days ?? 30} days`].filter(Boolean).join(" \u00b7 "),
 			render : (doc, body, args, result)=> Ares.RenderHistoryResult(doc, body, result)
 		},
+		last_seen : {
+			label  : "Last seen",
+			wide   : true,
+			icon   : "mono/lastseen.svg",
+			target : args=> args.device ? String(args.device) : `Not seen for ${args.days ?? 30} days`,
+			render : (doc, body, args, result)=> Ares.RenderLastSeenResult(doc, body, result)
+		},
 		watchdog : {
 			label  : "Watchdog",
 			wide   : true,
@@ -3734,6 +3741,26 @@ class Ares extends Window {
 		}
 
 		if (result.message) body.appendChild(Ares.CreateToolNote(doc, result.message));
+	}
+
+	static RenderLastSeenResult(doc, body, result) {
+		if (!result || typeof result !== "object") return;
+
+		const rows = Array.isArray(result.addresses)
+			? result.addresses.map(address=> [address.host, address]) : Array.isArray(result.devices)
+			? result.devices.map(device=> [device.device, device]) : [];
+
+		for (const [label, seen] of rows) {
+			const color = !seen.ago ? "rgb(128,148,168)" : /\bdays? ago$/.test(seen.ago) ? "var(--clr-warning)" : Ares.GOOD_COLOR;
+			body.appendChild(Ares.CreateToolRow(doc, color, String(label ?? ""), seen.ago ?? "never", seen.ago ? seen.lastSeen : null));
+		}
+
+		if (result.message) {
+			body.appendChild(Ares.CreateToolNote(doc, result.message));
+		}
+		else if (result.total > rows.length) {
+			body.appendChild(Ares.CreateToolNote(doc, `The oldest ${rows.length} of ${result.total} devices`));
+		}
 	}
 
 	static RenderWatchdogResult(doc, body, result) {

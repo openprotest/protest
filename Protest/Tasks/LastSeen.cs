@@ -1,4 +1,5 @@
 ﻿using System.IO;
+using System.Globalization;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Net.NetworkInformation;
@@ -51,7 +52,7 @@ internal static class LastSeen {
         ip = ip.ToLower().Replace(':', '_');
         if (!Data.IsValidFilename(ip)) return;
 
-        string filename = $"{Data.DIR_LASTSEEN}\\{ip}.txt";
+        string filename = Path.Join(Data.DIR_LASTSEEN, $"{ip}.txt");
         try {
             Lock mutex = mutexes.GetOrAdd(ip, new Lock());
             lock (mutex) {
@@ -86,7 +87,7 @@ internal static class LastSeen {
 
         if (!Data.IsValidFilename(ip)) return "Never";
 
-        string filename = $"{Data.DIR_LASTSEEN}\\{ip}.txt";
+        string filename = Path.Join(Data.DIR_LASTSEEN, $"{ip}.txt");
 
         try {
             if (File.Exists(filename)) {
@@ -101,6 +102,34 @@ internal static class LastSeen {
         }
 
         return "Never";
+    }
+
+    //When a host last answered, in the server's time zone, from its record alone. Null when it never did, or its record was deleted.
+    internal static DateTime? SeenAt(string host) {
+        string ip = host?.ToLower().Replace(':', '_');
+        if (!Data.IsValidFilename(ip)) return null;
+
+        string filename = Path.Join(Data.DIR_LASTSEEN, $"{ip}.txt");
+
+        try {
+            if (!File.Exists(filename)) return null;
+
+            string text;
+            Lock mutex = mutexes.GetOrAdd(ip, new Lock());
+            lock (mutex) {
+                text = File.ReadAllText(filename).Trim();
+            }
+
+            //written in the server's culture, a record from another one is dated by its file
+            return DateTime.TryParseExact(text, Data.DATETIME_FORMAT_LONG, CultureInfo.CurrentCulture, DateTimeStyles.None, out DateTime time)
+                || DateTime.TryParseExact(text, Data.DATETIME_FORMAT_LONG, CultureInfo.InvariantCulture, DateTimeStyles.None, out time)
+                ? time
+                : File.GetLastWriteTime(filename);
+        }
+        catch (Exception ex) {
+            Logger.Debug(ex);
+            return null;
+        }
     }
 
     internal static int DeleteOlderThan(int days) {

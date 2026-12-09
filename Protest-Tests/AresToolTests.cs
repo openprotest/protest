@@ -190,7 +190,7 @@ public class AresToolTests {
     [TestCase("rdp:write", new[] { "remote_desktop" })]
     [TestCase("vnc:write", new[] { "remote_desktop" })]
     [TestCase("rustdesk:write", new[] { "remote_desktop" })]
-    [TestCase("manage hosts:write", new[] { "device_history", "wake_device" })]
+    [TestCase("manage hosts:write", new[] { "device_history", "last_seen", "wake_device" })]
     [TestCase("manage users:write", new[] { "user_lockout" })]
     public async Task EachPermissionOffersItsTools(string permission, string[] tools) {
         string[] expected = tools.Where(tool => !(tool is "wmi_query" or "user_lockout" || tool.StartsWith("winrm_")) || OperatingSystem.IsWindows()).ToArray();

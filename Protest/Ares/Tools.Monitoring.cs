@@ -10,15 +10,17 @@ using Protest.Tools;
 namespace Protest.Ares;
 
 //Monitoring: what Pro-test records over time, which a check right now can not tell. Lifeline's samples of each device, every few hours,
-//the watchdog's monitors, the issues of the latest scan, and each entry's change history. The tools return summaries, not series:
+//when each device last answered, the watchdog's monitors, the issues of the latest scan, and each entry's change history. The tools return summaries, not series:
 //a model reads a trend from a few numbers better than from a hundred, and the user has the windows for the charts.
 internal static partial class Core {
     private const int DEFAULT_HISTORY_DAYS  = 30;
     private const int DEFAULT_WATCHDOG_DAYS = 7;
     private const int DEFAULT_CHANGE_DAYS   = 90;
+    private const int DEFAULT_UNSEEN_DAYS   = 30;
     private const int MAX_ISSUES   = 100;
     private const int MAX_MONITORS = 50;
     private const int MAX_CHANGES  = 50;
+    private const int MAX_UNSEEN   = 50;
     private const int MAX_CHANGE_VALUE = 200; //characters of a changed value, a long one is cut
 
     private const int CPU_THRESHOLD    = 60; //like the issues scan, the share of samples over it is reported
@@ -63,10 +65,7 @@ internal static partial class Core {
         long since = new DateTimeOffset(from).ToUnixTimeMilliseconds();
 
         //Lifeline pings every address of a device, the others it reads once per device
-        string[] hosts = (entry.attributes.GetValueOrDefault("ip") ?? entry.attributes.GetValueOrDefault("hostname"))?.value?
-            .Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries) ?? [];
-
-        object[] ping = hosts.Select(host => PingHistory(host, from, since)).Where(summary => summary is not null).ToArray();
+        object[] ping = PingedHosts(entry).Select(host => PingHistory(host, from, since)).Where(summary => summary is not null).ToArray();
         object cpu    = PercentHistory(Lifeline.LoadSince("cpu", file, from), since, CPU_THRESHOLD);
         object gpu    = PercentHistory(Lifeline.LoadSince("gpu", file, from), since, GPU_THRESHOLD);
         object diskIo = PercentHistory(Lifeline.LoadSince("diskio", file, from), since, DISK_IO_THRESHOLD);
@@ -91,6 +90,71 @@ internal static partial class Core {
             network,
             message = any ? null : $"Pro-test has no monitoring history of this device for the last {days} days. Lifeline pings each device, and reads Windows devices over WMI and printers and switches with an SNMP profile over SNMP."
         }, monitoringJson);
+    }
+
+    //The addresses Lifeline pings: a device's IPs, or its hostnames when it has no ip attribute.
+    private static string[] PingedHosts(Database.Entry entry) =>
+        (entry.attributes.GetValueOrDefault("ip") ?? entry.attributes.GetValueOrDefault("hostname"))?.value?
+            .Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries) ?? [];
+
+    //When each address of a device last answered a ping, as its window tells when none answers now. Lifeline records each reply to its pings,
+    //and so do the device's window and the Last seen job. Without a device, the devices none of whose addresses answered for days, the oldest first.
+    private static byte[] DeviceLastSeen(HttpListenerContext ctx, Dictionary<string, string> parameters) {
+        string name = parameters.GetValueOrDefault("device")?.Trim();
+        DateTime now = DateTime.Now;
+
+        if (!String.IsNullOrEmpty(name)) {
+            string file;
+            Database.Entry entry;
+            try {
+                (file, entry) = RequireDevice(ctx, name);
+            }
+            catch (InvalidOperationException ex) {
+                return ToolError(ex.Message);
+            }
+
+            (string host, DateTime? seen)[] addresses = PingedHosts(entry).Select(host => (host, LastSeen.SeenAt(host))).ToArray();
+
+            return JsonSerializer.SerializeToUtf8Bytes(new {
+                device    = DeviceName(file),
+                addresses = addresses.Select(address => new { address.host, lastSeen = SeenTime(address.seen), ago = Ago(address.seen, now) }),
+                message   = addresses.Length == 0 ? "The device has no IP address or hostname to ping." : null
+            }, monitoringJson);
+        }
+
+        if (!Auth.IsAuthorized(ctx, "/db/device/list")) return ToolError("Give the device. Listing the devices needs access to the devices database.");
+
+        int days = ReadNumber(parameters, "days", DEFAULT_UNSEEN_DAYS, 1, 3650);
+        DateTime before = now.AddDays(-days);
+
+        (string file, DateTime? seen)[] unseen = (DatabaseInstances.devices?.dictionary ?? [])
+            .Select(pair => (file: pair.Key, hosts: PingedHosts(pair.Value)))
+            .Where(device => device.hosts.Length > 0)
+            .Select(device => (device.file, seen: device.hosts.Select(LastSeen.SeenAt).Max()))
+            .Where(device => device.seen is null || device.seen < before)
+            .OrderBy(device => device.seen ?? DateTime.MinValue).ThenBy(device => DeviceName(device.file), StringComparer.OrdinalIgnoreCase).ToArray();
+
+        return JsonSerializer.SerializeToUtf8Bytes(new {
+            days,
+            devices = unseen.Take(MAX_UNSEEN).Select(device => new { device = DeviceName(device.file), lastSeen = SeenTime(device.seen), ago = Ago(device.seen, now) }),
+            total   = unseen.Length,
+            message = unseen.Length > 0 ? null : $"Every device with an address answered in the last {days} days."
+        }, monitoringJson);
+    }
+
+    private static string SeenTime(DateTime? time) => time is DateTime value ? LocalTime(value) : "never";
+
+    //How long ago, in its largest whole unit: models do not know the time.
+    private static string Ago(DateTime? time, DateTime now) {
+        if (time is not DateTime value) return null;
+
+        TimeSpan span = now - value;
+        return span.TotalMinutes < 1 ? "just now"
+            : span.TotalHours < 1 ? Count((int)span.TotalMinutes, "minute")
+            : span.TotalDays < 1 ? Count((int)span.TotalHours, "hour")
+            : Count((int)span.TotalDays, "day");
+
+        static string Count(int count, string unit) => $"{count} {unit}{(count == 1 ? "" : "s")} ago";
     }
 
     //rtt: [time][round trip in ms, 2 bytes], -1 for no reply
@@ -443,6 +507,14 @@ internal static partial class Core {
             days   = new { type = "integer", description = $"Days of history, 1 to 90. Defaults to {DEFAULT_HISTORY_DAYS}." }
         },
         required = new[] { "device" }
+    };
+
+    private static object LastSeenParameters => new {
+        type = "object",
+        properties = new {
+            device = new { type = "string", description = "A device in Pro-test's devices database, by name, hostname or IP address. Leave it out to list the devices not seen for days." },
+            days   = new { type = "integer", description = $"Without a device: list the devices none of whose addresses answered for at least this many days, 1 to 3650. Defaults to {DEFAULT_UNSEEN_DAYS}." }
+        }
     };
 
     private static object WatchdogParameters => new {

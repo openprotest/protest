@@ -138,7 +138,7 @@ internal static partial class Core {
         new ToolGroup("database",   "load_database",      OperatingSystem.IsWindows() ? "devices and users databases, and domain users' lock-outs" : "devices and users databases"),
         new ToolGroup("tools",      "load_tools",         "SNMP, WMI and stored logs (syslog, SNMP traps, Windows events)"),
         new ToolGroup("remote",     "load_remote_access", "remote access", With: ["network"], Note: "Given a device, they log in to it with its saved credentials on the server, so never ask the user for a username or password."),
-        new ToolGroup("monitoring", "load_monitoring",    "monitoring history (ping, CPU, GPU, memory, disks), watchdog monitors, issues and change history")
+        new ToolGroup("monitoring", "load_monitoring",    "monitoring history (ping, CPU, GPU, memory, disks), when devices were last seen, watchdog monitors, issues and change history")
     ];
 
     //Each tool runs the code behind a Pro-test route and is authorized against that route's path.
@@ -396,7 +396,7 @@ internal static partial class Core {
             Name        : "windows_events",
             Group       : "tools",
             Path        : "/winevents/list",
-            Description : $"Read the Windows events Pro-test collected and stored, newest first: the last {DEFAULT_LOG_ENTRIES} unless the user asks for another number. Pro-test collects the critical, error and warning events of the System and Application logs. Each entry has the UTC time, device, severity, log, event ID, source, task and message; more is true when older entries exist. Set only what the user asks for.",
+            Description : $"Read the Windows events Pro-test collected and stored, newest first: the last {DEFAULT_LOG_ENTRIES} unless the user asks for another number. Pro-test collects the critical, error and warning events of the System and Application logs. Each entry has the UTC time, device, severity, log, event ID, source, task and message; more is true when older entries exist. Set only what the user asks for. Fall back to `wevtutil` or `Get-WinEvent` if data is outdated.",
             Parameters  : LogParameters(Enum.GetNames<Protocols.WinEvents.Severity>(), "all of them"),
             Defaults    : new Dictionary<string, string> {
                 ["limit"] = DEFAULT_LOG_ENTRIES.ToString()
@@ -439,6 +439,17 @@ internal static partial class Core {
             Parameters  : HistoryParameters,
             Defaults    : new Dictionary<string, string>(),
             Handler     : DeviceHistory,
+            Local       : true
+        ),
+
+        new Tool(
+            Name        : "last_seen",
+            Group       : "monitoring",
+            Path        : "/ws/livestats/device",
+            Description : $"When devices last answered a ping, from Pro-test's records: Lifeline, every {Protest.Tasks.Lifeline.intervalHours} hours, the device's window and the Last seen job record each reply. Given a device, returns each of its addresses with the time of its last reply, in the Pro-test server's time zone, and how long ago, or never. Without a device, lists the devices none of whose addresses answered in the last days, the oldest first, at most {MAX_UNSEEN}, and the total count. It only reads the records: to check a device now, use ping.",
+            Parameters  : LastSeenParameters,
+            Defaults    : new Dictionary<string, string>(),
+            Handler     : DeviceLastSeen,
             Local       : true
         ),
 

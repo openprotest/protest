@@ -10,8 +10,8 @@ namespace Protest.Tests;
 
 using Ares = global::Protest.Ares.Core;
 
-//A.R.E.S. reads what Pro-test records over time, as summaries: Lifeline's history of a device, the watchdog's monitors, the issues
-//of the latest scan, and an entry's change history.
+//A.R.E.S. reads what Pro-test records over time, as summaries: Lifeline's history of a device, when devices were last seen,
+//the watchdog's monitors, the issues of the latest scan, and an entry's change history.
 [NonParallelizable]
 public class AresMonitoringTests {
     private const string LOAD_TOOLS = "{\"message\":{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"function\":{\"name\":\"tools\",\"arguments\":{}}}]},\"done\":true}";
@@ -47,7 +47,7 @@ public class AresMonitoringTests {
     }
 
     //The monitoring tools load as their own group, each with its route.
-    [TestCase("manage hosts:write", new[] { "device_history", "wake_device" })]
+    [TestCase("manage hosts:write", new[] { "device_history", "last_seen", "wake_device" })]
     [TestCase("watchdog:write", new[] { "watchdog" })]
     [TestCase("issues:write", new[] { "issues" })]
     [TestCase("devices:read", new[] { "search_devices", "change_history" })]
@@ -145,6 +145,94 @@ public class AresMonitoringTests {
         string result = ToolResults((await ChatAsync(LOAD_TOOLS, ToolCall("device_history", new { device = "quiet-1" }), ANSWER))[^1]).Single();
         Assert.That(result, Does.Contain("Pro-test has no monitoring history of this device for the last 30 days"));
     }
+
+    //When each address of a device last answered, in its order: how long ago and when, or never. A record that is not a time is dated by its file.
+    [Test]
+    public async Task LastSeenTellsEachAddress() {
+        string recent = Host(), old = Host(), unknown = Host(), unreadable = Host();
+        using Devices devices = new Devices();
+        devices.Add("server", ("name", "last-seen-server"), ("ip", $"{recent}; {old}; {unknown}; {unreadable}"));
+
+        using LastSeenRecords records = new LastSeenRecords();
+        DateTime threeDaysAgo = DateTime.Now.AddDays(-3);
+        records.Seen(recent);
+        records.Write(old, threeDaysAgo);
+        records.Write(unreadable, "not a time", DateTime.Now.AddDays(-5));
+
+        SignIn(Auth.PopulateAccessPath(["ares:write", "manage hosts:write", "devices:read"]));
+        using JsonDocument result = JsonDocument.Parse(ToolResults((await ChatAsync(LOAD_TOOLS, ToolCall("last_seen", new { device = "last-seen-server" }), ANSWER))[^1]).Single());
+        JsonElement[] addresses = result.RootElement.GetProperty("addresses").EnumerateArray().ToArray();
+
+        Assert.Multiple(() => {
+            Assert.That(result.RootElement.GetProperty("device").GetString(), Is.EqualTo("last-seen-server"));
+            Assert.That(addresses.Select(address => address.GetProperty("host").GetString()), Is.EqualTo(new[] { recent, old, unknown, unreadable }));
+            Assert.That(addresses[0].GetProperty("ago").GetString(), Is.EqualTo("just now"));
+            Assert.That(addresses[1].GetProperty("ago").GetString(), Is.EqualTo("3 days ago"));
+            Assert.That(addresses[1].GetProperty("lastSeen").GetString(), Is.EqualTo(threeDaysAgo.ToString("yyyy-MM-dd HH:mm", System.Globalization.CultureInfo.InvariantCulture)));
+            Assert.That(addresses[2].GetProperty("lastSeen").GetString(), Is.EqualTo("never"));
+            Assert.That(addresses[2].TryGetProperty("ago", out _), Is.False);
+            Assert.That(addresses[3].GetProperty("ago").GetString(), Is.EqualTo("5 days ago"));
+            Assert.That(result.RootElement.TryGetProperty("message", out _), Is.False);
+        });
+    }
+
+    //Without a device, the devices none of whose addresses answered for days: those never seen first, then the oldest.
+    //A device without an address is never pinged, so it is not listed.
+    [Test]
+    public async Task LastSeenListsTheDevicesNotSeenForDays() {
+        string recent = Host(), stale = Host(), older = Host(), never = Host(), oneOld = Host(), oneRecent = Host();
+        using Devices devices = new Devices();
+        devices.Add("recent", ("name", "recent-1"), ("ip", recent));
+        devices.Add("stale", ("name", "stale-1"), ("ip", stale));
+        devices.Add("older", ("name", "older-1"), ("hostname", older));
+        devices.Add("never", ("name", "never-1"), ("ip", never));
+        devices.Add("both", ("name", "both-1"), ("ip", $"{oneOld}; {oneRecent}"));
+        devices.Add("plain", ("name", "plain-1"), ("type", "Workstation"));
+
+        using LastSeenRecords records = new LastSeenRecords();
+        records.Seen(recent);
+        records.Seen(oneRecent);
+        records.Write(stale, DateTime.Now.AddDays(-40));
+        records.Write(older, DateTime.Now.AddDays(-100));
+        records.Write(oneOld, DateTime.Now.AddDays(-60));
+
+        SignIn(Auth.PopulateAccessPath(["ares:write", "manage hosts:write", "devices:read"]));
+        async Task<JsonElement> List(object arguments) =>
+            JsonDocument.Parse(ToolResults((await ChatAsync(LOAD_TOOLS, ToolCall("last_seen", arguments), ANSWER))[^1]).Single()).RootElement;
+
+        JsonElement month = await List(new { });
+        JsonElement[] unseen = month.GetProperty("devices").EnumerateArray().ToArray();
+        JsonElement quarter = await List(new { days = 90 });
+        JsonElement all = await List(new { days = 3650 });
+
+        Assert.Multiple(() => {
+            Assert.That(month.GetProperty("days").GetInt32(), Is.EqualTo(30));
+            Assert.That(unseen.Select(device => device.GetProperty("device").GetString()), Is.EqualTo(new[] { "never-1", "older-1", "stale-1" }));
+            Assert.That(month.GetProperty("total").GetInt32(), Is.EqualTo(3));
+            Assert.That(unseen[0].GetProperty("lastSeen").GetString(), Is.EqualTo("never"));
+            Assert.That(unseen[1].GetProperty("ago").GetString(), Is.EqualTo("100 days ago"));
+            Assert.That(quarter.GetProperty("devices").EnumerateArray().Select(device => device.GetProperty("device").GetString()), Is.EqualTo(new[] { "never-1", "older-1" }));
+            Assert.That(all.GetProperty("total").GetInt32(), Is.EqualTo(1));
+        });
+    }
+
+    //Without the devices database, a device is found by its file alone, and the devices are not listed.
+    [Test]
+    public async Task LastSeenListsTheDevicesOnlyWithTheirDatabase() {
+        using Devices devices = new Devices();
+        devices.Add("server", ("name", "server-1"), ("ip", Host()));
+        SignIn(Auth.PopulateAccessPath(["ares:write", "manage hosts:write"]));
+
+        using JsonDocument list = JsonDocument.Parse(ToolResults((await ChatAsync(LOAD_TOOLS, ToolCall("last_seen", new { }), ANSWER))[^1]).Single());
+        using JsonDocument byFile = JsonDocument.Parse(ToolResults((await ChatAsync(LOAD_TOOLS, ToolCall("last_seen", new { device = "server" }), ANSWER))[^1]).Single());
+
+        Assert.Multiple(() => {
+            Assert.That(list.RootElement.GetProperty("error").GetString(), Is.EqualTo("Give the device. Listing the devices needs access to the devices database."));
+            Assert.That(byFile.RootElement.GetProperty("addresses")[0].GetProperty("lastSeen").GetString(), Is.EqualTo("never"));
+        });
+    }
+
+    private static string Host() => $"unit-test-host-{Guid.NewGuid():N}";
 
     //A monitor's uptime and outages over its results: an outage runs from its first failed check to the next good one.
     [Test]
@@ -300,6 +388,33 @@ public class AresMonitoringTests {
             foreach (string dir in dirs) {
                 if (Directory.Exists(dir)) Directory.Delete(dir, true);
             }
+        }
+    }
+
+    //Last seen records for a test, removed after it.
+    private sealed class LastSeenRecords : IDisposable {
+        private readonly List<string> hosts = new List<string>();
+
+        public LastSeenRecords() => Directory.CreateDirectory(Data.DIR_LASTSEEN);
+
+        public void Seen(string host) {
+            hosts.Add(host);
+            LastSeen.Seen(host);
+        }
+
+        //as LastSeen writes it
+        public void Write(string host, DateTime time) => Write(host, time.ToString(Data.DATETIME_FORMAT_LONG), time);
+
+        public void Write(string host, string text, DateTime written) {
+            hosts.Add(host);
+            File.WriteAllText(RecordOf(host), text);
+            File.SetLastWriteTime(RecordOf(host), written);
+        }
+
+        private static string RecordOf(string host) => Path.Join(Data.DIR_LASTSEEN, $"{host.ToLower()}.txt");
+
+        public void Dispose() {
+            foreach (string host in hosts) File.Delete(RecordOf(host));
         }
     }
 
