@@ -47,7 +47,13 @@ internal class Program {
 
         bool configurationLoaded = Configuration.Load();
         Console.WriteLine($"{"Loading configuration",-23} {(configurationLoaded ? "Done" : "Failed"),-10}");
+
         if (!configurationLoaded) {
+            if (!LicenseAgreement.Prompt(Console.In, Console.Out)) {
+                Console.WriteLine("License agreement declined. Exiting.");
+                return;
+            }
+
             Console.WriteLine("Creating default configuration file");
             Configuration.CreateDefault();
         }

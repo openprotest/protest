@@ -53,6 +53,10 @@
   </ItemGroup>
 
   <ItemGroup>
+    <EmbeddedResource Include="..\LICENSE" LogicalName="LICENSE" Visible="false" />
+  </ItemGroup>
+
+  <ItemGroup>
     <PackageReference Include="System.DirectoryServices" Version="11.0.1" />
     <PackageReference Include="System.Management" Version="11.0.1" />
     <PackageReference Include="System.IO.Ports" Version="11.0.1" />
