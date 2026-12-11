@@ -2288,7 +2288,9 @@ class Ares extends Window {
 				this.LoadHistoryList();
 			}
 			else if (saved.pending) {
-				if (saved.pending.usage) this.SetPendingUsage(saved.pending.usage, saved.pending.context);
+				if (saved.pending.usage) {
+					this.SetPendingUsage(saved.pending.usage, saved.pending.context);
+				}
 				this.RenderPendingReasoning(saved.pending.reasoningText ?? "");
 				this.RenderPendingTools(saved.pending.tools ?? [], saved.pending.approvals ?? []);
 				this.RenderPendingResponse(saved.pending.response ?? "");
@@ -2342,13 +2344,20 @@ class Ares extends Window {
 				Ares.RenderMarkdown(reply, "Reasoning...");
 				Ares.SetPendingStatus(response, "Reasoning...");
 			}
+
 			(response.querySelector(":scope > .ares-tools") ?? reply.parentElement).before(section);
 		}
 
 		const followReasoning = content.scrollTop + content.clientHeight >= content.scrollHeight - 32;
 		Ares.RenderMarkdown(content, text);
-		if (followReasoning) content.scrollTop = content.scrollHeight;
-		if (follow) this.chatBox.scrollTop = this.chatBox.scrollHeight;
+
+		if (followReasoning) {
+			content.scrollTop = content.scrollHeight;
+		}
+
+		if (follow) {
+			this.chatBox.scrollTop = this.chatBox.scrollHeight;
+		}
 	}
 
 	RenderPendingReasoning(text) {
@@ -2358,8 +2367,6 @@ class Ares extends Window {
 		this.RenderReasoning(pending.bubble, text);
 	}
 
-	//tool results come from Pro-test, not the model, and render between the reasoning and the reply
-	//calls that wait for the user follow the results, each with its answer box
 	RenderTools(reply, tools, approvals = []) {
 		const response = reply.closest(".ares-response");
 		let section = response.querySelector(":scope > .ares-tools");
@@ -2371,25 +2378,27 @@ class Ares extends Window {
 			section = doc.createElement("div");
 			section.className = "ares-tools";
 
-			//below the reasoning, above the reply, so that while it thinks, "Thinking..." stays below the cards
 			reply.parentElement.before(section);
 		}
 
-		//the section counts the calls it shows, as next to each other, the calls of a terminal session share one card
 		const firstPending = section.querySelector(":scope > .ares-tool-pending");
 		for (const tool of (tools ?? []).slice(section._toolCount ?? 0)) {
 			const previous = firstPending ? firstPending.previousElementSibling : section.lastElementChild;
 			if (Ares.JoinSessionCard(doc, previous, tool)) continue;
 
 			const card = Ares.SessionCallKey(tool) ? Ares.CreateSessionCard(doc, [tool]) : Ares.CreateToolCard(doc, tool);
-			if (tool.image) card.querySelector(":scope > .ares-tool-body")?.prepend(this.CreateImageThumbnail(tool.image, "The remote desktop's screenshot"));
+			if (tool.image) {
+				card.querySelector(":scope > .ares-tool-body")?.prepend(this.CreateImageThumbnail(tool.image, "The remote desktop's screenshot"));
+			}
 			section.insertBefore(card, firstPending);
 		}
 		section._toolCount = Math.max(section._toolCount ?? 0, tools?.length ?? 0);
 
 		const waiting = new Set(approvals.map(approval=> approval.id));
 		for (const entry of section.querySelectorAll(":scope > .ares-tool-pending")) {
-			if (!waiting.has(entry.dataset.id)) entry.remove();
+			if (!waiting.has(entry.dataset.id)) {
+				entry.remove();
+			}
 		}
 
 		for (const approval of approvals) {
@@ -2515,9 +2524,15 @@ class Ares extends Window {
 		reply.classList.remove("ares-thinking"); //the reply takes its place, below the reasoning and the tools
 
 		Ares.RenderMarkdown(reply, text);
-		if (thinking) Ares.SetPendingStatus(response, "Thinking...");
+		if (thinking) {
+			Ares.SetPendingStatus(response, "Thinking...");
+		}
+
 		this.UpdateResponseButtons(response);
-		if (follow) this.chatBox.scrollTop = this.chatBox.scrollHeight;
+
+		if (follow) {
+			this.chatBox.scrollTop = this.chatBox.scrollHeight;
+		}
 	}
 
 	//A pending response's "Thinking...", right after the response in the chat box, so that it sticks to the bottom of the whole chat box,
@@ -2567,9 +2582,9 @@ class Ares extends Window {
 		Ares.PendingStatus(response)?.remove();
 
 		if (text !== null) {
-			//an interrupted turn is saved without its reasoning and tool results
 			response.querySelector(":scope > .ares-reasoning")?.remove();
 			response.querySelector(":scope > .ares-tools")?.remove();
+
 			const error = reply.ownerDocument.createElement("div");
 			error.className = "ares-error";
 			error.setAttribute("role", "alert");
@@ -2616,6 +2631,7 @@ class Ares extends Window {
 					: this.CreateTextBubble(message.content, incoming ? "in" : "out", incoming ? `ares:${message.agent}` : KEEP.username,
 						incoming ? `${message.agentName} - ${message.model}` : "", incoming ? "var(--clr-accent)" : KEEP.color, time,
 						incoming && message.status === "completed" ? message.requestId : null);
+
 				if (!incoming && bubble && message.screenshots > 0) {
 					bubble.appendChild(Ares.CreateImageNote(bubble.ownerDocument, message.screenshots));
 				}
@@ -2660,14 +2676,18 @@ class Ares extends Window {
 				const request = this.requests.get(saved.id);
 				const sent = pending.text ? this.CreateTextBubble(pending.text, "out", KEEP.username, "", KEEP.color, time) : this.CreateBubble("out", KEEP.username, "", KEEP.color, time);
 				if (sent && request?.requestId === pending.requestId && request.images.length) {
-					for (const image of request.images) sent.appendChild(this.CreateImageThumbnail(image));
+					for (const image of request.images) {
+						sent.appendChild(this.CreateImageThumbnail(image));
+					}
 				}
 				else if (sent && pending.screenshots > 0) {
 					sent.appendChild(Ares.CreateImageNote(sent.ownerDocument, pending.screenshots));
 				}
 
 				if (sent) {
-					for (const connection of pending.connections ?? []) sent.appendChild(Ares.CreateConnectionCard(sent.ownerDocument, connection, "attached"));
+					for (const connection of pending.connections ?? []) {
+						sent.appendChild(Ares.CreateConnectionCard(sent.ownerDocument, connection, "attached"));
+					}
 				}
 
 				const reply = this.CreateThinkingBubble(pending.agent, pending.agentName, pending.model, time);
@@ -2772,6 +2792,7 @@ class Ares extends Window {
 				method: "POST",
 				signal: controller.signal
 			});
+
 			if (response.status !== 200) LOADER.HttpErrorHandler(response.status);
 
 			const result = await response.json();
@@ -3034,8 +3055,14 @@ class Ares extends Window {
 		const nowString = Ares.FormatTimestamp(now);
 
 		const bubble = this.CreateTextBubble(shown, "out", KEEP.username, "", KEEP.color, nowString);
-		for (const image of images) bubble.appendChild(this.CreateImageThumbnail(image));
-		for (const attachment of attached) bubble.appendChild(Ares.CreateConnectionCard(bubble.ownerDocument, attachment, "attached"));
+		for (const image of images) {
+			bubble.appendChild(this.CreateImageThumbnail(image));
+		}
+
+		for (const attachment of attached) {
+			bubble.appendChild(Ares.CreateConnectionCard(bubble.ownerDocument, attachment, "attached"));
+		}
+		
 		bubble.style.color = "var(--clr-pane)";
 		bubble.style.backgroundColor = "transparent";
 		bubble.style.boxShadow = "var(--clr-pane) 0 0 0 2px inset";
@@ -3521,7 +3548,6 @@ class Ares extends Window {
 			view?.render(doc, body, args, result, tool);
 		}
 
-		//unknown tools and unexpected results show the raw result. A one-line view's header may say all of its result
 		if (!body.childElementCount && !view?.oneLine?.(result)) {
 			const raw = doc.createElement("pre");
 			raw.className = "ares-tool-raw";
@@ -3569,20 +3595,24 @@ class Ares extends Window {
 		return note;
 	}
 
-	//one row per host, in the order given. Status maps each result value to {color, text}, or to null to skip it
 	static RenderHostRows(doc, body, hosts, result, Status) {
 		if (!Array.isArray(result)) return;
 
 		result.forEach((value, i)=> {
 			const status = Status(value);
-			if (status) body.appendChild(Ares.CreateToolRow(doc, status.color, hosts[i] || `Host ${i + 1}`, status.text));
+			if (status) {
+				body.appendChild(Ares.CreateToolRow(doc, status.color, hosts[i] || `Host ${i + 1}`, status.text));
+			}
 		});
 	}
 
 	static PingStatus(value) {
 		if (typeof value !== "number") return null;
 		if (value >= 0) return {color:UI.PingColor_LightDark(value), text:`${value} ms`};
-		return value === -1 ? {color:"var(--clr-error)", text:"No reply"} : {color:"var(--clr-orange)", text:"Error"};
+
+		return value === -1
+			? {color:"var(--clr-error)", text:"No reply"}
+			: {color:"var(--clr-orange)", text:"Error"};
 	}
 
 	static MacStatus(value) {
@@ -3720,9 +3750,10 @@ class Ares extends Window {
 		}
 
 		for (const disk of Array.isArray(result.disks) ? result.disks : []) {
-			const trend = typeof disk.daysUntilFull === "number" ? `full in ${disk.daysUntilFull} days`
-				: disk.gbPerDay === 0 ? "steady"
-				: typeof disk.gbPerDay === "number" ? `${disk.gbPerDay > 0 ? "+" : ""}${disk.gbPerDay} GB a day` : null;
+			const trend = typeof disk.daysUntilFull === "number"
+				? `full in ${disk.daysUntilFull} days` : disk.gbPerDay === 0
+				? "steady" : typeof disk.gbPerDay === "number"
+				? `${disk.gbPerDay > 0 ? "+" : ""}${disk.gbPerDay} GB a day` : null;
 			body.appendChild(Ares.CreateToolRow(doc, Ares.LevelColor(disk.percent), String(disk.drive ?? ""), `${disk.percent}% of ${disk.totalGB} GB`, trend));
 		}
 
@@ -3768,9 +3799,11 @@ class Ares extends Window {
 
 		for (const monitor of result.monitors) {
 			const status = String(monitor.status ?? "");
-			const color = monitor.enabled === false || status === "not checked yet" ? "rgb(128,148,168)"
-				: status.startsWith("up") || status === "valid certificate" ? Ares.GOOD_COLOR
-				: status.includes("expires") ? "var(--clr-warning)" : "var(--clr-error)";
+			const color = monitor.enabled === false || status === "not checked yet"
+				? "rgb(128,148,168)" : status.startsWith("up") || status === "valid certificate"
+				? Ares.GOOD_COLOR : status.includes("expires")
+				? "var(--clr-warning)" : "var(--clr-error)";
+			
 			const uptime = typeof monitor.uptime === "number" ? `${monitor.uptime}% up` : null;
 			const outages = monitor.outages > 0 ? `${monitor.outages} outage${monitor.outages === 1 ? "" : "s"}` : null;
 			const row = Ares.CreateToolRow(doc, color, String(monitor.name ?? ""), monitor.enabled === false ? `${status}, disabled` : status, [uptime, outages].filter(Boolean).join(" \u00b7 ") || null);
@@ -4054,8 +4087,13 @@ class Ares extends Window {
 	}
 
 	static RemoteTarget(args, session) {
-		const what = !session ? `$ ${args.command ?? ""}`
-			: args.input ? `$ ${args.input}` : args.interrupt ? "Ctrl+C" : args.close ? "Close" : args.session ? "Read output" : "Open";
+		const what = !session
+			? `$ ${args.command ?? ""}` : args.input
+			? `$ ${args.input}` : args.interrupt
+			? "Ctrl+C" : args.close
+			? "Close" : args.session
+			? "Read output" : "Open";
+
 		//the vault credential it logs in with, in place of the device's saved login. A call to an open session logs in with nothing
 		const credential = args.credential && !args.session ? `credential ${args.credential}` : null;
 		return [args.device || args.host || args.port, credential, what].filter(Boolean).join(" \u00b7 ");
@@ -4167,8 +4205,12 @@ class Ares extends Window {
 		});
 
 		//a session A.R.E.S. reused may be in a window already, or be one the user opened there
-		if (result.window) Ares.ApplySessionState(actions, "window");
-		else if (result.takenOver) Ares.ApplySessionState(actions, "takenover");
+		if (result.window) {
+			Ares.ApplySessionState(actions, "window");
+		}
+		else if (result.takenOver) {
+			Ares.ApplySessionState(actions, "takenover");
+		}
 
 		//once the card is in the chat, which follows its rendering
 		queueMicrotask(()=> Ares.ShowNewestSessionActions(actions));
@@ -4184,7 +4226,9 @@ class Ares extends Window {
 
 	static ApplySessionStateToAll(doc, session, state) {
 		for (const actions of doc.querySelectorAll(".ares-tool-actions[data-session]")) {
-			if (actions.dataset.session === session) Ares.ApplySessionState(actions, state);
+			if (actions.dataset.session === session) {
+				Ares.ApplySessionState(actions, state);
+			}
 		}
 	}
 
@@ -4981,6 +5025,7 @@ class Ares extends Window {
 			this.tokenCounter.hidden = hidden;
 			this.LayoutComposer(); //the chat makes room for it
 		}
+
 		if (hidden) return;
 
 		const text = `${usage.estimated ? "~" : ""}${Ares.FormatTokens(usage.total)} tokens`;
@@ -4995,6 +5040,7 @@ class Ares extends Window {
 			this.contextPie.hidden = !known;
 			this.LayoutComposer();
 		}
+
 		if (!known) return;
 
 		const path = Ares.ContextPiePath(context / size);

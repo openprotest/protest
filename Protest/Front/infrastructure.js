@@ -1513,7 +1513,7 @@ class Infrastructure extends Tabs {
 
 		if (this.isClosed || this.args !== "ares") return;
 		const isOllama = provider.type === "ollama";
-		const dialog = this.DialogBox(isOllama ? "526px" : "420px");
+		const dialog = this.DialogBox(isOllama ? "526px" : "424px");
 		if (dialog === null) return;
 		const {okButton, innerBox} = dialog;
 		okButton.value = "Save";
@@ -1690,18 +1690,22 @@ class Infrastructure extends Tabs {
 				nameInput.focus();
 				return;
 			}
+
 			nameInput.required = false;
 			if (!current && !isOllama && keyInput.value.trim().length === 0) {
 				keyInput.required = true;
 				keyInput.focus();
 				return;
 			}
+
 			keyInput.required = false;
 			if (isOllama && !contextInput.checkValidity()) {
 				contextInput.focus();
 				return;
 			}
+
 			okButton.disabled = true;
+
 			try {
 				const response = await fetch("config/ares/save", {
 					method: "POST",
@@ -1718,7 +1722,9 @@ class Infrastructure extends Tabs {
 						titleModel: titleModelInput.value
 					})
 				});
+
 				if (response.status !== 200) LOADER.HttpErrorHandler(response.status);
+
 				const json = await response.json();
 				if (json.error) throw json.error;
 				keyInput.value = "";
@@ -2679,7 +2685,6 @@ class Infrastructure extends Tabs {
 			authPasswordOptionsBox.appendChild(authPasswordStampButton);
 		}
 
-
 		const privacyAlgorithmLabel = document.createElement("div");
 		privacyAlgorithmLabel.style.gridArea = "10 / 2";
 		privacyAlgorithmLabel.textContent = "Privacy algorithm:";
@@ -2703,7 +2708,6 @@ class Infrastructure extends Tabs {
 		privacyPasswordInput.type = "password";
 		//privacyPasswordInput.placeholder = object ? "unchanged" : "";
 		innerBox.append(privacyPasswordLabel, privacyPasswordInput);
-
 
 		const privacyPasswordOptionsBox = document.createElement("div");
 		privacyPasswordOptionsBox.style.gridArea = "11 / 4";
@@ -2810,7 +2814,7 @@ class Infrastructure extends Tabs {
 		}
 
 		versionInput.onchange = versionInput.oninput = ()=> {
-			let isV3 = versionInput.value == 3;
+			const isV3 = versionInput.value == 3;
 
 			communityLabel.style.visibility = !isV3 ? "visible" : "hidden";
 			communityInput.style.visibility = !isV3 ? "visible" : "hidden";
@@ -2865,9 +2869,7 @@ class Infrastructure extends Tabs {
 			}
 
 			let isV3 = versionInput.value == 3;
-
 			let requiredFieldMissing = false;
-
 			let requiredFields;
 
 			if (isNew) {
