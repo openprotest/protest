@@ -3453,6 +3453,20 @@ class Ares extends Window {
 			target : args=> [args.device ?? args.user, `${args.days ?? 90} days`].filter(Boolean).join(" \u00b7 "),
 			render : (doc, body, args, result)=> Ares.RenderChangeResult(doc, body, result)
 		},
+		network_zones : {
+			label  : "Zones",
+			wide   : true,
+			icon   : "mono/router.svg",
+			target : args=> args.address ? String(args.address) : "All zones",
+			render : (doc, body, args, result)=> Ares.RenderRangeResult(doc, body, result?.zones, result, zone=> zone.color, zone=> zone.vlan ? `VLAN ${zone.vlan}` : null)
+		},
+		dhcp_ranges : {
+			label  : "DHCP ranges",
+			wide   : true,
+			icon   : "mono/dhcp.svg",
+			target : args=> args.address ? String(args.address) : "All ranges",
+			render : (doc, body, args, result)=> Ares.RenderRangeResult(doc, body, result?.ranges, result)
+		},
 		//after many rounds of tools, or many of the calls a model asked for at once, a response asks whether to keep going,
 		//its answer stays as the card
 		keep_going : {
@@ -3851,6 +3865,27 @@ class Ares extends Window {
 		}
 		else if (result.total > result.changes.length) {
 			body.appendChild(Ares.CreateToolNote(doc, `The newest ${result.changes.length} of ${result.total} changes`));
+		}
+	}
+
+	//one row a zone or a DHCP range: its name, its range as entered, then its detail, and its first and last addresses when they differ from it
+	static RenderRangeResult(doc, body, entries, result, Color = ()=> null, Detail = ()=> null) {
+		if (!Array.isArray(entries)) return;
+
+		for (const entry of entries) {
+			const asEntered = String(entry.network ?? "");
+			const range = entry.range && entry.range.replace(/\s/g, "") !== asEntered.replace(/\s/g, "") ? entry.range : null;
+			const detail = [Detail(entry), range].filter(Boolean).join(" \u00b7 ");
+			const row = Ares.CreateToolRow(doc, Color(entry), String(entry.name ?? ""), asEntered, detail || null);
+			row.querySelector(".ares-tool-detail").title = detail;
+			body.appendChild(row);
+		}
+
+		if (result.message) {
+			body.appendChild(Ares.CreateToolNote(doc, result.message));
+		}
+		else if (result.total > entries.length) {
+			body.appendChild(Ares.CreateToolNote(doc, `Showing ${entries.length} of ${result.total}`));
 		}
 	}
 

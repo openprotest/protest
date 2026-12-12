@@ -192,6 +192,7 @@ public class AresToolTests {
     [TestCase("rustdesk:write", new[] { "remote_desktop" })]
     [TestCase("manage hosts:write", new[] { "device_history", "last_seen", "wake_device" })]
     [TestCase("manage users:write", new[] { "user_lockout" })]
+    [TestCase("infrastructure:write", new[] { "network_zones", "dhcp_ranges" })]
     public async Task EachPermissionOffersItsTools(string permission, string[] tools) {
         string[] expected = tools.Where(tool => !(tool is "wmi_query" or "user_lockout" || tool.StartsWith("winrm_")) || OperatingSystem.IsWindows()).ToArray();
         SignIn(Auth.PopulateAccessPath(["ares:write", permission]));
@@ -1572,6 +1573,88 @@ public class AresToolTests {
             Assert.That(Summary(lockedAt).GetProperty("lockedOut").GetBoolean(), Is.True);
             Assert.That(Summary(lockedAt).GetProperty("lockedOutAt").GetString(), Is.EqualTo(DateTimeOffset.FromFileTime(lockedAt).ToLocalTime().ToString("yyyy-MM-dd HH:mm")));
         });
+    }
+
+    //Zones and DHCP ranges as the Infrastructure window keeps them, a subnet or first and last addresses, read as Pro-test's windows read them.
+    //Given an address, only the entries that contain it, the narrowest zone first.
+    [Test]
+    public async Task ZonesAndDhcpRangesAreReadAsTheWindowsReadThem() {
+        using InfrastructureLists lists = new InfrastructureLists(
+            "[{\"name\":\"Office\",\"network\":\"10.0.0.1/16\",\"vlan\":\"10\",\"color\":\"#2080f0\"},"
+            + "{\"name\":\"Servers\",\"network\":\"10.0.5.0 - 10.0.5.63\",\"vlan\":20,\"color\":\"#f04020\"},"
+            + "{\"name\":\"Mistyped\",\"network\":\"10.0.0.1/33\",\"vlan\":\"\"}]",
+            "[{\"name\":\"Clients\",\"network\":\"10.0.1.100-10.0.1.199\"}]");
+        SignIn(Auth.PopulateAccessPath(["ares:write", "infrastructure:write"]));
+
+        JsonElement zones = await CallAsync("network_zones", "{}");
+        JsonElement[] all = zones.GetProperty("zones").EnumerateArray().ToArray();
+        JsonElement server = await CallAsync("network_zones", "{\"address\":\"10.0.5.20\"}");
+        JsonElement outside = await CallAsync("network_zones", "{\"address\":\"192.168.1.1\"}");
+        JsonElement dynamic = await CallAsync("dhcp_ranges", "{\"address\":\"10.0.1.150\"}");
+        JsonElement fixedAddress = await CallAsync("dhcp_ranges", "{\"address\":\"10.0.1.20\"}");
+        JsonElement hostname = await CallAsync("dhcp_ranges", "{\"address\":\"server-1\"}");
+
+        Assert.Multiple(() => {
+            Assert.That(zones.GetProperty("total").GetInt32(), Is.EqualTo(3));
+            Assert.That(all[0].GetProperty("range").GetString(), Is.EqualTo("10.0.0.0 - 10.0.255.255"));
+            Assert.That(all[0].GetProperty("vlan").GetString(), Is.EqualTo("10"));
+            Assert.That(all[1].GetProperty("vlan").GetString(), Is.EqualTo("20"));
+            Assert.That(all[1].GetProperty("color").GetString(), Is.EqualTo("#f04020"));
+            Assert.That(all[2].TryGetProperty("range", out _), Is.False, "not a range the windows read");
+            Assert.That(all[2].TryGetProperty("vlan", out _), Is.False);
+            Assert.That(server.GetProperty("zones").EnumerateArray().Select(zone => zone.GetProperty("name").GetString()), Is.EqualTo(new[] { "Servers", "Office" }));
+            Assert.That(outside.GetProperty("message").GetString(), Is.EqualTo("No network zone contains 192.168.1.1."));
+            Assert.That(dynamic.GetProperty("inDhcpRange").GetBoolean(), Is.True);
+            Assert.That(dynamic.GetProperty("ranges")[0].GetProperty("range").GetString(), Is.EqualTo("10.0.1.100 - 10.0.1.199"));
+            Assert.That(fixedAddress.GetProperty("inDhcpRange").GetBoolean(), Is.False);
+            Assert.That(fixedAddress.GetProperty("message").GetString(), Is.EqualTo("No DHCP range contains 10.0.1.20."));
+            Assert.That(hostname.GetProperty("error").GetString(), Is.EqualTo("Give an IPv4 address, such as 10.0.0.5."));
+        });
+    }
+
+    //No lists yet is an answer, not an error.
+    [Test]
+    public async Task NoZonesOrDhcpRangesSaySo() {
+        using InfrastructureLists lists = new InfrastructureLists(null, null);
+        SignIn(Auth.PopulateAccessPath(["ares:write", "infrastructure:write"]));
+
+        JsonElement zones = await CallAsync("network_zones", "{}");
+        JsonElement ranges = await CallAsync("dhcp_ranges", "{}");
+
+        Assert.Multiple(() => {
+            Assert.That(zones.GetProperty("message").GetString(), Is.EqualTo("There are no network zones."));
+            Assert.That(ranges.GetProperty("message").GetString(), Is.EqualTo("There are no DHCP ranges."));
+            Assert.That(ranges.TryGetProperty("inDhcpRange", out _), Is.False);
+        });
+    }
+
+    private async Task<JsonElement> CallAsync(string tool, string arguments) =>
+        JsonDocument.Parse(ToolResults((await ChatAsync(LOAD_TOOLS, ToolCall(tool, arguments), ANSWER))[^1]).Single()).RootElement;
+
+    //The Infrastructure window's lists for a test, null for none, and the earlier ones put back after it.
+    private sealed class InfrastructureLists : IDisposable {
+        private readonly string? earlierZones = File.Exists(Data.FILE_ZONES) ? File.ReadAllText(Data.FILE_ZONES) : null;
+        private readonly string? earlierRanges = File.Exists(Data.FILE_DHCP_RANGE) ? File.ReadAllText(Data.FILE_DHCP_RANGE) : null;
+
+        public InfrastructureLists(string? zones, string? ranges) {
+            Directory.CreateDirectory(Data.DIR_DATA);
+            Write(Data.FILE_ZONES, zones);
+            Write(Data.FILE_DHCP_RANGE, ranges);
+        }
+
+        private static void Write(string file, string? text) {
+            if (text is null) {
+                File.Delete(file);
+            }
+            else {
+                File.WriteAllText(file, text);
+            }
+        }
+
+        public void Dispose() {
+            Write(Data.FILE_ZONES, earlierZones);
+            Write(Data.FILE_DHCP_RANGE, earlierRanges);
+        }
     }
 
     private void SignIn(HashSet<string> accessPath) {

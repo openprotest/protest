@@ -54,8 +54,13 @@ internal static partial class Core {
     //an empty string for a malformed request, or what the user reads.
     private static string ReadFrames(JsonElement root, out Frame[] frames) {
         frames = [];
-        if (!root.TryGetProperty("frames", out JsonElement values) || values.ValueKind == JsonValueKind.Null) return null;
-        if (values.ValueKind != JsonValueKind.Array || values.GetArrayLength() > MAX_FRAMES) return String.Empty;
+        if (!root.TryGetProperty("frames", out JsonElement values) || values.ValueKind == JsonValueKind.Null) {
+            return null;
+        }
+
+        if (values.ValueKind != JsonValueKind.Array || values.GetArrayLength() > MAX_FRAMES) {
+            return String.Empty;
+        }
 
         frames = values.EnumerateArray().Select(value => value.ValueKind == JsonValueKind.String ? ReadFrame(value.GetString()) : null).ToArray();
         return frames.Any(frame => frame is null) ? $"Each image must be a JPEG or PNG of up to {MAX_FRAME_BYTES / 1024 / 1024} MB." : null;

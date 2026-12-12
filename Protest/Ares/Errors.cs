@@ -45,7 +45,10 @@ internal static partial class Core {
         if (!String.IsNullOrEmpty(message)) {
             message = String.Concat(message.Where(character => !Char.IsControl(character) || character is '\n' or '\t')).Trim();
 
-            if (!String.IsNullOrEmpty(key)) message = message.Replace(key, "[redacted]", StringComparison.Ordinal);
+            if (!String.IsNullOrEmpty(key)) {
+                message = message.Replace(key, "[redacted]", StringComparison.Ordinal);
+            }
+
             message = ProviderCredentialPattern().Replace(message, "[redacted]");
 
             if (message.Length > MAX_PROVIDER_ERROR_LENGTH) {

@@ -134,11 +134,12 @@ internal static partial class Core {
 
     //A shell can also ping, resolve or trace, and models pick a shell they have over a tool they still have to load, so the network checks load with the shells.
     private static readonly ToolGroup[] toolGroups = [
-        new ToolGroup("network",    "load_network",       "network checks"),
-        new ToolGroup("database",   "load_database",      OperatingSystem.IsWindows() ? "devices and users databases, and domain users' lock-outs" : "devices and users databases"),
-        new ToolGroup("tools",      "load_tools",         "SNMP, WMI and stored logs (syslog, SNMP traps, Windows events)"),
-        new ToolGroup("remote",     "load_remote_access", "remote access", With: ["network"], Note: "Given a device, they log in to it with its saved credentials on the server, so never ask the user for a username or password."),
-        new ToolGroup("monitoring", "load_monitoring",    "monitoring history (ping, CPU, GPU, memory, disks), when devices were last seen, watchdog monitors, issues and change history")
+        new ToolGroup("network",        "load_network",        "network checks"),
+        new ToolGroup("database",       "load_database",       OperatingSystem.IsWindows() ? "devices and users databases, and domain users' lock-outs" : "devices and users databases"),
+        new ToolGroup("tools",          "load_tools",          "SNMP, WMI and stored logs (syslog, SNMP traps, Windows events)"),
+        new ToolGroup("remote",         "load_remote_access",  "remote access", With: ["network"], Note: "Given a device, they log in to it with its saved credentials on the server, so never ask the user for a username or password."),
+        new ToolGroup("monitoring",     "load_monitoring",     "monitoring history (ping, CPU, GPU, memory, disks), when devices were last seen, watchdog monitors, issues and change history"),
+        new ToolGroup("infrastructure", "load_infrastructure", "network zones (subnets and VLANs) and DHCP ranges")
     ];
 
     //Each tool runs the code behind a Pro-test route and is authorized against that route's path.
@@ -485,6 +486,30 @@ internal static partial class Core {
             Defaults    : new Dictionary<string, string>(),
             Handler     : ChangeHistory,
             Prepare     : PrepareChanges,
+            Local       : true
+        ),
+
+        new Tool(
+            Name        : "network_zones",
+            Group       : "infrastructure",
+            Path        : "/config/zones/list",
+            Description : $"Pro-test's network zones, as its Infrastructure window lists them: each one's name, IP range as entered (a subnet such as 10.0.1.0/24, or first and last addresses), its first and last addresses, VLAN ID and color. Pro-test's windows color an address by its zone. Given an IPv4 address, returns only the zones that contain it, the narrowest first. At most {MAX_TOOL_ROWS}, and the total count.",
+            Parameters  : AddressParameters("to find the zones that contain it"),
+            Defaults    : new Dictionary<string, string>(),
+            Handler     : NetworkZones,
+            Exposes     : false,
+            Local       : true
+        ),
+
+        new Tool(
+            Name        : "dhcp_ranges",
+            Group       : "infrastructure",
+            Path        : "/config/dhcprange/list",
+            Description : $"The DHCP ranges entered in Pro-test's Infrastructure window, not read from the DHCP servers: each one's name, IP range as entered and its first and last addresses. Pro-test's ping window marks an address in a DHCP range. Given an IPv4 address, tells whether a DHCP range contains it (inDhcpRange) and returns only those ranges. At most {MAX_TOOL_ROWS}, and the total count.",
+            Parameters  : AddressParameters("to find whether a DHCP range contains it"),
+            Defaults    : new Dictionary<string, string>(),
+            Handler     : DhcpRanges,
+            Exposes     : false,
             Local       : true
         ),
 
@@ -962,6 +987,7 @@ internal static partial class Core {
             if (!names.TryGetValue(property.Name, out string name)) {
                 return Refused($"The {tool.Name} tool has no parameter named {property.Name}. Its parameters are {String.Join(", ", names.Values)}.");
             }
+
             if (shown.ContainsKey(name)) {
                 return Refused($"The {tool.Name} parameter {name} is given more than once. Give each parameter once.");
             }
@@ -993,22 +1019,23 @@ internal static partial class Core {
         string failure = null;
         if (prepared.Refusal is null && allowed == true) {
             try {
-                (output, screenshot) = prepared.Tool.Screen is not null ? prepared.Tool.Screen(ctx, prepared.Parameters, context)
+                (output, screenshot) = prepared.Tool.Screen is not null
+                    ? prepared.Tool.Screen(ctx, prepared.Parameters, context)
                     : (prepared.Tool.Handler(ctx, prepared.Parameters), null);
             }
-            //A tool that throws fails its call, not the response: the model reads why, like any other tool error. Its own messages are
-            //meant for the model, anything else is logged whole, where it came from
             catch (Exception ex) when (ex is not OperationCanceledException) {
-                if (ex is not InvalidOperationException) Logger.Error($"A.R.E.S. tool {prepared.Tool.Name}: {ex}");
+                if (ex is not InvalidOperationException) {
+                    Logger.Error($"A.R.E.S. tool {prepared.Tool.Name}: {ex}");
+                }
                 failure = ex is InvalidOperationException ? ex.Message : $"The {prepared.Tool.Name} tool failed: {ex.Message}";
             }
         }
 
-        string result = prepared.Refusal is not null ? JsonSerializer.Serialize(new { error = prepared.Refusal })
-            : allowed is null ? JsonSerializer.Serialize(new { error = "The user did not answer, so the tool did not run.", denied = true })
-            : allowed == false ? JsonSerializer.Serialize(new { error = "The user denied this tool call.", denied = true })
-            : failure is not null ? JsonSerializer.Serialize(new { error = failure })
-            : Encoding.UTF8.GetString(output ?? Data.CODE_INVALID_ARGUMENT.Array);
+        string result = prepared.Refusal is not null
+            ? JsonSerializer.Serialize(new { error = prepared.Refusal }) : allowed is null
+            ? JsonSerializer.Serialize(new { error = "The user did not answer, so the tool did not run.", denied = true }) : allowed == false
+            ? JsonSerializer.Serialize(new { error = "The user denied this tool call.", denied = true }) : failure is not null
+            ? JsonSerializer.Serialize(new { error = failure }) : Encoding.UTF8.GetString(output ?? Data.CODE_INVALID_ARGUMENT.Array);
 
         return new ToolResult(prepared.Tool.Name, prepared.Arguments, result, prepared.Id, screenshot, prepared.Kind);
     }
