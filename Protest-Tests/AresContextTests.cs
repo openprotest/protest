@@ -24,6 +24,11 @@ public class AresContextTests {
             Assert.That(Ares.FallbackContextWindow("openai", "gpt-5"), Is.EqualTo(400_000));
             Assert.That(Ares.FallbackContextWindow("openai", "gpt-6.2-sol"), Is.EqualTo(1_050_000));
             Assert.That(Ares.FallbackContextWindow("openai", "an-unlisted-model"), Is.Null);
+            Assert.That(Ares.FallbackContextWindow("openai", "gpt-4o"), Is.EqualTo(128_000), "matched whole");
+            Assert.That(Ares.FallbackContextWindow("openai", "gpt-5-2025-08-07"), Is.EqualTo(400_000), "snapshot");
+            Assert.That(Ares.FallbackContextWindow("openai", "gpt-6.3-astra"), Is.EqualTo(1_050_000), "newer version");
+            Assert.That(Ares.FallbackContextWindow("openai", "gpt-5.4-mini"), Is.EqualTo(400_000), "newer version, its own family");
+            Assert.That(Ares.FallbackContextWindow("openai", "o1-mini"), Is.Null, "older than its family's first");
         });
     }
 

@@ -1,7 +1,6 @@
 using System.Net.Http;
 using System.Text;
 using System.Text.Json;
-using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
 
@@ -12,31 +11,53 @@ internal static partial class Core {
     //Presentation order for provider-advertised levels. Unfamiliar values are kept.
     private static readonly string[] reasoningLevelOrder = ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
 
-    [GeneratedRegex(@"-\d{4}-\d{2}-\d{2}$")]
-    private static partial Regex ModelSnapshotSuffix();
+    //The reasoning levels of models whose APIs do not list them, where they changed in a family: a newer version takes the levels
+    //of the newest line of its family before it, so a release needs a line only when its levels differ from that one's.
+    //https://developers.openai.com/api/docs/models
+    private static readonly (string Model, string[] Levels)[] openAiReasoning = [
+        ("o1",            ["low", "medium", "high"]),
+        ("o3-mini",       ["low", "medium", "high"]),
+        ("gpt-5",         ["minimal", "low", "medium", "high"]),
+        ("gpt-5-mini",    ["minimal", "low", "medium", "high"]),
+        ("gpt-5-nano",    ["minimal", "low", "medium", "high"]),
+        ("gpt-5.1",       ["none", "low", "medium", "high"]),
+        ("gpt-5.2",       ["none", "low", "medium", "high", "xhigh"]),
+        ("gpt-6-luna",    ["none", "low", "medium", "high", "xhigh"]),
+        ("gpt-6-astra",   ["low", "medium", "high", "xhigh", "max"]),
+        ("gpt-6.2-astra", ["low", "medium", "high", "xhigh"]),
+        ("gpt-6.3-astra", ["low", "medium", "high", "xhigh", "max"]),
+        ("gpt-6-sol",     ["none", "low", "medium", "high", "xhigh", "max"]),
+        ("gpt-6.1-sol",   ["low", "medium", "high", "xhigh", "max"]),
+        ("gpt-6.2-sol",   ["low", "medium", "high", "xhigh"]),
+    ];
 
-    //Fallbacks for known models whose APIs do not return a list of reasoning levels.
-    private static string[] FallbackReasoningOptions(string type, string model) {
-        string name = ModelSnapshotSuffix().Replace(model, String.Empty);
-        return (type, name) switch {
-            ("openai", "o1" or "o3" or "o3-mini" or "o4-mini") => ["low", "medium", "high"],
-            ("openai", "gpt-5" or "gpt-5-mini" or "gpt-5-nano") => ["minimal", "low", "medium", "high"],
-            ("openai", "gpt-5.1") => ["none", "low", "medium", "high"],
-            ("openai", "gpt-5.2" or "gpt-5.4" or "gpt-5.5" or "gpt-6-luna") => ["none", "low", "medium", "high", "xhigh"],
-            ("openai", "gpt-6.2-astra" or "gpt-6.2-sol") => ["low", "medium", "high", "xhigh"],
-            ("openai", "gpt-6-astra" or "gpt-6.1-sol") => ["low", "medium", "high", "xhigh", "max"],
-            ("openai", "gpt-6-sol") => ["none", "low", "medium", "high", "xhigh", "max"],
-            ("xai", "grok-4.6" or "grok-4.7") => ["low", "medium", "high", "xhigh"],
-            ("xai", "grok-4.5") => ["low", "medium", "high"],
-            ("google", "gemini-4-neon" or "gemini-4-hydrogen") => ["low", "medium", "high", "xhigh"],
-            ("google", "gemini-4-carbon" or "gemini-4-argon" or "gemini-3.8-flash" or "gemini-3.1-pro-preview") => ["low", "medium", "high"],
-            ("google", "gemini-3.6-flash" or "gemini-3.5-flash-lite" or "gemini-3.1-flash-lite" or "gemini-3-flash-preview") => ["minimal", "low", "medium", "high"],
-            ("google", "gemini-3-pro-preview") => ["low", "high"],
-            ("google", "gemini-2.5-pro") => ["low", "medium", "high"],
-            ("google", "gemini-2.5-flash" or "gemini-2.5-flash-lite") => ["none", "low", "medium", "high"],
-            _ => []
-        };
-    }
+    //https://ai.google.dev/gemini-api/docs/models
+    private static readonly (string Model, string[] Levels)[] googleReasoning = [
+        ("gemini-2.5-flash",       ["none", "low", "medium", "high"]),
+        ("gemini-3-flash-preview", ["minimal", "low", "medium", "high"]),
+        ("gemini-3.8-flash",       ["low", "medium", "high"]),
+        ("gemini-2.5-flash-lite",  ["none", "low", "medium", "high"]),
+        ("gemini-3.1-flash-lite",  ["minimal", "low", "medium", "high"]),
+        ("gemini-2.5-pro",         ["low", "medium", "high"]),
+        ("gemini-3-pro-preview",   ["low", "high"]),
+        ("gemini-3.1-pro-preview", ["low", "medium", "high"]),
+        ("gemini-4-neon",          ["low", "medium", "high", "xhigh"]),
+        ("gemini-4-hydrogen",      ["low", "medium", "high", "xhigh"]),
+        ("gemini-4-carbon",        ["low", "medium", "high"]),
+        ("gemini-4-argon",         ["low", "medium", "high"]),
+    ];
+
+    private static readonly (string Model, string[] Levels)[] xaiReasoning = [
+        ("grok-4.5", ["low", "medium", "high"]),
+        ("grok-4.6", ["low", "medium", "high", "xhigh"]),
+    ];
+
+    private static string[] FallbackReasoningOptions(string type, string model) => type switch {
+        "openai" => Inherit(model, openAiReasoning, []),
+        "google" => Inherit(model, googleReasoning, []),
+        "xai"    => Inherit(model, xaiReasoning, []),
+        _        => []
+    };
 
     internal static async Task<string[]> FetchReasoningOptionsAsync(string type, string key, string model, HttpClient client, CancellationToken token = default, string endpoint = null) {
         //These model APIs do not expose the accepted reasoning levels.
@@ -82,7 +103,6 @@ internal static partial class Core {
 
         //https://docs.x.ai/developers/rest-api-reference/inference/models
         if (type == "xai") {
-            //Null signals missing metadata. An explicitly empty list must override the fallback.
             if (!root.TryGetProperty("capabilities", out JsonElement xaiCapabilities) || xaiCapabilities.ValueKind == JsonValueKind.Null) return null;
             if (xaiCapabilities.ValueKind != JsonValueKind.Object) return [];
             if (!xaiCapabilities.TryGetProperty("reasoning_effort", out JsonElement reasoningLevels) || reasoningLevels.ValueKind == JsonValueKind.Null) return null;

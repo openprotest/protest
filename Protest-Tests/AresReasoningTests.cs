@@ -15,9 +15,26 @@ public class AresReasoningTests {
     [TestCase("openai", "gpt-6.2-astra", "low,medium,high,xhigh")]
     [TestCase("openai", "gpt-6.2-astra-2026-11-17", "low,medium,high,xhigh")]
     [TestCase("openai", "future-model", "")]
+    [TestCase("openai", "gpt-6.3-astra", "low,medium,high,xhigh,max")]
+    [TestCase("openai", "gpt-5.5-2026-04-23", "none,low,medium,high,xhigh")]
+    [TestCase("openai", "o4-mini", "low,medium,high")]
+    //Unlisted versions take the newest listed one of their family before them, none when there is none before them.
+    [TestCase("openai", "gpt-6.4-astra", "low,medium,high,xhigh,max")]
+    [TestCase("openai", "gpt-7-sol-2027-03-01", "low,medium,high,xhigh")]
+    [TestCase("openai", "gpt-5.10", "none,low,medium,high,xhigh")]
+    [TestCase("openai", "o1-mini", "")]
+    [TestCase("openai", "gpt-4.1", "")]
+    [TestCase("openai", "gpt-4o", "")]
+    [TestCase("openai", "gpt-5-pro", "")]
+    [TestCase("openai", "ft:o4-mini-2025-04-16:organization:custom:id", "")]
     [TestCase("google", "gemini-2.5-flash", "none,low,medium,high")]
     [TestCase("google", "gemini-4-hydrogen", "low,medium,high,xhigh")]
     [TestCase("google", "gemini-4-hydrogen-2026-11-17", "low,medium,high,xhigh")]
+    [TestCase("google", "models/gemini-3-flash-preview", "minimal,low,medium,high")]
+    [TestCase("google", "gemini-2.5-flash-preview-09-2025", "none,low,medium,high")]
+    [TestCase("google", "gemini-3.6-flash", "minimal,low,medium,high")]
+    [TestCase("google", "gemini-4.1-neon", "low,medium,high,xhigh")]
+    [TestCase("google", "gemini-2.0-flash", "")]
     [TestCase("google", "future-model", "")]
     public async Task ProvidersWithoutReasoningMetadataUseModelFallbacksWithoutRequests(string type, string model, string expected) {
         using HttpClient client = new(new Handler(_ => throw new InvalidOperationException("No capability or inference request expected")));
@@ -125,7 +142,9 @@ public class AresReasoningTests {
 
     //Unstored, the reasoning of a model that reasons comes back encrypted, to go with its tool calls. Other models refuse to include it.
     [TestCase("gpt-6.2-astra", true)]
+    [TestCase("gpt-6.4-astra", true)]
     [TestCase("gpt-5-2025-08-07", true)]
+    [TestCase("o1-mini", false)]
     [TestCase("gpt-4.1", false)]
     [TestCase("ft:gpt-4o-2024-08-06:organization:custom:id", false)]
     public async Task OpenAiReasoningModelsGetTheirReasoningEncrypted(string model, bool encrypted) {

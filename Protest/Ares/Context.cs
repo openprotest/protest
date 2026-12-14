@@ -20,16 +20,27 @@ internal static partial class Core {
     private static long? Tokens(JsonElement element, string name) =>
         element.TryGetProperty(name, out JsonElement value) && value.ValueKind == JsonValueKind.Number && value.TryGetInt64(out long tokens) && tokens > 0 ? tokens : null;
 
-    //OpenAI's model API does not say, its model pages do.
+    //OpenAI's model API does not say, its model pages do. Where it changed in a family: a newer version takes the window of the newest
+    //line of its family before it, so a release needs a line only when its window differs from that one's.
     //https://developers.openai.com/api/docs/models
-    internal static long? FallbackContextWindow(string type, string model) => (type, model) switch {
-        ("openai", "gpt-4o" or "gpt-4o-mini") => 128_000,
-        ("openai", "gpt-4.1" or "gpt-4.1-mini" or "gpt-4.1-nano") => 1_047_576,
-        ("openai", "o1" or "o3" or "o3-mini" or "o4-mini") => 200_000,
-        ("openai", "gpt-5" or "gpt-5-mini" or "gpt-5-nano" or "gpt-5.1" or "gpt-5.2") => 400_000,
-        ("openai", "gpt-5.4" or "gpt-5.5" or "gpt-6-luna" or "gpt-6-astra" or "gpt-6-sol" or "gpt-6.1-sol" or "gpt-6.2-astra" or "gpt-6.2-sol") => 1_050_000,
-        _ => null
-    };
+    private static readonly (string Model, long? Tokens)[] openAiContextWindows = [
+        ("gpt-4o",       128_000),
+        ("gpt-4o-mini",  128_000),
+        ("gpt-4.1",      1_047_576),
+        ("gpt-4.1-mini", 1_047_576),
+        ("gpt-4.1-nano", 1_047_576),
+        ("o1",           200_000),
+        ("o3-mini",      200_000),
+        ("gpt-5",        400_000),
+        ("gpt-5-mini",   400_000),
+        ("gpt-5-nano",   400_000),
+        ("gpt-5.4",      1_050_000),
+        ("gpt-6-luna",   1_050_000),
+        ("gpt-6-astra",  1_050_000),
+        ("gpt-6-sol",    1_050_000),
+    ];
+
+    internal static long? FallbackContextWindow(string type, string model) => type == "openai" ? Inherit(model, openAiContextWindows, null) : null;
 
     //The tokens a model takes in one request, as its provider says, or as OpenAI's pages say. An Ollama model's is the agent's context size,
     //within the model's own, or else the one it runs with, as Ollama lists its loaded models, or else the one its Modelfile sets: Ollama's
