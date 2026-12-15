@@ -725,10 +725,22 @@ internal static partial class Core {
 
         void OfferTools() {
             if (authorizedTools.Length == 0) return;
-            payload["tools"] = ProviderTools(type, toolGroups.Where(group => groups.Contains(group.Name)).SelectMany(group => loaded.Contains(group.Name)
-                ? authorizedTools.Where(tool => tool.Group == group.Name).Select(tool => DescribeRemote(tool, authorizedTools, thousandths))
-                : [ToolGateway(group, authorizedTools)]));
-            if (type == "openai" || IsOpenAiCompatible(type)) payload["tool_choice"] = "auto";
+
+            Tool[] ready = authorizedTools.Where(tool => loaded.Contains(tool.Group)).ToArray();
+            List<Tool> offered = new List<Tool>();
+            foreach (IGrouping<string, ToolGroup> shared in toolGroups.Where(group => groups.Contains(group.Name)).GroupBy(group => group.Gateway)) {
+                offered.AddRange(ready.Where(tool => shared.Any(group => group.Name == tool.Group)).Select(tool => DescribeRemote(tool, ready, authorizedTools, thousandths)));
+
+                ToolGroup[] waiting = shared.Where(group => !loaded.Contains(group.Name)).ToArray();
+                if (waiting.Length > 0) {
+                    offered.Add(ToolGateway(waiting, authorizedTools));
+                }
+            }
+
+            payload["tools"] = ProviderTools(type, offered);
+            if (type == "openai" || IsOpenAiCompatible(type)) {
+                payload["tool_choice"] = "auto";
+            }
         }
 
         OfferTools();
@@ -746,7 +758,11 @@ internal static partial class Core {
         if (type == "openai") {
             payload["store"] = false;
             payload["max_output_tokens"] = 4096;
-            if (cacheKey is not null) payload["prompt_cache_key"] = cacheKey; //it caches on its own, the key keeps a conversation's requests on the same cache
+
+            if (cacheKey is not null) { //it caches on its own, the key keeps a conversation's requests on the same cache
+                payload["prompt_cache_key"] = cacheKey;
+            }
+
             if (!String.IsNullOrEmpty(reasoning)) {
                 payload["reasoning"] = new Dictionary<string, string> { ["effort"] = reasoning };
             }
@@ -864,19 +880,29 @@ internal static partial class Core {
 
             //Before a group is loaded, a model that wants one of its tools may call the group's loader, call a tool it only knows by name, or stop with nothing:
             //providers drop calls to tools they were not given. Load the groups it asked for, or all of them when that is unclear, and ask again without keeping that attempt.
+            //One that called loaded tools next to the loaders, and nothing else, is not asked again, as it would only repeat these calls: they run in this round.
             HashSet<string> wanted = reply.Calls.Count == 0
                 ? (String.IsNullOrWhiteSpace(reply.Text) ? [..groups] : [])
                 : reply.Calls.Where(call => !authorizedTools.Any(tool => tool.Name == call.Name))
-                    .SelectMany(call => toolGroups.FirstOrDefault(group => group.Gateway == call.Name && groups.Contains(group.Name)) is ToolGroup group ? [group.Name] : groups)
-                    .ToHashSet();
+                    .SelectMany(call => AskedGroups(call, groups, loaded)).ToHashSet();
 
             wanted.ExceptWith(loaded);
 
+            bool Ready(ToolCall call) => authorizedTools.Any(tool => tool.Name == call.Name && loaded.Contains(tool.Group));
+
+            int loadedBefore = loaded.Count;
             if (wanted.Count > 0) {
+                bool runs = reply.Calls.Any(Ready) && reply.Calls.All(call => Ready(call) || IsLoader(call, groups));
                 Load(wanted);
-                OfferTools();
-                if (!String.IsNullOrWhiteSpace(reply.Text)) separate = true;
-                continue;
+
+                if (!runs) {
+                    Load(authorizedTools.Where(tool => reply.Calls.Any(call => call.Name == tool.Name)).Select(tool => tool.Group));
+                    OfferTools();
+                    if (!String.IsNullOrWhiteSpace(reply.Text)) {
+                        separate = true;
+                    }
+                    continue;
+                }
             }
 
             if (reply.Calls.Count == 0) {
@@ -897,23 +923,30 @@ internal static partial class Core {
 
             //The calls run MAX_TOOL_CALLS_PER_ROUND at a time: the user sees their results on their cards before being asked to keep going.
             //A call to a tool of a group that is not loaded yet runs directly, with the same authorization and approval.
+            //The loaders' calls have nothing to run, and no card.
+            ToolCall[] calls = reply.Calls.Where(call => !IsLoader(call, groups)).ToArray();
             List<ToolResult> results = new List<ToolResult>();
             List<string> read = new List<string>();
-            while (!stopped && results.Count < reply.Calls.Count) {
-                if (results.Count > 0 && (keepGoing is null || !await keepGoing(new { ran = results.Count, calls = reply.Calls.Count }))) {
+            while (!stopped && results.Count < calls.Length) {
+                if (results.Count > 0 && (keepGoing is null || !await keepGoing(new { ran = results.Count, calls = calls.Length }))) {
                     stopped = true;
                     break;
                 }
 
-                ToolResult[] batch = await RunToolsAsync(ctx, reply.Calls.Skip(results.Count).Take(MAX_TOOL_CALLS_PER_ROUND), approve, new ToolContext(notify, thousandths), exposure, read);
+                ToolResult[] batch = await RunToolsAsync(ctx, calls.Skip(results.Count).Take(MAX_TOOL_CALLS_PER_ROUND), approve, new ToolContext(notify, thousandths), exposure, read);
                 results.AddRange(batch);
 
                 if (onTool is not null) {
-                    foreach (ToolResult result in batch) await onTool(result);
+                    foreach (ToolResult result in batch) {
+                        await onTool(result);
+                    }
                 }
             }
 
-            if (results.Count > 0) toolRounds++;
+            //a round that only called loaders of what is loaded counts too, or it could go on without end
+            if (results.Count > 0 || !stopped) {
+                toolRounds++;
+            }
 
             foreach (string source in read) {
                 if (!exposure.Contains(source)) {
@@ -921,18 +954,20 @@ internal static partial class Core {
                 }
             }
 
-            //Stopped, the calls that did not run say so: providers want a result for every call of the round
-            ToolResult[] unrun = reply.Calls.Skip(results.Count).Select(call => new ToolResult(call.Name, call.Arguments, STOPPED_RESULT, Guid.NewGuid().ToString())).ToArray();
-            AppendToolMessages(type, requestMessages, reply, [.. results, .. unrun], screenshots);
+            //Stopped, the calls that did not run say so: providers want a result for every call of the round, in their order
+            ToolResult[] unrun = calls.Skip(results.Count).Select(call => new ToolResult(call.Name, call.Arguments, STOPPED_RESULT, Guid.NewGuid().ToString())).ToArray();
+            Queue<ToolResult> answers = new Queue<ToolResult>([.. results, .. unrun]);
+            AppendToolMessages(type, requestMessages, reply, reply.Calls.Select(call => IsLoader(call, groups)
+                ? new ToolResult(call.Name, call.Arguments, stopped ? STOPPED_RESULT : LOADED_RESULT)
+                : answers.Dequeue()).ToArray(), screenshots);
 
             if (stopped) {
                 WithoutTools();
             }
             else {
                 //The groups of the tools that ran are loaded for the next round.
-                int count = loaded.Count;
                 Load(results.Select(result => authorizedTools.First(tool => tool.Name == result.Name).Group));
-                if (loaded.Count != count) {
+                if (loaded.Count != loadedBefore) {
                     OfferTools();
                 }
             }
@@ -989,7 +1024,9 @@ internal static partial class Core {
     private static void AppendToolMessages(string type, List<object> messages, ProviderReply reply, ToolResult[] results, List<(int index, object plain)> shown) {
         Frame[] screenshots = results.Where(result => result.Screenshot is not null).Select(result => result.Screenshot).ToArray();
         if (screenshots.Length > 0) {
-            foreach ((int index, object plain) in shown) messages[index] = plain;
+            foreach ((int index, object plain) in shown) {
+                messages[index] = plain;
+            }
             shown.Clear();
         }
 
@@ -1013,7 +1050,9 @@ internal static partial class Core {
                 }).ToArray()
             };
 
-            if (screenshots.Length > 0) shown.Add((messages.Count, Results(false)));
+            if (screenshots.Length > 0) {
+                shown.Add((messages.Count, Results(false)));
+            }
             messages.Add(Results(true));
         }
         else if (type == "openai") {
@@ -1027,7 +1066,9 @@ internal static partial class Core {
             };
 
             for (int i = 0; i < reply.Calls.Count; i++) {
-                if (results[i].Screenshot is not null) shown.Add((messages.Count, Output(i, false)));
+                if (results[i].Screenshot is not null) {
+                    shown.Add((messages.Count, Output(i, false)));
+                }
                 messages.Add(Output(i, true));
             }
         }

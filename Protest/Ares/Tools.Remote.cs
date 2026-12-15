@@ -71,6 +71,15 @@ internal static partial class Core {
         : session.CurrentState == RemoteSession.State.TakenOver ? ", the user has it open in a window too"
         : String.Empty;
 
+    //What the list says of a session: one that only A.R.E.S. types in has nothing to read while it waits at its prompt. In a window the user can type at any time.
+    private static string OpenNote(RemoteSession.Session session) =>
+        WindowNote(session) is { Length: > 0 } window ? window
+        : RemoteSession.AtRest(session) ? ", at its prompt with nothing new to read"
+        : String.Empty;
+
+    //Told only with the sessions it is for: in the guidance of every session, models read A.R.E.S.'s own ones too before they typed.
+    private const string READ_WINDOW_FIRST = "Before you type in a session that the user has in a window, read its output, with no input: they may have typed in it, and they see what you type.";
+
     //The windows each A.R.E.S. response works in, by its chat request: they show "Controlled by A.R.E.S." from its first call to each
     //until the response ends, however it ends. A window that two responses work in shows it until both end.
     private sealed class Controlled {
@@ -117,16 +126,18 @@ internal static partial class Core {
         if (authorized.Length == 0) return message;
 
         string owner = Auth.GetPrincipal(ctx);
-        IEnumerable<string> sessions = authorized.Where(tool => tool.Session is not null).SelectMany(tool => RemoteSession.List(owner, tool.Session)
-            .Select(session => $"{tool.Name} {session.Id} ({session.Target}{WindowNote(session)})"));
+        (Tool tool, RemoteSession.Session session)[] sessions = authorized.Where(tool => tool.Session is not null)
+            .SelectMany(tool => RemoteSession.List(owner, tool.Session).Select(session => (tool, session))).ToArray();
         IEnumerable<string> desktops = authorized.FirstOrDefault(tool => tool.Screen is not null) is Tool screen
             ? Desktops(ctx).Select(session => $"{screen.Name} {DesktopList([session])}")
             : [];
 
-        string open = String.Join("; ", sessions.Concat(desktops));
+        string open = String.Join("; ", sessions.Select(item => $"{item.tool.Name} {item.session.Id} ({item.session.Target}{OpenNote(item.session)})").Concat(desktops));
         if (open.Length == 0) return message;
 
-        string note = $"[Open now, to reuse by session id: {open}]";
+        string note = sessions.Any(item => WindowNote(item.session).Length > 0)
+            ? $"[Open now, to reuse by session id: {open}. {READ_WINDOW_FIRST}]"
+            : $"[Open now, to reuse by session id: {open}]";
         return message with { Content = message.Content.Length == 0 ? note : $"{message.Content}\n\n{note}" };
     }
 
@@ -182,8 +193,10 @@ internal static partial class Core {
 
     //The remote tools point to the user's network tools, as a call to a tool they lack fails the response, and to their open sessions, which
     //the request's last message lists, see WithOpenNow. A one-off tool points to them too: models pick it for a single command, even when the
-    //user asks for the open session.
-    private static Tool DescribeRemote(Tool tool, Tool[] authorized, bool thousandths = false) {
+    //user asks for the open session. How sessions work is told once, by the first session tool of the request, and the others point to it:
+    //each request sends their descriptions again. offered are the request's loaded tools, as a description can point only to what is there, and
+    //authorized all the user has: one that is not loaded yet loads when it is called.
+    private static Tool DescribeRemote(Tool tool, Tool[] offered, Tool[] authorized, bool thousandths = false) {
         if (tool.Screen is not null) return DescribeDesktop(tool, thousandths);
 
         Tool sessionTool = tool.Session is not null ? tool : tools.FirstOrDefault(other => other.Session is not null && other.Path == tool.Path);
@@ -191,7 +204,14 @@ internal static partial class Core {
 
         List<string> notes = new List<string>();
 
-        string checks = String.Join(", ", CHECK_TOOLS.Where(name => authorized.Any(other => other.Name == name)));
+        if (tool.Session is not null) {
+            string guide = offered.First(other => other.Session is not null).Name;
+            notes.Add(tool.Name == guide ? SESSION_GUIDANCE : $"Its sessions work as the description of {guide} says: follow it to open, use, read and close them.");
+        }
+
+        if (TellsManufacturerFirst(tool.Group, authorized)) notes.Add(MANUFACTURER_FIRST);
+
+        string checks = String.Join(", ", CHECK_TOOLS.Where(name => offered.Any(other => other.Name == name)));
         if (checks.Length > 0) {
             notes.Add(sessionTool.Session == "terminal"
                 ? $"For a check Pro-test has a tool for ({checks}), call that tool instead of a command in this shell, unless the user asks for the shell."
@@ -260,6 +280,15 @@ internal static partial class Core {
 
             TakeControl(ctx, session);
 
+            //The first input of a new session waits for its command prompt: typed before, a host can drop it, or take it as the answer to a
+            //question, such as a login. A serial console prints nothing until it is typed to.
+            string greeting = String.Empty;
+            if (String.IsNullOrEmpty(id) && !String.IsNullOrEmpty(input) && kind != "serial") {
+                (greeting, bool starting, bool ended) = RemoteSession.ReadAsync(session, TimeSpan.FromSeconds(Math.Max(wait, DEFAULT_SESSION_WAIT)), token: Stopping(ctx)).GetAwaiter().GetResult();
+                if (ended) return SessionResult(session, greeting, false, true);
+                if (starting || RemoteSession.AsksQuestion(greeting)) return SessionResult(session, greeting, true, false, INPUT_NOT_TYPED);
+            }
+
             //what the input printed, after what was not read yet: unread output alone is not its answer
             long since = 0;
             if (interrupt || !String.IsNullOrEmpty(input)) {
@@ -267,19 +296,30 @@ internal static partial class Core {
                 RemoteSession.SendAsync(session, input ?? String.Empty, interrupt).GetAwaiter().GetResult();
             }
 
+            //a call that only reads a session at its prompt, with nothing new, waits only as long as it says
+            if (since == 0 && !parameters.ContainsKey("wait") && RemoteSession.AtRest(session)) {
+                wait = 0;
+            }
+
             (string output, bool running, bool closed) = RemoteSession.ReadAsync(session, TimeSpan.FromSeconds(wait), since, Stopping(ctx)).GetAwaiter().GetResult();
-            //takenOver: the user has the session open in a window too, its card can not take it over again,
-            //and window: the user opened it there, its card has nothing to take over
-            return JsonSerializer.SerializeToUtf8Bytes(new {
-                session   = session.Id,
-                output    = RemoteSession.Shorten(RemoteSession.PlainText(output, session.Cols, session.Rows), 4_000, 12_000),
-                running,
-                closed,
-                takenOver = !closed && session.CurrentState == RemoteSession.State.TakenOver,
-                window    = session.Window ? true : (bool?)null
-            }, monitoringJson);
+            return SessionResult(session, greeting + output, running, closed, since == 0 && output.Length == 0 && !running && !closed ? NOTHING_NEW : null);
         });
     }
+
+    private const string INPUT_NOT_TYPED = "The input was not typed: the session does not show a command prompt yet. Read the output, then send the input with the session id.";
+    private const string NOTHING_NEW = "Nothing new: the session waits at its prompt.";
+
+    //takenOver: the user has the session open in a window too, its card can not take it over again,
+    //and window: the user opened it there, its card has nothing to take over
+    private static byte[] SessionResult(RemoteSession.Session session, string output, bool running, bool closed, string note = null) => JsonSerializer.SerializeToUtf8Bytes(new {
+        session   = session.Id,
+        output    = RemoteSession.Shorten(RemoteSession.PlainText(output, session.Cols, session.Rows), 4_000, 12_000),
+        running,
+        closed,
+        takenOver = !closed && session.CurrentState == RemoteSession.State.TakenOver,
+        window    = session.Window ? true : (bool?)null,
+        note
+    }, monitoringJson);
 
     //One command in a short session, for connections without a command channel: what it printed until the output stopped, without what came before.
     private static byte[] RunInSession(RemoteSession.Session session, string command, int wait, CancellationToken token) {
@@ -569,7 +609,7 @@ internal static partial class Core {
     private static object SessionProperties => new {
         session   = new { type = "string", description = "Id of the open session to use, from an earlier result or the list of open sessions." },
         open      = new { type = "boolean", description = "True to open a new session, even when one of this kind is open." },
-        input     = new { type = "string", description = "Text to type, such as a command; Enter is pressed after it. Leave it out to only read new output." },
+        input     = new { type = "string", description = "Text to type, such as a command; Enter is pressed after it. It can go with the call that opens the session. Leave it out to only read new output." },
         interrupt = new { type = "boolean", description = "True to press Ctrl+C and stop the running command." },
         close     = new { type = "boolean", description = "True to close the session." },
         wait      = new { type = "integer", description = $"Longest wait for output in seconds, at most 120. Defaults to {DEFAULT_SESSION_WAIT}." }
@@ -614,13 +654,24 @@ internal static partial class Core {
         flowControl = new { type = "string", @enum = new[] { "none", "hardware" }, description = "Defaults to none." }
     };
 
-    private const string SESSION_GUIDANCE = "To keep working in a session, pass its session id from an earlier result. A call with no session id and no target uses the only open session of this kind; set open to true to open another one. Each call types the input, presses Enter, and returns the new output once it stops for a moment. If running is true, the output did not end at a prompt yet: the command may still be running or wait for input, so call again with the session id and no input to read more. Sessions stay open after you reply, until you or the user close them. On a later request, reuse an open session to the same target instead of opening a new one, and first read its output, with no input, as the user may have typed in it. The user can take a session over in its window: you can still use it, and the output includes what they type. The open sessions also include the ones the user opened in their own windows: when the user asks you to work in one of them, or on its target, use it by its session id like your own, and read its output first, as the user sees what you type. If the output asks for a password, never type one: ask the user to take over and type it, then read the output. Close a session, with close set to true, when you no longer need it, but never one the user opened in their window: only they close it.";
+    //How every session tool works. The first input goes with the call that opens the session, and none is spent on closing it: each call
+    //sends the whole conversation again.
+    private static string SESSION_GUIDANCE => "Send the first command in the call that opens the session, as its input. Put commands that only read, and do not depend on each other's output, in one input, one per line, such as the one that turns a pager off and the one after it. Send a command that changes something on its own. " +
+        "To keep working in a session, pass its session id from an earlier result. A call with no session id and no target uses the only open session of this kind; set open to true to open another one. Each call types the input, presses Enter, and returns the new output once it stops for a moment. If running is true, the output did not end at a prompt yet: the command may still be running or wait for input, so call again with the session id and no input to read more. " +
+        "On a later request, reuse an open session to the same target instead of opening a new one. The user can take a session over in its window: you can still use it, and the output includes what they type. The open sessions also include the ones the user opened in their own windows: when the user asks you to work in one of them, or on its target, use it by its session id like your own. " +
+        "If the output asks for a password, never type one: ask the user to take over and type it, then read the output. " +
+        $"Sessions stay open after you reply. One left at its prompt closes on its own after {RemoteSession.IDLE_MINUTES} minutes without use, and ends what still runs in it, so do not spend a call on closing it. Close one, with close set to true, only when the user asks, when no more can be open, or when you are done with one that is not at its prompt, but never one the user opened in their window: only they close it.";
 
     //When a call names a vault credential: the user chooses it, the model never picks one of a device's credentials itself.
     private const string CREDENTIAL_CHOICE = "A credential saved in Pro-test's vault, by name. Only one the user names, such as the one they chose when the device has more than one: then ask the user which to use, never pick one yourself.";
 
     //How the SSH and telnet tools log in: the server uses the saved credentials, the model never sees them.
     private const string LOGS_IN = "Give a device: the server logs in with its saved credentials, the vault credential the device names or its saved username and password, and you never see them. Only for a host that is not in the devices database, give a vault credential with it. Never ask the user for a username or password, and never type one.";
+
+    //Models that did not know a switch's manufacturer spent calls on another one's commands. Told by the tools, and by their loader, so the search loads with them.
+    private const string MANUFACTURER_FIRST = "A network device's commands depend on its manufacturer: before the first one, find it and the model with search_devices, unless you know them.";
+
+    private static bool TellsManufacturerFirst(string group, IEnumerable<Tool> authorized) => group is "ssh" or "telnet" && authorized.Any(tool => tool.Name == "search_devices");
 
     //One-off tools point to a session that is already open.
     private static string Reuse(string sessionTool) =>

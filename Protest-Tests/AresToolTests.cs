@@ -22,6 +22,9 @@ public class AresToolTests {
 
     private static readonly string[] NETWORK_TOOLS = ["dns_lookup", "ping", "arp_ping", "mdns_lookup", "traceroute", "port_scan", "mac_lookup", "ntp"];
 
+    //The ones that load with the shells, and the loader of the others.
+    private static readonly string[] SHELL_CHECKS = ["dns_lookup", "ping", "traceroute", "port_scan", "load_network"];
+
     private HttpListener listener = null!;
     private int port;
     private Func<Protest.Ares.TokenUsage, Task>? onUsage; //for the next chat
@@ -127,7 +130,7 @@ public class AresToolTests {
         SignIn(Auth.PopulateAccessPath(["ares:write", "network utilities:write", "devices:read"]));
         List<JsonDocument> payloads = await ChatAsync(null, ["ping"], ANSWER);
 
-        Assert.That(OfferedTools(payloads[0]), Is.EqualTo(NETWORK_TOOLS.Append("load_database").Append("load_monitoring")));
+        Assert.That(OfferedTools(payloads[0]), Is.EqualTo((string[])[.. SHELL_CHECKS, "load_database", "load_monitoring"]));
     }
 
     //A shell can also ping, so the network checks load with the shells, whether these start loaded or load during the request.
@@ -137,13 +140,206 @@ public class AresToolTests {
         List<JsonDocument> earlier = await ChatAsync(null, ["terminal_session"], ANSWER);
         List<JsonDocument> loading = await ChatAsync(ToolCall("load_remote_access", "{}"), ANSWER);
 
-        string[] expected = [.. NETWORK_TOOLS, "load_database", "terminal_command", "terminal_session", "load_monitoring"];
+        string[] expected = [.. SHELL_CHECKS, "load_database", "terminal_command", "terminal_session", "load_monitoring"];
         Assert.Multiple(() => {
             Assert.That(OfferedTools(earlier[0]), Is.EqualTo(expected));
             Assert.That(OfferedTools(loading[0]), Is.EqualTo(new[] { "load_network", "load_database", "load_remote_access", "load_monitoring" }));
             Assert.That(OfferedTools(loading[1]), Is.EqualTo(expected));
         });
     }
+
+    [Test]
+    public async Task RemoteAccessLoadsByType() {
+        SignIn(Auth.PopulateAccessPath(["ares:write", "network utilities:write", "terminal:write", "secure shell:write", "telnet:write", "vnc:write"]));
+        List<JsonDocument> payloads = await ChatAsync(ToolCall("load_remote_access", "{\"types\":[\"ssh\"]}"), ToolCall("load_remote_access", "{\"types\":\"telnet, terminal\"}"), ToolCall("load_remote_access", "{}"), ANSWER);
+        JsonDocument later = (await ChatAsync(null, ["ssh_session"], ANSWER))[0];
+
+        string[] ssh = ["ssh_command", "ssh_session"], telnet = ["telnet_command", "telnet_session"], terminal = ["terminal_command", "terminal_session"];
+        string loader = ToolDescription(payloads[0], "load_remote_access");
+
+        Assert.Multiple(() => {
+            Assert.That(OfferedTools(payloads[0]), Is.EqualTo(new[] { "load_network", "load_remote_access" }));
+            Assert.That(LoaderTypes(payloads[0]), Is.EqualTo(new[] { "terminal", "ssh", "telnet", "desktop" }));
+            Assert.That(loader, Does.Contain("ssh, for Linux, Unix and network devices (ssh_command, ssh_session)").And.Contain("remote_desktop opens a device's RDP"));
+            Assert.That(loader.Split("never ask the user for a username or password"), Has.Length.EqualTo(2), "told once for all the types");
+
+            Assert.That(OfferedTools(payloads[1]), Is.EqualTo((string[])[.. SHELL_CHECKS, .. ssh, "load_remote_access"]));
+            Assert.That(LoaderTypes(payloads[1]), Is.EqualTo(new[] { "terminal", "telnet", "desktop" }), "the ones left");
+            Assert.That(ToolDescription(payloads[1], "load_remote_access"), Does.Not.Contain("ssh_session"));
+
+            Assert.That(OfferedTools(payloads[2]), Is.EqualTo((string[])[.. SHELL_CHECKS, .. terminal, .. ssh, .. telnet, "load_remote_access"]), "as text too");
+            Assert.That(LoaderTypes(payloads[2]), Is.Empty, "one left needs no type");
+            Assert.That(OfferedTools(payloads[3]), Is.EqualTo((string[])[.. SHELL_CHECKS, .. terminal, .. ssh, .. telnet, "remote_desktop"]));
+
+            Assert.That(OfferedTools(later), Is.EqualTo(OfferedTools(payloads[1])), "a later request starts with the types used before, not with all");
+        });
+    }
+
+    //A loader call that names no type left to load is not left without tools: it loads the others.
+    [TestCase("{}")]
+    [TestCase("{\"types\":[]}")]
+    [TestCase("{\"types\":[\"rlogin\"]}")]
+    [TestCase("{\"types\":[\"ssh\"]}")] //loaded already
+    [TestCase("{\"types\":7}")]
+    public async Task AnUnclearRemoteAccessTypeLoadsTheOthers(string arguments) {
+        SignIn(Auth.PopulateAccessPath(["ares:write", "terminal:write", "secure shell:write", "telnet:write"]));
+        List<JsonDocument> payloads = await ChatAsync(null, ["ssh_session"], ToolCall("load_remote_access", arguments), ANSWER);
+
+        Assert.Multiple(() => {
+            Assert.That(OfferedTools(payloads[0]), Is.EqualTo(new[] { "ssh_command", "ssh_session", "load_remote_access" }));
+            Assert.That(OfferedTools(payloads[1]), Is.EqualTo(new[] { "terminal_command", "terminal_session", "ssh_command", "ssh_session", "telnet_command", "telnet_session" }));
+        });
+    }
+
+    //Models load a group by its name: one named for tools in general was loaded for requests that had nothing to do with it.
+    [Test]
+    public async Task LoadersAreNamedForWhatTheyLoad() {
+        SignIn(Auth.PopulateAccessPath(["ares:write", "snmp polling:write"]));
+        List<JsonDocument> payloads = await ChatAsync(ANSWER);
+        Assert.That(OfferedTools(payloads[0]), Is.EqualTo(new[] { "load_snmp_logs" }));
+    }
+
+    //The network checks the shells do not point to stay with their loader, which then lists only them.
+    [Test]
+    public async Task TheOtherNetworkToolsLoadWhenAskedFor() {
+        SignIn(Auth.PopulateAccessPath(["ares:write", "network utilities:write", "secure shell:write"]));
+        List<JsonDocument> payloads = await ChatAsync(null, ["ssh_session"], ToolCall("load_network", "{}"), ANSWER);
+
+        Assert.Multiple(() => {
+            Assert.That(OfferedTools(payloads[0]), Is.EqualTo((string[])[.. SHELL_CHECKS, "ssh_command", "ssh_session"]));
+            Assert.That(ToolDescription(payloads[0], "load_network"), Does.Contain("callable: arp_ping, mdns_lookup, mac_lookup, ntp."));
+            Assert.That(OfferedTools(payloads[1]), Is.EqualTo((string[])[.. NETWORK_TOOLS, "ssh_command", "ssh_session"]));
+        });
+    }
+
+    //A shell could do the network checks too, so their loader asks for them first. The others ask to be called only when the request needs them.
+    [Test]
+    public async Task OnlyTheNetworkLoaderComesBeforeOtherTools() {
+        SignIn(Auth.PopulateAccessPath(["ares:write", "network utilities:write", "devices:read", "snmp polling:write", "secure shell:write", "infrastructure:write"]));
+        JsonDocument payload = (await ChatAsync(ANSWER))[0];
+        string[] loaders = OfferedTools(payload);
+
+        Assert.Multiple(() => {
+            Assert.That(loaders, Is.EqualTo(new[] { "load_network", "load_database", "load_snmp_logs", "load_remote_access", "load_monitoring", "load_infrastructure" }));
+            Assert.That(loaders.Where(name => ToolDescription(payload, name).Contains("even if another tool could do it too")), Is.EqualTo(new[] { "load_network" }));
+            Assert.That(loaders.Where(name => ToolDescription(payload, name).Contains("only when the request needs one of these tools")), Is.EqualTo(loaders.Skip(1)));
+        });
+    }
+
+    //WMI is one more way into a Windows host: it loads with WinRM, and not with SNMP and the logs.
+    [Test]
+    [Platform("Win")]
+    public async Task WmiLoadsWithWinRm() {
+        SignIn(Auth.PopulateAccessPath(["ares:write", "wmi:write", "snmp polling:write", "remote shell:write", "secure shell:write"]));
+        List<JsonDocument> payloads = await ChatAsync(ToolCall("load_remote_access", "{\"types\":[\"winrm\"]}"), ANSWER);
+
+        Assert.Multiple(() => {
+            Assert.That(ToolDescription(payloads[0], "load_remote_access"), Does.Contain("winrm, for Windows hosts (winrm_command, winrm_session, wmi_query)"));
+            Assert.That(ToolDescription(payloads[0], "load_snmp_logs"), Does.Not.Contain("wmi").IgnoreCase);
+            Assert.That(OfferedTools(payloads[1]), Is.EqualTo(new[] { "load_snmp_logs", "winrm_command", "winrm_session", "wmi_query", "load_remote_access" }));
+        });
+    }
+
+    //A model that calls a tool it has in the same reply as a loader is not asked again for it: the call runs, and the next round has the loaded tools.
+    //Each provider gets a result for every call, the loader's too.
+    [TestCase("openai")]
+    [TestCase("anthropic")]
+    [TestCase("xai")]
+    [TestCase("google")]
+    [TestCase("ollama")]
+    public async Task CallsNextToALoaderRun(string type) {
+        SignIn(Auth.PopulateAccessPath(["ares:write", "network utilities:write", "terminal:write", "secure shell:write"]));
+        const string TYPES = "{\"types\":[\"ssh\"]}", MAC = "{\"query\":\"00:1A:2B:3C:4D:5E\"}";
+        string text(string json) => JsonSerializer.Serialize(json);
+        string both = type switch {
+            "openai"    => $"{{\"output\":[{{\"type\":\"function_call\",\"call_id\":\"load_1\",\"name\":\"load_remote_access\",\"arguments\":{text(TYPES)}}},{{\"type\":\"function_call\",\"call_id\":\"mac_1\",\"name\":\"mac_lookup\",\"arguments\":{text(MAC)}}}]}}",
+            "anthropic" => $"{{\"content\":[{{\"type\":\"tool_use\",\"id\":\"load_1\",\"name\":\"load_remote_access\",\"input\":{TYPES}}},{{\"type\":\"tool_use\",\"id\":\"mac_1\",\"name\":\"mac_lookup\",\"input\":{MAC}}}]}}",
+            "ollama"    => ToolCalls(("load_remote_access", TYPES), ("mac_lookup", MAC)),
+            _           => $"{{\"choices\":[{{\"message\":{{\"role\":\"assistant\",\"content\":null,\"tool_calls\":[{{\"id\":\"load_1\",\"type\":\"function\",\"function\":{{\"name\":\"load_remote_access\",\"arguments\":{text(TYPES)}}}}},{{\"id\":\"mac_1\",\"type\":\"function\",\"function\":{{\"name\":\"mac_lookup\",\"arguments\":{text(MAC)}}}}}]}}}}]}}"
+        };
+        string answer = type is "xai" or "google" ? "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"Done.\"}}]}" : Answer(type, "Done.");
+
+        (List<JsonDocument> payloads, string reply) = await RoundsAsync(type, null, both, answer);
+        JsonElement next = payloads[^1].RootElement;
+
+        //the results, in the order of the calls, and the calls they answer where the provider names them
+        (string? id, string result)[] results = type switch {
+            "openai"    => next.GetProperty("input").EnumerateArray().Where(item => item.TryGetProperty("type", out JsonElement kind) && kind.GetString() == "function_call_output")
+                .Select(item => (item.GetProperty("call_id").GetString(), item.GetProperty("output").GetString()!)).ToArray(),
+            "anthropic" => next.GetProperty("messages").EnumerateArray().Last().GetProperty("content").EnumerateArray()
+                .Select(item => (item.GetProperty("tool_use_id").GetString(), item.GetProperty("content").GetString()!)).ToArray(),
+            _           => next.GetProperty("messages").EnumerateArray().Where(message => message.GetProperty("role").GetString() == "tool")
+                .Select(message => (message.TryGetProperty("tool_call_id", out JsonElement id) ? id.GetString() : null, message.GetProperty("content").GetString()!)).ToArray()
+        };
+        string tools = next.GetProperty("tools").GetRawText();
+
+        Assert.Multiple(() => {
+            Assert.That(payloads, Has.Count.EqualTo(2), "no round is spent on asking again");
+            Assert.That(reply, Is.EqualTo("Done."));
+            Assert.That(results, Has.Length.EqualTo(2));
+            Assert.That(results[0].result, Does.Contain("can be called now"));
+            Assert.That(results[1].result, Does.Not.Contain("can be called now").And.Not.Contain("error"));
+            if (type != "ollama") Assert.That(results.Select(result => result.id), Is.EqualTo(new[] { "load_1", "mac_1" }));
+            Assert.That(tools, Does.Contain("\"ssh_session\""), "the loaded type is ready");
+        });
+    }
+
+    //A call to a tool the model only knows by name, next to its loader, waits: asked again, the model has read how the tool works.
+    [Test]
+    public async Task CallsToToolsNotLoadedYetAreAskedAgain() {
+        SignIn(Auth.PopulateAccessPath(["ares:write", "network utilities:write", "devices:read"]));
+        List<JsonDocument> payloads = await ChatAsync(ToolCalls(("load_database", "{}"), ("search_devices", "{\"keyword\":\"pc\"}")), ANSWER);
+
+        Assert.Multiple(() => {
+            Assert.That(payloads, Has.Count.EqualTo(2));
+            Assert.That(ToolResults(payloads[1]), Is.Empty);
+            Assert.That(OfferedTools(payloads[1]), Does.Contain("search_devices"));
+        });
+    }
+
+    //One called next to another group's loader loads too: the model was not given its description, and has no loader left to call for it.
+    [Test]
+    public async Task ToolsCalledNextToAnotherLoaderLoadToo() {
+        SignIn(Auth.PopulateAccessPath(["ares:write", "devices:read", "secure shell:write"]));
+        List<JsonDocument> payloads = await ChatAsync(ToolCalls(("load_remote_access", "{}"), ("search_devices", "{\"keyword\":\"pc\"}")), ANSWER);
+
+        Assert.Multiple(() => {
+            Assert.That(payloads, Has.Count.EqualTo(2));
+            Assert.That(ToolResults(payloads[1]), Is.Empty);
+            Assert.That(OfferedTools(payloads[1]), Does.Contain("search_devices").And.Contain("ssh_session"));
+        });
+    }
+
+    //A loader called again once its tools are there says so, and the response goes on.
+    [Test]
+    public async Task LoadersCalledAgainDoNotFailTheResponse() {
+        SignIn(Auth.PopulateAccessPath(["ares:write", "network utilities:write"]));
+        List<JsonDocument> payloads = await ChatAsync(null, ["ping", "mac_lookup"], ToolCall("load_network", "{}"), ANSWER);
+
+        Assert.Multiple(() => {
+            Assert.That(payloads, Has.Count.EqualTo(2));
+            Assert.That(ToolResults(payloads[1]).Single(), Does.Contain("can be called now"));
+        });
+    }
+
+    //Loading one group at a time takes a round for each: the loaders ask for all the request needs at once.
+    [Test]
+    public async Task LoadersAskToBeCalledTogether() {
+        SignIn(Auth.PopulateAccessPath(["ares:write", "network utilities:write", "secure shell:write"]));
+        List<JsonDocument> payloads = await ChatAsync(ToolCalls(("load_network", "{}"), ("load_remote_access", "{}")), ANSWER);
+
+        Assert.Multiple(() => {
+            Assert.That(ToolDescription(payloads[0], "load_remote_access"), Does.Contain("in the same reply as the other loaders and ready tools the request needs"));
+            Assert.That(OfferedTools(payloads[1]), Is.EqualTo((string[])[.. NETWORK_TOOLS, "ssh_command", "ssh_session"]));
+        });
+    }
+
+    //The types the remote access loader takes.
+    private static string[] LoaderTypes(JsonDocument payload) => payload.RootElement.GetProperty("tools").EnumerateArray().Select(tool => tool.GetProperty("function"))
+        .First(tool => tool.GetProperty("name").GetString() == "load_remote_access").GetProperty("parameters").GetProperty("properties") is JsonElement properties
+            && properties.TryGetProperty("types", out JsonElement types)
+                ? types.GetProperty("items").GetProperty("enum").EnumerateArray().Select(type => type.GetString()!).ToArray()
+                : [];
 
     //The shells point to the network tools that do what a command could, only to the ones the user has: a call to another tool fails the response.
     [Test]
@@ -700,7 +896,7 @@ public class AresToolTests {
             Assert.Multiple(() => {
                 Assert.That(session.Window, Is.True);
                 Assert.That(session.Target, Is.EqualTo(target));
-                Assert.That(UserMessage(payloads[0]), Does.EndWith($"[Open now, to reuse by session id: telnet_session {session.Id} ({target}, the user's own, open in their window)]"), "the request names the window");
+                Assert.That(UserMessage(payloads[0]), Does.EndWith($"[Open now, to reuse by session id: telnet_session {session.Id} ({target}, the user's own, open in their window). Before you type in a session that the user has in a window, read its output, with no input: they may have typed in it, and they see what you type.]"), "the request names the window");
                 Assert.That(ToolDescription(payloads[1], "telnet_session"), Does.Not.Contain(session.Id), "the tools stay the same, for the providers' caches");
                 Assert.That(used.RootElement.GetProperty("output").GetString(), Does.Contain("from-ares"));
                 Assert.That(used.RootElement.GetProperty("window").GetBoolean(), Is.True);
@@ -936,6 +1132,423 @@ public class AresToolTests {
     [TestCase("", false)]
     public void PromptsEndReads(string tail, bool prompt) => Assert.That(RemoteSession.EndsAtPrompt(tail), Is.EqualTo(prompt));
 
+    //Only a shell's own prompt lets an idle session close: a command may still run behind anything else.
+    [TestCase("user@host:~$ ", true)]
+    [TestCase("[root@host ~]# ", true)]
+    [TestCase("veni@host ~ % ", true)]
+    [TestCase("PS C:\\Users\\it.assistant> ", true)]
+    [TestCase("[SRV1]: PS C:\\> ", true)]
+    [TestCase("Router#", true)]
+    [TestCase("<ASW01-SERVER>", true)]
+    [TestCase("[ASW01-SERVER-GE1/0/2]", true)]
+    [TestCase("Downloading 50%", false)]
+    [TestCase("Downloading 50 %", false)]
+    [TestCase("[=====>", false)]
+    [TestCase("Preparing ########", false)]
+    [TestCase("Copying files...", false)]
+    [TestCase("Continue? [Y/n]", false)]
+    [TestCase(">>> ", false)]
+    [TestCase("Password:", false)]
+    [TestCase("user@host:~$ sleep 3600\r\n", false)]
+    [TestCase("", false)]
+    public void ShellPromptsAreToldFromProgress(string tail, bool prompt) => Assert.That(RemoteSession.IsShellPrompt(tail), Is.EqualTo(prompt));
+
+    //A session with a connection the test prints to.
+    private static (RemoteSession.Session session, Func<string, Task> print) OpenFakeSession(string owner) {
+        System.IO.Pipelines.Pipe pipe = new System.IO.Pipelines.Pipe();
+        RemoteSession.Session session = RemoteSession.Open("ssh", "SSH admin@192.0.2.1:22", owner, new RemoteSession.Channel {
+            Output = pipe.Reader.AsStream(),
+            Write  = _ => Task.CompletedTask,
+            Close  = () => pipe.Writer.Complete()
+        }, null);
+
+        return (session, async text => {
+            await pipe.Writer.WriteAsync(Encoding.UTF8.GetBytes(text));
+            await RemoteSession.WaitForAsync(session, new System.Text.RegularExpressions.Regex(System.Text.RegularExpressions.Regex.Escape(text.Split('\n')[^1].TrimEnd()) + "$"), TimeSpan.FromSeconds(5));
+        });
+    }
+
+    //A session left at its prompt closes once it was not used for a while: not before, not while a response works in it, nor while a
+    //command may still run in it.
+    [Test]
+    public async Task SessionsLeftAtTheirPromptCloseOnTheirOwn() {
+        const long IDLE = RemoteSession.IDLE_MINUTES * 60_000L;
+        (RemoteSession.Session session, Func<string, Task> print) = OpenFakeSession(sessionId);
+
+        RemoteSession.State After(long milliseconds) {
+            RemoteSession.EndIdle(session, Environment.TickCount64 + milliseconds);
+            return session.CurrentState;
+        }
+
+        try {
+            await print("switch#");
+            Assert.That(After(IDLE - 5_000), Is.EqualTo(RemoteSession.State.Open), "used a moment ago");
+
+            RemoteSession.Control(session, true);
+            Assert.That(After(IDLE * 2), Is.EqualTo(RemoteSession.State.Open), "a response works in it");
+            RemoteSession.Control(session, false);
+
+            await print(" copy image\r\nCopying 50%");
+            Assert.That(After(IDLE * 2), Is.EqualTo(RemoteSession.State.Open), "a command runs in it");
+
+            await print("\r\nswitch#");
+            Assert.Multiple(() => {
+                Assert.That(After(IDLE + 1_000), Is.EqualTo(RemoteSession.State.Closed));
+                Assert.That(RemoteSession.Find(session.Id, sessionId), Is.Null);
+            });
+        }
+        finally {
+            RemoteSession.End(session);
+        }
+    }
+
+    //A read of a session that waits at its prompt, with nothing new, has nothing to wait for. One whose command prints nothing yet still runs,
+    //even while the last prompt shows, as on a host that does not echo.
+    [Test]
+    public async Task IdleSessionsReadAtOnce() {
+        SignIn(Auth.PopulateAccessPath(["ares:write", "secure shell:write"]));
+        (RemoteSession.Session session, Func<string, Task> print) = OpenFakeSession(sessionId);
+
+        async Task<(JsonElement result, TimeSpan took, string open)> Read(object arguments) {
+            System.Diagnostics.Stopwatch watch = System.Diagnostics.Stopwatch.StartNew();
+            List<JsonDocument> payloads = await ChatAsync(null, ["ssh_session"], ToolCall("ssh_session", JsonSerializer.Serialize(arguments)), ANSWER);
+            return (JsonDocument.Parse(ToolResults(payloads[^1]).Single()).RootElement, watch.Elapsed, UserMessage(payloads[0]));
+        }
+
+        try {
+            await print("welcome\r\nadmin@host:~$ ");
+            (JsonElement result, TimeSpan took, string open) first = await Read(new { session = session.Id });
+            (JsonElement result, TimeSpan took, string open) idle = await Read(new { session = session.Id });
+            (JsonElement result, TimeSpan took, string open) waiting = await Read(new { session = session.Id, wait = 2 });
+
+            await RemoteSession.SendAsync(session, "true", false);
+            await print("true\r\nadmin@host:~$ "); //at once, in the same step of the clock
+            (JsonElement result, TimeSpan took, string open) printed = await Read(new { session = session.Id });
+            (JsonElement result, TimeSpan took, string open) after = await Read(new { session = session.Id });
+
+            await RemoteSession.SendAsync(session, "sleep 60", false);
+            (JsonElement result, TimeSpan took, string open) busy = await Read(new { session = session.Id, wait = 1 });
+
+            Assert.Multiple(() => {
+                Assert.That(first.open, Does.Contain(session.Id).And.Not.Contain("nothing new to read"));
+                Assert.That(first.result.GetProperty("output").GetString(), Does.Contain("welcome"));
+                Assert.That(first.result.TryGetProperty("note", out _), Is.False);
+
+                Assert.That(idle.open, Does.Contain("at its prompt with nothing new to read"), "the model has no reason to read it");
+                Assert.That(idle.result.GetProperty("running").GetBoolean(), Is.False);
+                Assert.That(idle.result.GetProperty("output").GetString(), Is.Empty);
+                Assert.That(idle.result.GetProperty("note").GetString(), Does.Contain("Nothing new"));
+                Assert.That(idle.took, Is.LessThan(TimeSpan.FromSeconds(5)), "not the 10 seconds a read waits by default");
+
+                Assert.That(waiting.took, Is.GreaterThan(TimeSpan.FromSeconds(1.8)), "a call that says how long to wait does, such as for a console's log");
+                Assert.That(waiting.result.GetProperty("running").GetBoolean(), Is.False);
+
+                Assert.That(printed.result.GetProperty("output").GetString(), Does.Contain("true"));
+                Assert.That(after.result.GetProperty("note").GetString(), Does.Contain("Nothing new"), "at rest again after a quick command");
+                Assert.That(after.took, Is.LessThan(TimeSpan.FromSeconds(5)));
+
+                Assert.That(busy.open, Does.Not.Contain("nothing new to read"));
+                Assert.That(busy.result.GetProperty("running").GetBoolean(), Is.True, "typed, and nothing printed since");
+            });
+        }
+        finally {
+            RemoteSession.End(session);
+        }
+    }
+
+    //A.R.E.S. reads before it types only where the user can type too: the rule goes with a session in a window, not with every session.
+    //Such a session never reads as having nothing new, as the user can type at any time.
+    [Test]
+    public async Task OnlySessionsInAWindowAreReadBeforeTyping() {
+        SignIn(Auth.PopulateAccessPath(["ares:write", "secure shell:write"]));
+        (RemoteSession.Session session, Func<string, Task> print) = OpenFakeSession(sessionId);
+
+        const string RULE = "Before you type in a session";
+        try {
+            await print("admin@host:~$ ");
+            await ChatAsync(null, ["ssh_session"], ToolCall("ssh_session", JsonSerializer.Serialize(new { session = session.Id })), ANSWER);
+
+            JsonDocument own = (await ChatAsync(null, ["ssh_session"], ANSWER))[0];
+            session.State = RemoteSession.State.TakenOver;
+            JsonDocument taken = (await ChatAsync(null, ["ssh_session"], ANSWER))[0];
+
+            Assert.Multiple(() => {
+                Assert.That(UserMessage(own), Does.EndWith(", at its prompt with nothing new to read)]"));
+                Assert.That(UserMessage(taken), Does.Contain("the user has it open in a window too). " + RULE).And.Not.Contain("nothing new to read"));
+                Assert.That(ToolDescription(own, "ssh_session"), Does.Not.Contain(RULE));
+                Assert.That(ToolDescription(taken, "ssh_session"), Is.EqualTo(ToolDescription(own, "ssh_session")), "the tools stay the same, for the providers' caches");
+            });
+        }
+        finally {
+            session.State = RemoteSession.State.Open;
+            RemoteSession.End(session);
+        }
+    }
+
+    //The call that opens a session can type its first command: once the host shows its prompt, so a question, such as a login, never takes it.
+    [Test]
+    public async Task TheFirstCommandGoesWithTheCallThatOpensTheSession() {
+        using FakeTelnetServer server = new FakeTelnetServer();
+        using Devices devices = new Devices();
+        devices.Add("switch1", ("name", "core-sw1"), ("ip", "127.0.0.1"), (".overwriteprotocol", $"telnet:{server.Port}"), ("username", "admin"), ("password", "s3cret"));
+        devices.Add("switch2", ("name", "core-sw2"), ("ip", "127.0.0.1"), (".overwriteprotocol", $"telnet:{server.Port}"));
+        SignIn(Auth.PopulateAccessPath(["ares:write", "telnet:write", "devices:read", "vault:read"]));
+
+        async Task<JsonElement> Open(string device, string input) =>
+            JsonDocument.Parse(ToolResults((await ChatAsync(LOAD_TOOLS, ToolCall("telnet_session", JsonSerializer.Serialize(new { device, open = true, input, wait = 3 })), ANSWER))[^1]).Single()).RootElement;
+
+        try {
+            JsonElement opened = await Open("core-sw1", "echo pager-off\necho first-command");
+            string output = opened.GetProperty("output").GetString()!;
+            JsonElement asking = await Open("core-sw2", "echo too-early");
+
+            Assert.Multiple(() => {
+                Assert.That(output, Does.Contain("Welcome").And.Contain("pager-off").And.Contain("first-command").And.Not.Contain("s3cret"), "what it printed before the command, and after");
+                Assert.That(opened.GetProperty("running").GetBoolean(), Is.False);
+                Assert.That(opened.TryGetProperty("note", out _), Is.False);
+
+                Assert.That(asking.GetProperty("output").GetString(), Does.Contain("Username:"));
+                Assert.That(asking.GetProperty("note").GetString(), Does.Contain("not typed"));
+                Assert.That(asking.GetProperty("session").GetString(), Is.Not.Empty, "the session stays open, to answer");
+                lock (server.Received) Assert.That(server.Received, Does.Contain("echo first-command").And.Not.Contain("echo too-early"));
+            });
+        }
+        finally {
+            foreach (RemoteSession.Session open in RemoteSession.List(sessionId, "telnet")) RemoteSession.End(open);
+        }
+    }
+
+    //Every request sends the tools again: how sessions work is told by the first session tool of the request, and the others point to it.
+    [Test]
+    public async Task HowSessionsWorkIsToldOnce() {
+        const string GUIDANCE = "To keep working in a session, pass its session id";
+
+        SignIn(Auth.PopulateAccessPath(["ares:write", "terminal:write", "secure shell:write", "telnet:write", "serial console:write"]));
+        JsonDocument all = (await ChatAsync(null, ["terminal_session", "ssh_session", "telnet_session", "serial_session"], ANSWER))[0];
+        JsonDocument part = (await ChatAsync(null, ["ssh_command", "serial_session"], ANSWER))[0];
+        SignIn(Auth.PopulateAccessPath(["ares:write", "secure shell:write", "telnet:write"]));
+        JsonDocument some = (await ChatAsync(null, ["ssh_session", "telnet_session"], ANSWER))[0];
+
+        Assert.Multiple(() => {
+            Assert.That(ToolDescription(all, "terminal_session"), Does.Contain(GUIDANCE).And.Contain($"after {RemoteSession.IDLE_MINUTES} minutes without use"));
+            foreach (string tool in new[] { "ssh_session", "telnet_session", "serial_session" }) {
+                Assert.That(ToolDescription(all, tool), Does.Not.Contain(GUIDANCE).And.Contain("as the description of terminal_session says"), tool);
+            }
+            Assert.That(ToolDescription(all, "ssh_command"), Does.Not.Contain(GUIDANCE).And.Not.Contain("as the description of"));
+
+            Assert.That(ToolDescription(part, "ssh_session"), Does.Contain(GUIDANCE), "the terminal is not loaded, so it can not tell it");
+            Assert.That(ToolDescription(part, "serial_session"), Does.Contain("as the description of ssh_session says"));
+            Assert.That(ToolDescription(some, "ssh_session"), Does.Contain(GUIDANCE), "without the terminal, the next one tells it");
+            Assert.That(ToolDescription(some, "telnet_session"), Does.Contain("as the description of ssh_session says"));
+        });
+    }
+
+    //A switch's ports are thousands of tokens, which every later call sends again: the model gets them when it names them.
+    [Test]
+    public async Task DeviceSearchReturnsThePortsOnlyByName() {
+        const string PORTS = "{\"i\":[{\"n\":\"GE1/0/1\",\"i\":\"Ethernet\",\"s\":\"1 Gbps\"}]}";
+        using Devices devices = new Devices();
+        devices.Add("switch1", ("name", "core-sw1"), ("location", "Sam's <rack>"), (".interfaces", PORTS));
+        SignIn(Auth.PopulateAccessPath(["ares:write", "devices:read"]));
+
+        async Task<(string raw, JsonElement attributes)> Search(object arguments) {
+            string raw = ToolResults((await ChatAsync(LOAD_TOOLS, ToolCall("search_devices", JsonSerializer.Serialize(arguments)), ANSWER))[^1]).Single();
+            return (raw, JsonDocument.Parse(raw).RootElement.GetProperty("entries")[0].GetProperty("attributes"));
+        }
+
+        (string raw, JsonElement attributes) every = await Search(new { keyword = "core-sw1" });
+        (string raw, JsonElement attributes) found = await Search(new { keyword = "GE1/0/1" });
+        (string raw, JsonElement attributes) named = await Search(new { keyword = "core-sw1", attributes = "name, .Interfaces" });
+
+        Assert.Multiple(() => {
+            Assert.That(every.attributes.TryGetProperty(".interfaces", out _), Is.False);
+            Assert.That(every.attributes.GetProperty("location").GetString(), Is.EqualTo("Sam's <rack>"));
+            Assert.That(every.raw, Does.Contain("Sam's <rack>"), "its text as it is, not as \\u0027");
+            Assert.That(found.attributes.GetProperty("name").GetString(), Is.EqualTo("core-sw1"), "the ports are still searched");
+            Assert.That(named.attributes.EnumerateObject().Select(attribute => attribute.Name), Is.EquivalentTo(new[] { "name", ".interfaces" }));
+            Assert.That(named.attributes.GetProperty(".interfaces").GetString(), Is.EqualTo(PORTS));
+            Assert.That(named.raw, Does.Not.Contain("\\u0022"));
+        });
+    }
+
+    //A device's commands depend on its manufacturer: a search tells it whichever attributes the model names, when the database has it.
+    [Test]
+    public async Task DeviceSearchesTellTheManufacturer() {
+        using Devices devices = new Devices();
+        devices.Add("switch1", ("name", "core-sw1"), ("ip", "192.0.2.4"), ("location", "Lab"), ("manufacturer", "Huawei"), ("model", "S5735"), ("operating system", "VRP"));
+        devices.Add("switch2", ("name", "core-sw2"), ("location", "Lab"));
+        SignIn(Auth.PopulateAccessPath(["ares:write", "devices:read", "users:read"]));
+
+        List<JsonDocument> payloads = await ChatAsync(ToolCall("load_database", "{}"), ToolCall("search_devices", "{\"keyword\":\"core-sw\",\"attributes\":\"name,ip\"}"), ANSWER);
+        JsonElement entries = JsonDocument.Parse(ToolResults(payloads[^1]).Single()).RootElement.GetProperty("entries");
+        string[] Named(int i) => entries[i].GetProperty("attributes").EnumerateObject().Select(attribute => attribute.Name).ToArray();
+        string Parameters(string tool) => payloads[^1].RootElement.GetProperty("tools").EnumerateArray().Select(offered => offered.GetProperty("function"))
+            .First(offered => offered.GetProperty("name").GetString() == tool).GetProperty("parameters").GetRawText();
+
+        Assert.Multiple(() => {
+            Assert.That(Named(0), Is.EquivalentTo(new[] { "name", "ip", "manufacturer", "model", "operating system" }));
+            Assert.That(Named(1), Is.EqualTo(new[] { "name" }), "nothing to tell");
+            Assert.That(Parameters("search_devices"), Does.Contain("come manufacturer, model, operating system, when set"));
+            Assert.That(Parameters("search_users"), Does.Not.Contain("manufacturer"));
+        });
+    }
+
+    //A device's uplinks keep the switch by its file id, which a model can not use: they name it, and a search by the id finds it before the devices on it.
+    [Test]
+    public async Task UplinksNameTheirSwitch() {
+        using Devices devices = new Devices();
+        devices.Add("8dbeb3a4c99b2f6", ("name", "PC-1"), ("uplink", "[{\"device\":\"8dd41e46e4d8766\",\"port\":\"GE1/0/22\"}]"));
+        devices.Add("8dbeb3a4c99b2f7", ("name", "PC-2"), ("uplink", "[{\"device\":\"8dd41e46e4d8766\",\"port\":\"GE1/0/2\"},{\"device\":\"gone\",\"port\":\"1\"}]"));
+        devices.Add("8dbeb3a4c99b2f8", ("name", "PC-3"), ("uplink", "the one in the attic"));
+        devices.Add("8dbeb3a4c99b2f9", ("name", "PC-4"), ("uplink", "[{\"device\":null,\"port\":7}]"));
+        devices.Add("8dbeb3a4c99b2fa", ("name", "PC-5"), ("uplink", "[{\"device\":null,\"port\":\"1\"}]"));
+        devices.Add("8dd41e46e4d8766", ("name", "Switch 04"), ("ip", "192.0.2.4"));
+        SignIn(Auth.PopulateAccessPath(["ares:write", "devices:read"]));
+
+        async Task<JsonElement[]> Search(object arguments) => JsonDocument.Parse(ToolResults(
+            (await ChatAsync(LOAD_TOOLS, ToolCall("search_devices", JsonSerializer.Serialize(arguments)), ANSWER))[^1]).Single()).RootElement.GetProperty("entries").EnumerateArray().ToArray();
+        static string? Attribute(JsonElement entry, string name) => entry.GetProperty("attributes").GetProperty(name).GetString();
+
+        JsonElement[] computers = await Search(new { keyword = "PC-", attributes = "name,uplink" });
+        JsonElement[] byId = await Search(new { keyword = "8DD41E46E4D8766", attributes = "name" });
+        JsonElement[] first = await Search(new { keyword = "8dd41e46e4d8766", attributes = "name", limit = 1 });
+        JsonElement[] byAddress = await Search(new { keyword = "192.0.2.4", attributes = "name" });
+
+        Assert.Multiple(() => {
+            Assert.That(computers.Select(entry => Attribute(entry, "uplink")), Is.EqualTo(new[] {
+                "Switch 04 (192.0.2.4), port GE1/0/22",
+                "Switch 04 (192.0.2.4), port GE1/0/2; gone, port 1",
+                "the one in the attic",
+                "[{\"device\":null,\"port\":7}]",
+                "[{\"device\":null,\"port\":\"1\"}]"
+            }));
+            Assert.That(byId.Select(entry => Attribute(entry, "name")), Is.EqualTo(new[] { "Switch 04", "PC-1", "PC-2" }));
+            Assert.That(first.Select(entry => Attribute(entry, "name")), Is.EqualTo(new[] { "Switch 04" }));
+            Assert.That(byAddress.Select(entry => Attribute(entry, "name")), Is.EqualTo(new[] { "Switch 04" }), "not the devices on it");
+        });
+    }
+
+    //A model that does not know a switch's manufacturer guesses its commands. The SSH and telnet tools and their loader say where to find it, to users who can.
+    [Test]
+    public async Task LoginToolsAskForTheManufacturerFirst() {
+        const string MANUFACTURER = "find it and the model with search_devices";
+        string[] tools = ["ssh_command", "ssh_session", "telnet_command", "telnet_session"];
+
+        SignIn(Auth.PopulateAccessPath(["ares:write", "devices:read", "terminal:write", "secure shell:write", "telnet:write"]));
+        List<JsonDocument> payloads = await ChatAsync(ToolCall("load_remote_access", "{\"types\":[\"ssh\",\"telnet\"]}"), ANSWER);
+        SignIn(Auth.PopulateAccessPath(["ares:write", "terminal:write", "secure shell:write", "telnet:write"]));
+        List<JsonDocument> without = await ChatAsync(ToolCall("load_remote_access", "{\"types\":[\"ssh\",\"telnet\"]}"), ANSWER);
+
+        Assert.Multiple(() => {
+            Assert.That(ToolDescription(payloads[0], "load_remote_access").Split(MANUFACTURER), Has.Length.EqualTo(2), "once for both types");
+            Assert.That(ToolDescription(payloads[1], "load_remote_access"), Does.Not.Contain(MANUFACTURER), "the terminal is what it still loads");
+            Assert.That(tools.Where(tool => ToolDescription(payloads[1], tool).Contains(MANUFACTURER)), Is.EqualTo(tools));
+
+            Assert.That(ToolDescription(without[0], "load_remote_access"), Does.Not.Contain("search_devices"));
+            Assert.That(tools.Where(tool => ToolDescription(without[1], tool).Contains("search_devices")), Is.Empty, "no access to the devices");
+        });
+    }
+
+    //A result's text as it is, and its values the same. What is not JSON stays as it was.
+    [TestCase("{\"a\":\"\\u0022x\\u0022 \\u003Ch1\\u003E it\\u0027s \\u03B1\",\"n\":1.50,\"l\":[true,null]}", "{\"a\":\"\\\"x\\\" <h1> it's α\",\"n\":1.50,\"l\":[true,null]}")]
+    [TestCase("{\"a\": \"plain\"}", "{\"a\": \"plain\"}")]
+    [TestCase("{\"path\":\"C:\\\\users\"}", "{\"path\":\"C:\\\\users\"}")]
+    [TestCase("{\"a\":\"\\u001B[0m\"}", "{\"a\":\"\\u001B[0m\"}")]
+    [TestCase("not json \\u0022", "not json \\u0022")]
+    [TestCase("{\"a\":\"\\uD800\"}", "{\"a\":\"\\uD800\"}")]
+    public void ResultsReachTheModelWithoutEscapes(string json, string expected) => Assert.That(Ares.PlainJson(json), Is.EqualTo(expected));
+
+    //Every later call of the response sends a result again: a long one loses its last items, says how many, and still reads as JSON.
+    [Test]
+    public void LongResultsLoseTheirLastItems() {
+        string Entries(int count, int length) => JsonSerializer.Serialize(new {
+            entries = Enumerable.Range(0, count).Select(i => new { n = i, message = new string('x', length) }), more = false
+        });
+
+        string log = Ares.FitResult(Entries(200, 500));
+        using JsonDocument cut = JsonDocument.Parse(log);
+        int kept = cut.RootElement.GetProperty("entries").GetArrayLength();
+
+        //a firewall can answer on every port, and the list is inside the host's
+        string ports = Ares.FitResult(JsonSerializer.Serialize(new[] { new { host = "10.0.0.1", open = Enumerable.Range(1, 65535).ToArray() }, new { host = "10.0.0.2", open = new[] { 22, 443 } } }));
+        using JsonDocument scan = JsonDocument.Parse(ports);
+
+        string rows = Ares.FitResult(JsonSerializer.Serialize(new { columns = new[] { "Name", "Path" }, rows = Enumerable.Range(0, 200).Select(i => new[] { $"p{i}", new string('y', 300) }), total = 450 }));
+        using JsonDocument wmi = JsonDocument.Parse(rows);
+
+        Assert.Multiple(() => {
+            Assert.That(log, Has.Length.LessThanOrEqualTo(Ares.MAX_RESULT_LENGTH).And.Length.GreaterThan(Ares.MAX_RESULT_LENGTH - 1_000), "no more than needed");
+            Assert.That(cut.RootElement.GetProperty("entries").EnumerateArray().Select(entry => entry.GetProperty("n").GetInt32()), Is.EqualTo(Enumerable.Range(0, kept)), "the first stay, in order");
+            Assert.That(cut.RootElement.GetProperty("leftOut").GetString(), Does.StartWith($"The last {200 - kept} of the 200 entries are left out"));
+            Assert.That(cut.RootElement.GetProperty("more").GetBoolean(), Is.True);
+
+            Assert.That(ports, Has.Length.LessThanOrEqualTo(Ares.MAX_RESULT_LENGTH));
+            Assert.That(scan.RootElement[0].GetProperty("leftOut").GetString(), Does.Contain("of the 65535 open are left out"));
+            Assert.That(scan.RootElement[1].TryGetProperty("leftOut", out _), Is.False);
+            Assert.That(scan.RootElement[1].GetProperty("open").GetArrayLength(), Is.EqualTo(2));
+
+            Assert.That(rows, Has.Length.LessThanOrEqualTo(Ares.MAX_RESULT_LENGTH));
+            Assert.That(wmi.RootElement.GetProperty("columns").GetArrayLength(), Is.EqualTo(2));
+            Assert.That(wmi.RootElement.GetProperty("total").GetInt32(), Is.EqualTo(450), "its card shows how many of these it has");
+        });
+    }
+
+    //A list with one item has nothing to lose, but one inside that item can.
+    [Test]
+    public void LongListsInsideASingleItemAreShortened() {
+        string result = Ares.FitResult(JsonSerializer.Serialize(new { entries = new[] { new { name = "pc", rows = Enumerable.Repeat(new string('x', 100), 1_000) } } }));
+        using JsonDocument document = JsonDocument.Parse(result);
+
+        Assert.Multiple(() => {
+            Assert.That(result, Has.Length.LessThanOrEqualTo(Ares.MAX_RESULT_LENGTH));
+            Assert.That(document.RootElement.GetProperty("entries")[0].GetProperty("leftOut").GetString(), Does.Contain("of the 1000 rows are left out"));
+        });
+    }
+
+    //What has nothing to lose, or fits, stays as it was.
+    [Test]
+    public void ResultsThatCanNotLoseItemsStayWhole() {
+        string session = JsonSerializer.Serialize(new { session = "1", output = new string('"', 16_000), running = false }); //escaped, longer than the limit
+        string one = JsonSerializer.Serialize(new { columns = new[] { "Name", "Path" }, rows = new[] { new[] { "p", new string('y', 30_000) } }, total = 1 });
+        string device = JsonSerializer.Serialize(new { entries = new[] { new { file = "1", attributes = new Dictionary<string, string> { [".interfaces"] = new string('p', 30_000) } } }, total = 1 });
+        string pings = JsonSerializer.Serialize(Enumerable.Repeat(-1, 10_000)); //a value for each host, in order
+        string text = new string('t', 30_000);
+        string fits = JsonSerializer.Serialize(new { entries = Enumerable.Repeat("e", 200), more = false });
+
+        Assert.Multiple(() => {
+            foreach (string result in new[] { session, one, device, pings, text, fits }) {
+                Assert.That(JsonEquals(Ares.FitResult(result), result), Is.True, result[..40]);
+            }
+        });
+
+        static bool JsonEquals(string a, string b) => a == b || JsonElement.DeepEquals(JsonDocument.Parse(a).RootElement, JsonDocument.Parse(b).RootElement);
+    }
+
+    //A search of many devices with all their attributes returns the ones that fit, and one for a few attributes returns them all.
+    [Test]
+    public async Task LongDeviceSearchesAreCut() {
+        using Devices devices = new Devices();
+        for (int i = 0; i < 60; i++) devices.Add($"pc{i:D2}", ("name", $"PC-{i:D2}"), ("ip", $"10.0.0.{i}"), ("notes", new string('n', 1_000)));
+        SignIn(Auth.PopulateAccessPath(["ares:write", "devices:read"]));
+
+        async Task<(string raw, JsonElement root)> Search(object arguments) {
+            string raw = ToolResults((await ChatAsync(LOAD_TOOLS, ToolCall("search_devices", JsonSerializer.Serialize(arguments)), ANSWER))[^1]).Single();
+            return (raw, JsonDocument.Parse(raw).RootElement);
+        }
+
+        (string raw, JsonElement root) every = await Search(new { keyword = "pc-", limit = 60 });
+        (string raw, JsonElement root) few = await Search(new { keyword = "pc-", limit = 60, attributes = "name, ip" });
+
+        Assert.Multiple(() => {
+            Assert.That(every.raw, Has.Length.LessThanOrEqualTo(Ares.MAX_RESULT_LENGTH));
+            Assert.That(every.root.GetProperty("entries").GetArrayLength(), Is.InRange(15, 25));
+            Assert.That(every.root.GetProperty("total").GetInt32(), Is.EqualTo(60));
+            Assert.That(every.root.GetProperty("leftOut").GetString(), Does.Contain("of the 60 entries are left out").And.Contain("ask for fewer fields"));
+            Assert.That(few.root.GetProperty("entries").GetArrayLength(), Is.EqualTo(60));
+            Assert.That(few.root.TryGetProperty("leftOut", out _), Is.False);
+        });
+    }
+
     //Output reads as the terminal shows it: a line drawn again over itself is one line, as PSReadLine draws the input of a remote shell
     //once for every piece of its echo, and so is a line that runs on past the edge of the screen.
     [Test]
@@ -1038,8 +1651,10 @@ public class AresToolTests {
             using HttpClient browser = new HttpClient();
             using HttpRequestMessage request = new HttpRequestMessage(HttpMethod.Get, $"http://127.0.0.1:{port}/ares/session/state?ids={String.Join(",", ids)}");
             request.Headers.Add("Cookie", $"{Auth.SESSION_COOKIE}={sessionId}");
+
             Task<HttpResponseMessage> response = browser.SendAsync(request);
             HttpListenerContext ctx = await listener.GetContextAsync();
+
             byte[] body = RemoteSession.StateHandler(ctx);
             ctx.Response.Close();
             (await response).Dispose();

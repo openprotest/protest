@@ -5096,8 +5096,8 @@ class Ares extends Window {
 	static CreateContextPie(container) {
 		const doc = container.ownerDocument;
 		const svg = doc.createElementNS("http://www.w3.org/2000/svg", "svg");
-		svg.setAttribute("width", "20");
-		svg.setAttribute("height", "20");
+		svg.setAttribute("width", "16");
+		svg.setAttribute("height", "16");
 		svg.setAttribute("viewBox", "0 0 20 20");
 		svg.setAttribute("aria-hidden", "true");
 

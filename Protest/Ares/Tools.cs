@@ -1,7 +1,9 @@
 using System.Collections.Generic;
+using System.IO;
 using System.Net;
 using System.Runtime.CompilerServices;
 using System.Text;
+using System.Text.Encodings.Web;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Text.Json.Serialization;
@@ -18,7 +20,11 @@ internal static partial class Core {
 
     //What a call the user stopped returns, to the model and on its card.
     private static readonly string STOPPED_RESULT = JsonSerializer.Serialize(new { error = "The user stopped the tools for this response, so this call did not run. Answer from the results you have, and say what is left to do.", stopped = true });
+    //What a loader's call returns, when it came with calls that ran.
+    private static readonly string LOADED_RESULT = JsonSerializer.Serialize(new { loaded = "Its tools can be called now." });
     private const int MAX_TOOL_ROWS = 200; //WMI rows and SNMP variables the model reads from one call
+    internal const int MAX_RESULT_LENGTH = 24_000; //characters of a call's result, about 5,000 tokens: every later call of the response sends it again
+    private const int LEFT_OUT_LENGTH = 200; //characters a shortened result takes to say so
     private static readonly TimeSpan APPROVAL_TIMEOUT = TimeSpan.FromMinutes(15);
 
     private sealed record ToolCall(string Id, string Name, string Arguments);
@@ -130,14 +136,27 @@ internal static partial class Core {
     //Tools are offered by group, each loaded only when a request needs it, so plain chat and other requests stay light.
     //Until then a group is one small loader, named in Gateway, that lists its tools. With names the groups that load with it.
     //Note is what a model needs to know of the group's tools before it loads them, such as that they need nothing from the user.
-    private sealed record ToolGroup(string Name, string Gateway, string Description, string[] With = null, string Note = null);
+    //Groups with the same Gateway share its loader, which loads the ones a call names: every call of a response sends the loaded tools again,
+    //and a task on a host uses one or two of the ways in. For tells what each is for: without it, the loader loads them all.
+    //Preferred are the tools to load even if another tool could do it too. Only these say so: when all did, models loaded ones the request had no use for.
+    private sealed record ToolGroup(string Name, string Gateway, string Description, string[] With = null, string Note = null, string For = null, bool Preferred = false);
 
-    //A shell can also ping, resolve or trace, and models pick a shell they have over a tool they still have to load, so the network checks load with the shells.
+    private const string LOG_IN_NOTE = "Given a device, they log in to it with its saved credentials on the server, so never ask the user for a username or password.";
+
+    //A shell can also ping, resolve or trace, and models pick a shell they have over a tool they still have to load, so the checks that the shells
+    //point to, see CHECK_TOOLS, load with them. The other network checks load only when asked for. WMI is one more way into a Windows host, and loads with WinRM.
     private static readonly ToolGroup[] toolGroups = [
-        new ToolGroup("network",        "load_network",        "network checks"),
+        new ToolGroup("network",        "load_network",        "network checks", Preferred: true),
+        new ToolGroup("network_other",  "load_network",        "network checks", Preferred: true),
         new ToolGroup("database",       "load_database",       OperatingSystem.IsWindows() ? "devices and users databases, and domain users' lock-outs" : "devices and users databases"),
-        new ToolGroup("tools",          "load_tools",          "SNMP, WMI and stored logs (syslog, SNMP traps, Windows events)"),
-        new ToolGroup("remote",         "load_remote_access",  "remote access", With: ["network"], Note: "Given a device, they log in to it with its saved credentials on the server, so never ask the user for a username or password."),
+        new ToolGroup("logs",           "load_snmp_logs",      "SNMP and stored logs (syslog, SNMP traps, Windows events)"),
+        new ToolGroup("wake",           "load_remote_access",  "remote access", For: "starting a device that is off"),
+        new ToolGroup("terminal",       "load_remote_access",  "remote access", For: "the Pro-test server itself", With: ["network"]),
+        new ToolGroup("ssh",            "load_remote_access",  "remote access", For: "Linux, Unix and network devices", With: ["network"], Note: LOG_IN_NOTE),
+        new ToolGroup("telnet",         "load_remote_access",  "remote access", For: "devices without SSH", With: ["network"], Note: LOG_IN_NOTE),
+        new ToolGroup("desktop",        "load_remote_access",  "remote access", For: "a device's screen", Note: LOG_IN_NOTE),
+        new ToolGroup("serial",         "load_remote_access",  "remote access", For: "a device on the Pro-test server's serial port", With: ["network"]),
+        new ToolGroup("winrm",          "load_remote_access",  "remote access", For: "Windows hosts", With: ["network"], Note: LOG_IN_NOTE),
         new ToolGroup("monitoring",     "load_monitoring",     "monitoring history (ping, CPU, GPU, memory, disks), when devices were last seen, watchdog monitors, issues and change history"),
         new ToolGroup("infrastructure", "load_infrastructure", "network zones (subnets and VLANs) and DHCP ranges")
     ];
@@ -220,7 +239,7 @@ internal static partial class Core {
 
         new Tool(
             Name        : "arp_ping",
-            Group       : "network",
+            Group       : "network_other",
             Path        : "/ws/ping",
             Description : "Check whether IPv4 hosts on the Pro-test server's broadcast domain answer ARP. Returns one value per host, in order: \"0\" when it answered, otherwise \"Unreachable\", \"Unknown net.\" (not on a local network), \"Unknown host\" or \"Unknown error\".",
             Parameters  : new {
@@ -237,7 +256,7 @@ internal static partial class Core {
 
         new Tool(
             Name        : "mdns_lookup",
-            Group       : "network",
+            Group       : "network_other",
             Path        : "/tools/mdnslookup",
             Description : "Query mDNS and DNS-SD on the Pro-test server's network segment, for .local names and DNS-SD service types only: use dns_lookup for anything else. Only devices on that segment answer, so no answer does not prove a device is down. Each answer has its type, data, TTL and the responding device's address (remote). Set only the query; leave the other parameters out unless the user asks to change them.",
             Parameters  : new {
@@ -300,7 +319,7 @@ internal static partial class Core {
 
         new Tool(
             Name        : "mac_lookup",
-            Group       : "network",
+            Group       : "network_other",
             Path        : "/tools/maclookup",
             Description : "Look up the vendors of MAC addresses in Pro-test's OUI database. Returns one value per address, in order: the vendor, or \"not found\".",
             Parameters  : new {
@@ -318,7 +337,7 @@ internal static partial class Core {
 
         new Tool(
             Name        : "ntp",
-            Group       : "network",
+            Group       : "network_other",
             Path        : "/tools/ntp",
             Description : "Ask a time server for the time over NTP, from the Pro-test server. Returns its time of day in UTC (transmit) and in the Pro-test server's time zone (local), the round trip in milliseconds, and its offset in milliseconds from the Pro-test clock, positive when that clock is behind. Leave the server and the timeout out unless the user asks to change them.",
             Parameters  : new {
@@ -338,7 +357,7 @@ internal static partial class Core {
 
         new Tool(
             Name        : "snmp_get",
-            Group       : "tools",
+            Group       : "logs",
             Path        : "/snmp/get",
             Description : "Read values from a device with SNMP get. Returns one variable per OID: its OID, type and value, with printable octet strings as text and others in hex. Uses SNMP v2c with the community public: set only the target and the OIDs; leave the other parameters out unless the user asks to change them.",
             Parameters  : SnmpParameters("OIDs in dotted notation, separated by commas, such as 1.3.6.1.2.1.1.5.0 for sysName."),
@@ -353,7 +372,7 @@ internal static partial class Core {
 
         new Tool(
             Name        : "snmp_walk",
-            Group       : "tools",
+            Group       : "logs",
             Path        : "/snmp/walk",
             Description : $"Walk an SNMP subtree of a device and return every value under one OID (OID, type and value, with printable octet strings as text and others in hex) and the total count. At most {MAX_TOOL_ROWS} are returned, so walk the narrowest subtree that answers the question. Uses SNMP v2c with the community public: set only the target and the OID; leave the other parameters out unless the user asks to change them.",
             Parameters  : SnmpParameters("The subtree's OID in dotted notation, such as 1.3.6.1.2.1.1 for the system group or 1.3.6.1.2.1.2.2 for the interfaces table."),
@@ -368,7 +387,7 @@ internal static partial class Core {
 
         new Tool(
             Name        : "snmp_traps",
-            Group       : "tools",
+            Group       : "logs",
             Path        : "/snmptraps/list",
             Description : $"Read the SNMP traps Pro-test received and stored, newest first: the last {DEFAULT_LOG_ENTRIES} unless the user asks for another number. Each entry has the UTC time, device, severity, version, source address, trap OID, the device's uptime and the variables; more is true when older entries exist. Set only what the user asks for.",
             Parameters  : LogParameters(Enum.GetNames<Protocols.Snmp.Traps.Severity>(), "all of them"),
@@ -381,7 +400,7 @@ internal static partial class Core {
 
         new Tool(
             Name        : "syslog",
-            Group       : "tools",
+            Group       : "logs",
             Path        : "/syslog/list",
             Description : $"Read the syslog messages Pro-test received and stored, newest first: the last {DEFAULT_LOG_ENTRIES} unless the user asks for another number, and only emergency to warning unless the user asks for other severities. Each entry has the UTC time, device, severity, facility, source address, and the hostname, app and message when set; more is true when older entries exist. Set only what the user asks for.",
             Parameters  : LogParameters(Enum.GetNames<Protocols.Syslog.Severity>(), "emergency, alert, critical, error and warning"),
@@ -395,7 +414,7 @@ internal static partial class Core {
 
         new Tool(
             Name        : "windows_events",
-            Group       : "tools",
+            Group       : "logs",
             Path        : "/winevents/list",
             Description : $"Read the Windows events Pro-test collected and stored, newest first: the last {DEFAULT_LOG_ENTRIES} unless the user asks for another number. Pro-test collects the critical, error and warning events of the System and Application logs. Each entry has the UTC time, device, severity, log, event ID, source, task and message; more is true when older entries exist. Set only what the user asks for. Fall back to `wevtutil` or `Get-WinEvent` if data is outdated.",
             Parameters  : LogParameters(Enum.GetNames<Protocols.WinEvents.Severity>(), "all of them"),
@@ -410,12 +429,12 @@ internal static partial class Core {
             Name        : "search_devices",
             Group       : "database",
             Path        : "/db/device/list",
-            Description : $"Search Pro-test's devices database: an entry matches when every word of the keyword is in one of its attributes. Returns up to {DEFAULT_DATABASE_ENTRIES} matches unless the user asks for more, each with its file id and attributes, and the total count. Passwords are never included. {SAVED_CREDENTIALS} Leave attributes out to read all of them.",
-            Parameters  : DatabaseParameters("device", "name, type, ip, hostname, mac address, serial number"),
+            Description : $"Search Pro-test's devices database: an entry matches when every word of the keyword is in one of its attributes, or is its file id. Returns up to {DEFAULT_DATABASE_ENTRIES} matches unless the user asks for more, each with its file id and attributes, and the total count. Passwords are never included. {SAVED_CREDENTIALS} Leave attributes out to read all of them but {INTERFACES_ATTRIBUTE}, a switch's long list of ports: name it when you need the ports.",
+            Parameters  : DatabaseParameters("device", "name, type, ip, hostname, mac address, serial number", $"all but {INTERFACES_ATTRIBUTE}", MANUFACTURER_ATTRIBUTES),
             Defaults    : new Dictionary<string, string> {
                 ["limit"] = DEFAULT_DATABASE_ENTRIES.ToString()
             },
-            Handler     : (ctx, parameters) => SearchDatabase(ctx, DatabaseInstances.devices, parameters),
+            Handler     : (ctx, parameters) => SearchDatabase(ctx, DatabaseInstances.devices, parameters, MANUFACTURER_ATTRIBUTES),
             Local       : true
         ),
 
@@ -515,7 +534,7 @@ internal static partial class Core {
 
         new Tool(
             Name        : "wake_device",
-            Group       : "remote",
+            Group       : "wake",
             Path        : "/manage/device/wol",
             Description : "Wake a device with Wake-on-LAN, as the button of its window does: Pro-test sends the magic packet for the device's MAC address to its subnet's broadcast address. Returns status ok once the packet is sent; the device takes a minute or two to start, so ping it to check. The device needs a MAC address and an IP address in Pro-test's devices database, and Wake-on-LAN enabled.",
             Parameters  : new {
@@ -533,7 +552,7 @@ internal static partial class Core {
 
         new Tool(
             Name        : "terminal_command",
-            Group       : "remote",
+            Group       : "terminal",
             Path        : "/ws/terminal",
             Description : $"Run one command in a new shell ({SHELL}) on the Pro-test server, as the account Pro-test runs as, and return its output and exit code. Use it only for a single action, such as restarting a service or the host. To troubleshoot or investigate, or for more than one command, use terminal_session. {RUNS_TO_END} Leave the timeout out unless the user asks. {Reuse("terminal_session")}",
             Parameters  : RemoteParameters(null, CommandProperty(TIME_LIMIT), ["command"]),
@@ -543,9 +562,9 @@ internal static partial class Core {
 
         new Tool(
             Name        : "terminal_session",
-            Group       : "remote",
+            Group       : "terminal",
             Path        : "/ws/terminal",
-            Description : $"An interactive shell ({SHELL}) on the Pro-test server, as the account Pro-test runs as. It stays open between calls: use it to troubleshoot or investigate, or for more than one command or anything interactive. To open one, set open to true. {SESSION_GUIDANCE}",
+            Description : $"An interactive shell ({SHELL}) on the Pro-test server, as the account Pro-test runs as. It stays open between calls: use it to troubleshoot or investigate, or for more than one command or anything interactive. To open one, set open to true.",
             Parameters  : RemoteParameters(null, SessionProperties),
             Defaults    : new Dictionary<string, string>(),
             Handler     : UseTerminalSession,
@@ -554,7 +573,7 @@ internal static partial class Core {
 
         new Tool(
             Name        : "ssh_command",
-            Group       : "remote",
+            Group       : "ssh",
             Path        : "/ws/ssh",
             Description : $"Run one command on a host over SSH with its saved credentials, and return its output and exit code. Use it only for a single action, such as restarting a service or the host. To troubleshoot or investigate, or for more than one command, use ssh_session. {LOGS_IN} {RUNS_TO_END} Leave the timeout out unless the user asks. {Reuse("ssh_session")}",
             Parameters  : RemoteParameters(LoginTarget("SSH"), CommandProperty(TIME_LIMIT), ["command"]),
@@ -566,9 +585,9 @@ internal static partial class Core {
 
         new Tool(
             Name        : "ssh_session",
-            Group       : "remote",
+            Group       : "ssh",
             Path        : "/ws/ssh",
-            Description : $"An interactive SSH shell on a host, with its saved credentials. It stays open between calls: use it to troubleshoot or investigate, or for more than one command or anything interactive, such as a network device's CLI. To open one: {LOGS_IN} Pagers wait for keys, so turn them off, such as with terminal length 0 on network devices. {SESSION_GUIDANCE}",
+            Description : $"An interactive SSH shell on a host, with its saved credentials. It stays open between calls: use it to troubleshoot or investigate, or for more than one command or anything interactive, such as a network device's CLI. To open one: {LOGS_IN} Pagers wait for keys, so turn them off, such as with terminal length 0 on network devices.",
             Parameters  : RemoteParameters(LoginTarget("SSH"), SessionProperties),
             Defaults    : new Dictionary<string, string>(),
             Handler     : UseSshSession,
@@ -579,7 +598,7 @@ internal static partial class Core {
 
         new Tool(
             Name        : "telnet_command",
-            Group       : "remote",
+            Group       : "telnet",
             Path        : "/ws/telnet",
             Description : $"Send one command to a host over telnet and return what it printed until the output stopped, with no exit code. {LOGS_IN} Pro-test answers the login prompts itself. Use it only for a single command. To troubleshoot, or for more than one command, use telnet_session. Leave the timeout out unless the user asks. {Reuse("telnet_session")}",
             Parameters  : RemoteParameters(LoginTarget("telnet"), CommandProperty(REPLY_WAIT), ["command"]),
@@ -591,9 +610,9 @@ internal static partial class Core {
 
         new Tool(
             Name        : "telnet_session",
-            Group       : "remote",
+            Group       : "telnet",
             Path        : "/ws/telnet",
-            Description : $"A telnet session on a host. It stays open between calls: use it to troubleshoot, or for more than one command, such as a network device's CLI. To open one: {LOGS_IN} Pro-test answers the login prompts itself. {SESSION_GUIDANCE}",
+            Description : $"A telnet session on a host. It stays open between calls: use it to troubleshoot, or for more than one command, such as a network device's CLI. To open one: {LOGS_IN} Pro-test answers the login prompts itself.",
             Parameters  : RemoteParameters(LoginTarget("telnet"), SessionProperties),
             Defaults    : new Dictionary<string, string>(),
             Handler     : UseTelnetSession,
@@ -604,7 +623,7 @@ internal static partial class Core {
 
         new Tool(
             Name        : "remote_desktop",
-            Group       : "remote",
+            Group       : "desktop",
             Path        : null,
             Paths       : DESKTOP_PATHS,
             Description : DesktopGuidance(false),
@@ -621,7 +640,7 @@ internal static partial class Core {
 
         new Tool(
             Name        : "serial_command",
-            Group       : "remote",
+            Group       : "serial",
             Path        : "/ws/serial",
             Description : $"Send one command to the device on a serial port of the Pro-test server, through the RS-232 console, and return what it printed until the output stopped, with no exit code. Use it only for a single command. To troubleshoot, or for more than one command, use serial_session. A port can be open in one place at a time. Leave the port settings out unless the user gives them. {Reuse("serial_session")}",
             Parameters  : RemoteParameters(SerialProperties, CommandProperty(REPLY_WAIT), ["port", "command"]),
@@ -631,9 +650,9 @@ internal static partial class Core {
 
         new Tool(
             Name        : "serial_session",
-            Group       : "remote",
+            Group       : "serial",
             Path        : "/ws/serial",
-            Description : $"A session with the device on a serial port of the Pro-test server, through the RS-232 console. It stays open between calls: use it to troubleshoot, or for more than one command. A port can be open in one place at a time. To open one, give the port, and leave its settings out unless the user gives them. {SESSION_GUIDANCE}",
+            Description : $"A session with the device on a serial port of the Pro-test server, through the RS-232 console. It stays open between calls: use it to troubleshoot, or for more than one command. A port can be open in one place at a time. To open one, give the port, and leave its settings out unless the user gives them.",
             Parameters  : RemoteParameters(SerialProperties, SessionProperties),
             Defaults    : new Dictionary<string, string>(),
             Handler     : UseSerialSession,
@@ -644,7 +663,7 @@ internal static partial class Core {
         .. (OperatingSystem.IsWindows() ? new[] {
             new Tool(
                 Name        : "winrm_command",
-                Group       : "remote",
+                Group       : "winrm",
                 Path        : "/ws/winrm",
                 Description : $"Run one PowerShell command on a Windows host through the remote shell (WinRM), as the account Pro-test runs as, and return its output and an exit code: 0, or 1 when it failed. Use it only for a single action, such as restarting a service or the host. To troubleshoot or investigate, or for more than one command, use winrm_session. {WINRM_HOSTNAME} {RUNS_TO_END} Leave the timeout out unless the user asks. {Reuse("winrm_session")}",
                 Parameters  : RemoteParameters(WinRmTarget, CommandProperty(TIME_LIMIT), ["command"]),
@@ -655,9 +674,9 @@ internal static partial class Core {
 
             new Tool(
                 Name        : "winrm_session",
-                Group       : "remote",
+                Group       : "winrm",
                 Path        : "/ws/winrm",
-                Description : $"An interactive PowerShell session on a Windows host through the remote shell (WinRM), as the account Pro-test runs as. It stays open between calls: use it to troubleshoot or investigate, or for more than one command. To open one, give a device or a host. {WINRM_HOSTNAME} {SESSION_GUIDANCE}",
+                Description : $"An interactive PowerShell session on a Windows host through the remote shell (WinRM), as the account Pro-test runs as. It stays open between calls: use it to troubleshoot or investigate, or for more than one command. To open one, give a device or a host. {WINRM_HOSTNAME}",
                 Parameters  : RemoteParameters(WinRmTarget, SessionProperties),
                 Defaults    : new Dictionary<string, string>(),
                 Handler     : UseWinRmSession,
@@ -684,7 +703,7 @@ internal static partial class Core {
 
             new Tool(
                 Name        : "wmi_query",
-                Group       : "tools",
+                Group       : "winrm",
                 Path        : "/wmi/query",
                 Description : $"Run a read-only WQL query on a Windows host with Pro-test's WMI client and the Pro-test server's credentials, such as SELECT Caption, Version FROM Win32_OperatingSystem. Returns the property names (columns), one row per object, and the total count. At most {MAX_TOOL_ROWS} rows are returned: select only the properties you need instead of *. Leave the namespace out unless the user asks to change it.",
                 Parameters  : new {
@@ -730,7 +749,9 @@ internal static partial class Core {
     private static string SendsProfileToHost(Dictionary<string, string> parameters) {
         string profile = parameters.GetValueOrDefault("profile")?.Trim();
         string target = parameters.GetValueOrDefault("target")?.Trim();
-        return String.IsNullOrEmpty(profile) || String.IsNullOrEmpty(target) || IsDeviceAddress(target) ? null
+
+        return String.IsNullOrEmpty(profile) || String.IsNullOrEmpty(target) || IsDeviceAddress(target)
+            ? null
             : $"Sends the credentials of the SNMP profile {profile} to {target}, which is not a device's address in the devices database.";
     }
 
@@ -838,20 +859,63 @@ internal static partial class Core {
     private static Tool[] AuthorizedTools(HttpListenerContext ctx) => tools.Where(tool => IsToolAuthorized(ctx, tool)).ToArray();
 
     //Calling a group's loader loads its tools, and the request is sent again with them. The connections open now, which its tools can use,
-    //are listed in the request's last message, each by its tool, see WithOpenNow.
-    private static Tool ToolGateway(ToolGroup group, IEnumerable<Tool> authorized) {
-        Tool[] members = authorized.Where(tool => tool.Group == group.Name).ToArray();
+    //are listed in the request's last message, each by its tool, see WithOpenNow. A loader that groups share takes the ones to load by name,
+    //and stays, for the others, until all are loaded: waiting are the groups it still loads.
+    private static Tool ToolGateway(ToolGroup[] waiting, IEnumerable<Tool> authorized) {
+        bool typed = waiting.Length > 1 && waiting.All(group => group.For is not null);
+        Tool[] members = authorized.Where(tool => waiting.Any(group => group.Name == tool.Group)).ToArray();
+        string Names(IEnumerable<Tool> listed) => String.Join(", ", listed.Select(tool => tool.Name));
+
+        string callable = typed
+            ? $"callable, by type: {String.Join("; ", waiting.Select(group => $"{group.Name}, for {group.For} ({Names(members.Where(tool => tool.Group == group.Name))})"))}."
+            : $"callable: {Names(members)}.";
         string briefs = String.Concat(members.Where(tool => tool.Brief is not null).Select(tool => $" {tool.Name} {tool.Brief}."));
-        string note = group.Note is null ? String.Empty : $" {group.Note}";
+        string notes = String.Concat(waiting.Select(group => group.Note).Where(note => note is not null).Distinct().Select(note => $" {note}"));
+        string manufacturer = waiting.Any(group => TellsManufacturerFirst(group.Name, authorized)) ? $" {MANUFACTURER_FIRST}" : String.Empty;
+        string when = waiting[0].Preferred
+            ? "Call it whenever the user asks for something these tools do, even if another tool could do it too."
+            : "Call it only when the request needs one of these tools.";
+
         return new Tool(
-            Name        : group.Gateway,
-            Group       : group.Name,
+            Name        : waiting[0].Gateway,
+            Group       : waiting[0].Name,
             Path        : null,
-            Description : $"Makes Pro-test's {group.Description} tools callable: {String.Join(", ", members.Select(tool => tool.Name))}.{briefs}{note} It runs nothing itself: call it first, then call the tool you need. Call it whenever the user asks for something these tools do, even if another tool could do it too.",
-            Parameters  : new { type = "object", properties = new { } },
+            Description : $"Makes Pro-test's {waiting[0].Description} tools {callable}{briefs}{notes}{manufacturer} It runs nothing itself: call it first, in the same reply as the other loaders and ready tools the request needs, then call its tools. {when}",
+            Parameters  : typed ? new {
+                type = "object",
+                properties = new {
+                    types = new { type = "array", items = new { type = "string", @enum = waiting.Select(group => group.Name).ToArray() }, description = "Only the types the request needs now, usually one. Call this again for another." }
+                },
+                required = new[] { "types" }
+            } : new { type = "object", properties = new { } },
             Defaults    : new Dictionary<string, string>(),
             Handler     : null
         );
+    }
+
+    //Whether a call is to the loader of a group the user has.
+    private static bool IsLoader(ToolCall call, HashSet<string> groups) => toolGroups.Any(group => group.Gateway == call.Name && groups.Contains(group.Name));
+
+    //The groups a call asks for, of those the user has that are not loaded: the ones it names to their loader, or all of the loader's when it names
+    //none of them. A name that is neither a loader nor a tool tells nothing of what the model wants: all of them.
+    private static IEnumerable<string> AskedGroups(ToolCall call, HashSet<string> groups, HashSet<string> loaded) {
+        if (!IsLoader(call, groups)) return groups.Except(loaded);
+
+        string[] waiting = toolGroups.Where(group => group.Gateway == call.Name && groups.Contains(group.Name) && !loaded.Contains(group.Name)).Select(group => group.Name).ToArray();
+        string[] types = [];
+        try {
+            using JsonDocument arguments = JsonDocument.Parse(call.Arguments);
+            if (arguments.RootElement.ValueKind == JsonValueKind.Object && arguments.RootElement.TryGetProperty("types", out JsonElement value)) {
+                //models also give one type as text, or several separated by commas
+                types = (value.ValueKind == JsonValueKind.Array ? value.EnumerateArray() : Enumerable.Repeat(value, 1))
+                    .Where(type => type.ValueKind == JsonValueKind.String)
+                    .SelectMany(type => type.GetString().Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)).ToArray();
+            }
+        }
+        catch (JsonException) { }
+
+        string[] named = waiting.Where(name => types.Contains(name, StringComparer.OrdinalIgnoreCase)).ToArray();
+        return named.Length > 0 ? named : waiting;
     }
 
     private static object[] ProviderTools(string type, IEnumerable<Tool> offered) {
@@ -1031,12 +1095,82 @@ internal static partial class Core {
             }
         }
 
-        string result = prepared.Refusal is not null
+        string result = FitResult(PlainJson(prepared.Refusal is not null
             ? JsonSerializer.Serialize(new { error = prepared.Refusal }) : allowed is null
             ? JsonSerializer.Serialize(new { error = "The user did not answer, so the tool did not run.", denied = true }) : allowed == false
             ? JsonSerializer.Serialize(new { error = "The user denied this tool call.", denied = true }) : failure is not null
-            ? JsonSerializer.Serialize(new { error = failure }) : Encoding.UTF8.GetString(output ?? Data.CODE_INVALID_ARGUMENT.Array);
+            ? JsonSerializer.Serialize(new { error = failure }) : Encoding.UTF8.GetString(output ?? Data.CODE_INVALID_ARGUMENT.Array)));
 
         return new ToolResult(prepared.Tool.Name, prepared.Arguments, result, prepared.Id, screenshot, prepared.Kind);
+    }
+
+    private static readonly JsonWriterOptions plainJson = new JsonWriterOptions { Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping };
+    private static readonly JsonSerializerOptions plainText = new JsonSerializerOptions(JsonSerializerOptions.Default) { Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping };
+
+    //A result with its text as it is. For web pages, the serializer writes quotes, apostrophes, <, > and letters that are not ASCII as "
+    //and the like, which the model reads as several tokens each. The chat parses a result or shows it as text, never as HTML.
+    internal static string PlainJson(string json) {
+        if (!json.Contains("\\u", StringComparison.Ordinal)) return json;
+
+        try {
+            using JsonDocument document = JsonDocument.Parse(json);
+            using MemoryStream stream = new MemoryStream(json.Length);
+            using (Utf8JsonWriter writer = new Utf8JsonWriter(stream, plainJson)) {
+                document.RootElement.WriteTo(writer);
+            }
+            return Encoding.UTF8.GetString(stream.GetBuffer(), 0, (int)stream.Length);
+        }
+        catch (Exception ex) when (ex is JsonException or InvalidOperationException or ArgumentException) {
+            return json; //not JSON, or text with half of a surrogate pair
+        }
+    }
+
+    //A result of up to MAX_RESULT_LENGTH characters. A longer one loses the last items of its longest list, such as the oldest entries of a log,
+    //and says how many: its total, or more, still tells the model and the card that there are others. At least one item stays, however long,
+    //and a result without a list, such as a session's output, which has its own limit, stays as it is.
+    internal static string FitResult(string json) {
+        if (json.Length <= MAX_RESULT_LENGTH) return json;
+
+        try {
+            JsonNode root = JsonNode.Parse(json);
+
+            for (int length = json.Length; length > MAX_RESULT_LENGTH; length = PlainText(root).Length) {
+                (JsonObject parent, string name, JsonArray list) longest = Longest(root);
+                while (longest.list?.Count == 1) { //its one item stays, but can have a list of its own
+                    longest = Longest(longest.list);
+                }
+
+                (JsonObject parent, string name, JsonArray list) = longest;
+                if (list is null || list.Count < 2) break;
+
+                int before = list.Count;
+                for (int excess = length + LEFT_OUT_LENGTH - MAX_RESULT_LENGTH; excess > 0 && list.Count > 1;) {
+                    excess -= PlainText(list[^1]).Length + 1;
+                    list.RemoveAt(list.Count - 1);
+                }
+
+                string earlier = parent["leftOut"] is JsonValue note ? $"{note} " : String.Empty;
+                parent["leftOut"] = $"{earlier}The last {before - list.Count} of the {before} {name} are left out, as the result was too long. To read them, narrow the request or ask for fewer fields.";
+                if (parent["more"] is JsonValue more && more.GetValueKind() == JsonValueKind.False) {
+                    parent["more"] = true;
+                }
+            }
+
+            return PlainText(root);
+        }
+        catch (Exception ex) when (ex is JsonException or InvalidOperationException or ArgumentException) {
+            return json;
+        }
+
+        //The lists that can say what they lost: those of an object, however deep. A list of plain values, one for each host of the call, can not.
+        static IEnumerable<(JsonObject parent, string name, JsonArray list)> Lists(JsonNode node) => node switch {
+            JsonObject parent => parent.SelectMany(pair => pair.Value is JsonArray list ? Lists(list).Prepend((parent, pair.Key, list)) : Lists(pair.Value)),
+            JsonArray items   => items.SelectMany(Lists),
+            _                 => []
+        };
+
+        static (JsonObject parent, string name, JsonArray list) Longest(JsonNode node) => Lists(node).DefaultIfEmpty().MaxBy(entry => PlainText(entry.list).Length);
+
+        static string PlainText(JsonNode node) => node?.ToJsonString(plainText) ?? "null";
     }
 }

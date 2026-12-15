@@ -416,10 +416,10 @@ const MENU = {
 
 		{ t:"A.R.E.S.",            i:"mono/ares.svg?light",         g:"tools", h:false, f:()=> new Ares(), k:"ai assistant agent ares" },
 		{ t:"Watchdog",            i:"mono/watchdog.svg?light",     g:"tools", h:false, f:()=> new Watchdog() },
+		{ t:"Issues",              i:"mono/issues.svg?light",       g:"tools", h:false, f:()=> new Issues() },
 		{ t:"Lifeline",            i:"mono/lifeline.svg?light",     g:"tools", h:true,  f:args=> new Lifeline(args), k:"history graphs" },
-		{ t:"Reverse proxy",       i:"mono/reverseproxy.svg?light", g:"tools", h:false, f:args=> new ReverseProxy(args) },
 		{ t:"Topology",            i:"mono/topology.svg?light",     g:"tools", h:false, f:()=> new Topology() },
-		{ t:"Issues",              i:"mono/issues.svg?light",       g:"tools", h:true,  f:()=> new Issues() },
+		{ t:"Reverse proxy",       i:"mono/reverseproxy.svg?light", g:"tools", h:true,  f:args=> new ReverseProxy(args) },
 		{ t:"IP discovery",        i:"mono/ipdiscovery.svg?light",  g:"tools", h:true,  f:()=> new IpDiscovery() },
 		//{ t:"Software deployment", i:"mono/package.svg?light",       g:"tools", h:true,  f:args=> new Packages(args), k:"packages" },
 		//{ t:"Scripts",             i:"mono/scripts.svg?light",       g:"tools", h:false, f:args=> {} },

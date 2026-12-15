@@ -889,9 +889,9 @@
 }
 
 .ares-box .ares-tool-section + .ares-tool-section {
-	margin-top: 6px;
-	padding-top: 6px;
-	border-top: 2px dotted currentColor;
+	margin-top: 20px;
+	padding-top: 20px;
+	border-top: 2px solid currentColor;
 }
 
 .ares-box .ares-tool-footer {
@@ -1534,8 +1534,8 @@
 
 .ares-context {
 	display: block;
-	width: 20px;
-	height: 20px;
+	width: 16px;
+	height: 16px;
 }
 
 .ares-context > svg {

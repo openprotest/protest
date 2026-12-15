@@ -12,12 +12,19 @@ namespace Protest.Ares;
 internal static partial class Core {
     private const int DEFAULT_DATABASE_ENTRIES = 20;
 
-    private static object DatabaseParameters(string kind, string attributes) => new {
+    private const string INTERFACES_ATTRIBUTE = ".interfaces";
+
+    //What a device is, which its commands depend on: a search returns these, when set, whichever attributes the model names.
+    //Not a field: the tools, in another file, are made of it, and may be first.
+    private static string[] MANUFACTURER_ATTRIBUTES => ["manufacturer", "model", "operating system"];
+
+    //always are the attributes that come with the named ones.
+    private static object DatabaseParameters(string kind, string attributes, string defaults = "all", string[] always = null) => new {
         type = "object",
         properties = new {
             keyword    = new { type = "string", description = $"Words to find, separated by spaces, ignoring case. Leave it out to list the {kind}s." },
             type       = new { type = "string", description = $"The {kind} type, as a whole value, ignoring case." },
-            attributes = new { type = "string", description = $"Attribute names to return, separated by commas, such as {attributes}. Defaults to all." },
+            attributes = new { type = "string", description = $"Attribute names to return, separated by commas, such as {attributes}. Defaults to {defaults}.{(always is null ? String.Empty : $" With any of them come {String.Join(", ", always)}, when set.")}" },
             limit      = new { type = "integer", description = $"Number of entries, at most {MAX_TOOL_ROWS}. Defaults to {DEFAULT_DATABASE_ENTRIES}." }
         }
     };
@@ -111,10 +118,33 @@ internal static partial class Core {
         }
     };
 
+    //A device's uplinks keep each switch by its file id, which tells a model nothing: they read as its name, its address and the port.
+    private static string ShownUplinks(string value) {
+        static string Switch(string file) {
+            string name = DeviceName(file);
+            string ip = DatabaseInstances.devices?.dictionary.GetValueOrDefault(file)?.attributes.GetValueOrDefault("ip")?.value?.Trim();
+            return String.IsNullOrEmpty(ip) || ip == name ? name : $"{name} ({ip})";
+        }
+
+        try {
+            using JsonDocument document = JsonDocument.Parse(value);
+            (string file, string port)[] uplinks = document.RootElement.EnumerateArray()
+                .Select(uplink => (uplink.GetProperty("device").GetString(), uplink.GetProperty("port").GetString())).ToArray();
+
+            return uplinks.Length == 0 || uplinks.Any(uplink => String.IsNullOrEmpty(uplink.file))
+                ? value
+                : String.Join("; ", uplinks.Select(uplink => $"{Switch(uplink.file)}, port {uplink.port}"));
+        }
+        catch (Exception ex) when (ex is JsonException or InvalidOperationException or KeyNotFoundException) {
+            return value;
+        }
+    }
+
     //An attribute's value as the model reads it: vault credentials by name, which a remote tool takes, for a user who can read the vault,
-    //like the windows' credential pickers. The vault is read once, when a credential is shown.
+    //like the windows' credential pickers, and uplinks by the switch they name. The vault is read once, when a credential is shown.
     private static Func<string, string, string> ShownValue(HttpListenerContext ctx) {
         bool vault = Vault.CanRead(ctx);
+        bool devices = Auth.IsAuthorized(ctx, "/db/device/list");
         Dictionary<Guid, string> names = null;
         string Name(string guid) {
             names ??= Vault.Load().Select(entry => (entry.guid, entry.name)).Concat(VaultSshKeys.Load().Select(entry => (entry.guid, entry.name)))
@@ -123,11 +153,11 @@ internal static partial class Core {
         }
 
         return (name, value) => vault && IsCredentialAttribute(name)
-            ? String.Join("; ", value.Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).Select(Name))
-            : value;
+            ? String.Join("; ", value.Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).Select(Name)) : devices && String.Equals(name, "uplink", StringComparison.OrdinalIgnoreCase)
+            ? ShownUplinks(value) : value;
     }
 
-    private static byte[] SearchDatabase(HttpListenerContext ctx, Database database, Dictionary<string, string> parameters) {
+    private static byte[] SearchDatabase(HttpListenerContext ctx, Database database, Dictionary<string, string> parameters, string[] always = null) {
         if (database is null) {
             return JsonSerializer.SerializeToUtf8Bytes(new { error = "The database is not loaded." });
         }
@@ -142,22 +172,29 @@ internal static partial class Core {
         bool Matches(Database.Entry entry) {
             if (!String.IsNullOrEmpty(type) && !String.Equals(entry.attributes.GetValueOrDefault("type")?.value?.Trim(), type, StringComparison.OrdinalIgnoreCase)) return false;
 
-            return keywords.All(keyword => entry.attributes.Any(pair =>
+            return keywords.All(keyword => String.Equals(keyword, entry.filename, StringComparison.OrdinalIgnoreCase) || entry.attributes.Any(pair =>
                 !IsPasswordAttribute(pair.Key) && pair.Value?.value?.Contains(keyword, StringComparison.OrdinalIgnoreCase) == true));
         }
+
+        bool Returned(string name) => selected.Length > 0
+            ? selected.Contains(name, StringComparer.OrdinalIgnoreCase) || always?.Contains(name, StringComparer.OrdinalIgnoreCase) == true
+            : !String.Equals(name, INTERFACES_ATTRIBUTE, StringComparison.OrdinalIgnoreCase);
 
         //The lists name the attributes in lower case.
         Dictionary<string, string> Attributes(Database.Entry entry) {
             Dictionary<string, string> attributes = new Dictionary<string, string>();
             foreach (KeyValuePair<string, Database.Attribute> pair in entry.attributes.OrderBy(pair => pair.Key, StringComparer.OrdinalIgnoreCase)) {
                 if (IsPasswordAttribute(pair.Key) || String.IsNullOrEmpty(pair.Value?.value)) continue;
-                if (selected.Length > 0 && !selected.Contains(pair.Key, StringComparer.OrdinalIgnoreCase)) continue;
+                if (!Returned(pair.Key)) continue;
                 attributes.TryAdd(pair.Key.ToLowerInvariant(), Value(pair.Key, pair.Value.value));
             }
             return attributes;
         }
 
-        Database.Entry[] matches = database.dictionary.Values.Where(Matches).OrderBy(entry => entry.filename, StringComparer.Ordinal).ToArray();
+        //an entry asked for by its file id goes first: others can name it in an attribute, such as the devices on a switch
+        Database.Entry[] matches = database.dictionary.Values.Where(Matches)
+            .OrderByDescending(entry => keywords.Contains(entry.filename, StringComparer.OrdinalIgnoreCase))
+            .ThenBy(entry => entry.filename, StringComparer.Ordinal).ToArray();
 
         return JsonSerializer.SerializeToUtf8Bytes(new {
             entries = matches.Take(limit).Select(entry => new { file = entry.filename, attributes = Attributes(entry) }),

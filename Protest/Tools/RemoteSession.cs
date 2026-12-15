@@ -16,13 +16,15 @@ namespace Protest.Tools;
 
 //The sessions of a user's shells: a local shell, SSH, a remote shell, telnet or a serial console. A.R.E.S. opens some, the user
 //opens the others in their windows, and A.R.E.S. can use those too. A session stays open until A.R.E.S. or the user closes it, or
-//the other end does, and only the user closes one they opened. The user can take one A.R.E.S. opened over in its window and type
-//in it too: A.R.E.S. keeps its access and reads what they typed. Closing the window closes the session.
+//the other end does, and only the user closes one they opened. One A.R.E.S. left at its prompt also closes after a while without use,
+//see IsIdle. The user can take one A.R.E.S. opened over in its window and type in it too: A.R.E.S. keeps its access and reads what
+//they typed. Closing the window closes the session.
 //Credentials never pass through the model, each kind of session finds its own on the server.
 //The logs have a session's connection alone: opening it, or failing to, and closing it. What is done in it goes to its recording,
 //while session recording is on.
 internal static partial class RemoteSession {
     internal const int MAX_SESSIONS_PER_USER = 5;
+    internal const int IDLE_MINUTES = 10;            //how long a session A.R.E.S. left at its prompt stays open without use
     private const int MAX_REPLAY_BYTES = 256 * 1024; //what a take-over shows of the session so far
     private const int QUIET_MILLISECONDS = 800;      //a read ends once the output stops this long at a prompt
     private const int PAUSE_MILLISECONDS = 3000;     //or this long anywhere else, as a command can pause before it prints
@@ -59,10 +61,12 @@ internal static partial class RemoteSession {
         internal long Dropped;    //bytes dropped from the start of Output
         internal long Read;       //what A.R.E.S. has read, counted from the start of the session
         internal long LastOutput; //Environment.TickCount64
+        internal long Typed;      //where the output was when A.R.E.S. or the user last typed, counted as Read is
         internal State State;
         internal WebSocket Attached;
         internal HttpListenerContext WindowContext; //the window's request, whose user has to stay signed in to see the output
         internal int Controllers;    //the A.R.E.S. responses that work in the session now
+        internal long LastUsed = Environment.TickCount64; //when a response last started or stopped working in it
         internal byte[] Carry = [];  //the start of a character split between chunks, for the window
         internal volatile int Cols = Terminal.DEFAULT_COLS, Rows = Terminal.DEFAULT_ROWS; //the screen its output is laid out on, as the window resizes it
         internal TaskCompletionSource Changed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -90,10 +94,47 @@ internal static partial class RemoteSession {
         Session session = new Session(kind, target, owner, channel, recording);
         sessions[session.Id] = session;
         _ = Task.Run(() => PumpAsync(session));
+        _ = Task.Run(() => CloseIdleAsync(session));
 
         Logger.Action(AresOrigin(owner), "Remote-access", $"Open {target}");
         return session;
     }
+
+    private static async Task CloseIdleAsync(Session session) {
+        while (session.CurrentState != State.Closed) {
+            await Task.Delay(TimeSpan.FromMinutes(1));
+            EndIdle(session, Environment.TickCount64);
+        }
+    }
+
+    //A session no response works in, whose shell waits at its prompt, with nothing printed and no use for IDLE_MINUTES. One in a window,
+    //the user's own among them, is never idle, nor is one that shows anything else than a prompt: a command may still run in it.
+    //Callers hold the gate.
+    private static bool IsIdle(Session session, long now) =>
+        session.State == State.Open && session.Controllers == 0
+        && now - Math.Max(session.LastOutput, session.LastUsed) >= IDLE_MINUTES * 60_000L
+        && AtPrompt(session);
+
+    //Whether its shell waits at a prompt it printed after what was typed last: until then, a command that prints nothing yet may run.
+    //Callers hold the gate.
+    private static bool AtPrompt(Session session) => session.Dropped + session.Output.Count > session.Typed && IsShellPrompt(Tail(session));
+
+    //An open session at its prompt, with nothing that A.R.E.S. has not read: there is nothing to wait for.
+    internal static bool AtRest(Session session) {
+        lock (session.Gate) {
+            return session.State != State.Closed && session.Dropped + session.Output.Count <= session.Read && AtPrompt(session);
+        }
+    }
+
+    //Stricter than EndsAtPrompt, which only ends a read: progress, such as 50%, Copying... or =====>, is not a shell's prompt.
+    internal static bool IsShellPrompt(string tail) => ShellPrompt().IsMatch(PlainText(tail).Split('\n')[^1].TrimEnd());
+
+    //user@host:~$, root#, PS C:\>, <switch>, host% and [switch]
+    [GeneratedRegex(@"(?<![#=>\-])[$#>]$|(?<!\d\s?)%$|^\[[^\s=#>]+\]$")]
+    private static partial Regex ShellPrompt();
+
+    //Output that ends in a question, such as a login's, takes what is typed next as its answer.
+    internal static bool AsksQuestion(string output) => PlainText(output).TrimEnd() is { Length: > 0 } text && text[^1] is ':' or '?';
 
     internal static Channel PtyChannel(IPtyConnection pty) => new Channel {
         Output = pty.ReaderStream,
@@ -200,6 +241,7 @@ internal static partial class RemoteSession {
     internal static void Control(Session session, bool take) {
         lock (session.Gate) {
             session.Controllers = Math.Max(0, session.Controllers + (take ? 1 : -1));
+            session.LastUsed = Environment.TickCount64;
         }
         _ = SendControlAsync(session);
     }
@@ -237,10 +279,17 @@ internal static partial class RemoteSession {
     //Closes the connection, once, however it ends: A.R.E.S., the user, the other end, or the taking over window closing.
     //It is logged once, as the user when they close it, else as A.R.E.S.: the window that took it over logs nothing of its own.
     //A session the user opened in their window is logged by the window's gateway, which logged its opening.
-    internal static void End(Session session, string principal = null) {
+    internal static void End(Session session, string principal = null) => End(session, principal, null);
+
+    //Closes the session if it is idle at that time, an Environment.TickCount64.
+    internal static void EndIdle(Session session, long now) => End(session, null, now);
+
+    private static void End(Session session, string principal, long? idleAt) {
         WebSocket attached;
         lock (session.Gate) {
             if (session.State == State.Closed) return;
+            if (idleAt is long now && !IsIdle(session, now)) return; //checked with the state: a response can take it meanwhile
+
             session.State = State.Closed;
             attached = session.Attached;
             Signal(session);
@@ -271,14 +320,20 @@ internal static partial class RemoteSession {
     //Types the bytes as they are, such as a login the server answers itself.
     internal static async Task WriteAsync(Session session, byte[] bytes) {
         session.Recording?.MarkInteracted();
+        MarkTyped(session);
         await session.Channel.Write(bytes);
+    }
+
+    //By the output, not the clock: a quick command prints in the same step of the clock it was typed in.
+    private static void MarkTyped(Session session) {
+        lock (session.Gate) session.Typed = session.Dropped + session.Output.Count;
     }
 
     //Waits for output that came since then, such as since input was typed, and until it stops for a moment, or for wait at most,
     //and returns what A.R.E.S. has not read yet, older output included. Output that does not end at a prompt has to stop for longer:
     //a command can pause before it prints, after its echo. Running is true when the wait ran out first, or the output stopped
-    //without a prompt: the command may still be printing, not have printed yet, or wait for input. token stops the wait, and the output
-    //stays to read.
+    //without a prompt: the command may still be printing, not have printed yet, or wait for input. It is not for a session that printed
+    //nothing new and still waits at its prompt. token stops the wait, and the output stays to read.
     internal static async Task<(string output, bool running, bool closed)> ReadAsync(Session session, TimeSpan wait, long since = 0, CancellationToken token = default) {
         long deadline = Environment.TickCount64 + (long)wait.TotalMilliseconds;
         bool running;
@@ -286,7 +341,7 @@ internal static partial class RemoteSession {
         while (true) {
             token.ThrowIfCancellationRequested();
             Task changed;
-            bool fresh, closed;
+            bool fresh, closed, resting;
             long last;
             string tail;
             lock (session.Gate) {
@@ -295,6 +350,7 @@ internal static partial class RemoteSession {
                 closed = session.State == State.Closed;
                 last = session.LastOutput;
                 tail = fresh ? Tail(session) : null;
+                resting = !fresh && AtPrompt(session);
             }
 
             long now = Environment.TickCount64;
@@ -303,7 +359,7 @@ internal static partial class RemoteSession {
             bool prompt = fresh && EndsAtPrompt(tail);
             long quiet = prompt ? QUIET_MILLISECONDS : PAUSE_MILLISECONDS;
             if (fresh && now - last >= quiet) { running = !prompt; break; }
-            if (now >= deadline) { running = true; break; }
+            if (now >= deadline) { running = !resting; break; }
 
             long until = fresh ? Math.Min(deadline, last + quiet) : deadline;
             await Task.WhenAny(changed, Task.Delay(TimeSpan.FromMilliseconds(Math.Max(1, until - now)), token));
@@ -332,7 +388,9 @@ internal static partial class RemoteSession {
                 tail = Tail(session);
             }
 
-            if (pattern.IsMatch(PlainText(tail).TrimEnd('\n').Split('\n')[^1])) return true;
+            if (pattern.IsMatch(PlainText(tail).TrimEnd('\n').Split('\n')[^1])) {
+                return true;
+            }
 
             long now = Environment.TickCount64;
             if (now >= deadline) return false;
@@ -447,6 +505,7 @@ internal static partial class RemoteSession {
                 if (TryResize(session, buffer, result.Count)) continue;
 
                 session.Recording?.MarkInteracted();
+                MarkTyped(session);
                 await session.Channel.Write(buffer.AsMemory(0, result.Count));
             }
         }
@@ -464,10 +523,12 @@ internal static partial class RemoteSession {
             if (!document.RootElement.TryGetProperty("cols", out JsonElement cols) || !document.RootElement.TryGetProperty("rows", out JsonElement rows)) return false;
             int width = Math.Max(1, cols.GetInt32()), height = Math.Max(1, rows.GetInt32());
             session.Channel.Resize?.Invoke(width, height);
+
             if (session.Channel.Resize is not null) {
                 session.Cols = width;
                 session.Rows = height;
             }
+
             return true;
         }
         catch {
@@ -492,7 +553,10 @@ internal static partial class RemoteSession {
 
         Session session = Find(ctx.Request.QueryString["id"], principal);
         bool closed = session is not null && session.CurrentState != State.Closed && Auth.IsAuthorized(ctx, WindowPath(session.Kind));
-        if (closed) End(session, principal);
+
+        if (closed) {
+            End(session, principal);
+        }
 
         return JsonSerializer.SerializeToUtf8Bytes(new { closed });
     }
