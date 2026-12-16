@@ -460,7 +460,7 @@ public class AresDesktopTests {
                 Assert.That(first.RootElement.GetProperty("done").GetString(), Is.EqualTo("Opened RDP 10.0.0.7:3389"));
                 Assert.That(first.RootElement.GetProperty("screenshot").GetProperty("width").GetInt32(), Is.EqualTo(1280));
                 Assert.That(windows.Select(window => window.Session.Id), Does.Contain(first.RootElement.GetProperty("session").GetString()));
-                Assert.That(windows.Sum(window => window.Requests.Count), Is.EqualTo(2), "a screenshot each");
+                Assert.That(windows.Sum(window => window.Screenshots), Is.EqualTo(2), "a screenshot each");
             });
         }
         finally {
@@ -683,6 +683,31 @@ public class AresDesktopTests {
         });
     }
 
+    //A point may show something else once the screen changed around it, or much of it did, but not for a line typed somewhere else.
+    [Test]
+    public void PointsMoveWithWhatIsAroundThem() {
+        byte[] before = new byte[160 * 90];
+        byte[] Changed(int column, int row, int columns, int rows) {
+            byte[] outline = (byte[])before.Clone();
+            for (int y = row; y < row + rows; y++) {
+                for (int x = column; x < column + columns; x++) {
+                    outline[y * 160 + x] = 200;
+                }
+            }
+            return outline;
+        }
+
+        Assert.Multiple(() => {
+            Assert.That(RemoteDesktop.Moved(before, before, .5, .5), Is.False);
+            Assert.That(RemoteDesktop.Moved(before, Changed(10, 10, 60, 2), .5, .5), Is.False, "a line of text elsewhere");
+            Assert.That(RemoteDesktop.Moved(before, Changed(79, 45, 2, 1), .5, .5), Is.True, "what is at the point");
+            Assert.That(RemoteDesktop.Moved(before, Changed(10, 10, 30, 10), .9, .9), Is.True, "a dialog elsewhere");
+            Assert.That(RemoteDesktop.Moved(before, Changed(158, 89, 2, 1), 1, 1), Is.True, "the last corner");
+            Assert.That(RemoteDesktop.Moved(null!, before, .5, .5), Is.True, "no telling");
+            Assert.That(RemoteDesktop.Moved(before, new byte[10], .5, .5), Is.True, "another size");
+        });
+    }
+
     //A drag presses at the start, moves there in steps with the button held, and releases at the end, on the host's screen.
     [Test]
     public async Task DragsHoldTheButtonOnTheWay() {
@@ -766,6 +791,165 @@ public class AresDesktopTests {
         });
     }
 
+    //A call goes on with the actions in its then, in order: the user is asked once, with all of them, and one screenshot shows the end.
+    //Typing in a field leaves the other fields where they were.
+    [Test]
+    public async Task ACallRunsSeveralActions() {
+        SignIn(Auth.PopulateAccessPath(["ares:write", "rdp:write"]));
+        await using Desktop desktop = await Desktop.OpenAsync(sessionId, 0, 0, 1920, 1080, 960, 540);
+        desktop.Outline = () => {
+            byte[] outline = new byte[160 * 90];
+            if (desktop.Session.Written.Contains("text admin")) { //in the first field
+                Array.Fill(outline, (byte)200, 25 * 160 + 25, 20);
+            }
+            return outline;
+        };
+
+        List<string> asked = new List<string>();
+        List<JsonDocument> payloads = await ChatAsync("ollama", approvals => {
+                asked.AddRange(approvals.Select(approval => approval.Arguments));
+                return AllowEach(approvals);
+            },
+            Call("ollama", new { action = "screenshot" }),
+            "{\"message\":{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"function\":{\"name\":\"remote_desktop\",\"arguments\":"
+                + "{\"action\":\"left_click\",\"x\":200,\"y\":150,\"then\":[{\"Action\":\"type\",\"TEXT\":\"admin\"},{\"action\":\"left_click\",\"x\":200,\"y\":200},{\"action\":\"keys\",\"keys\":\"enter\"}]}}}]},\"done\":true}",
+            ANSWER);
+
+        JsonElement result = JsonDocument.Parse(ToolResults(payloads[^1])[1]).RootElement;
+        Assert.Multiple(() => {
+            Assert.That(asked, Is.EqualTo(new[] { "{\"action\":\"left_click\",\"x\":200,\"y\":150,\"then\":[{\"action\":\"type\",\"text\":\"admin\"},{\"action\":\"left_click\",\"x\":200,\"y\":200},{\"action\":\"keys\",\"keys\":\"enter\"}]}" }),
+                "asked once, by the names the card reads");
+            Assert.That(desktop.Session.Written, Is.EqualTo(new[] { "move 400,300", "left 400,300 x1", "text admin", "move 400,400", "left 400,400 x1", "keys enter" }));
+            Assert.That(result.GetProperty("done").GetString(), Is.EqualTo("Clicked at 200, 150; Typed 5 characters; Clicked at 200, 200; Pressed enter"));
+            Assert.That(result.GetProperty("screen").GetString(), Is.EqualTo("changed"));
+            Assert.That(result.TryGetProperty("notRun", out _), Is.False);
+            Assert.That(desktop.Screenshots, Is.EqualTo(2), "one screenshot a call");
+        });
+    }
+
+    //x and y are for the screenshot the model saw. Once something opened, an action that points is left for the model, with the ones after it.
+    //Keys point at nothing: they go on, such as in what a shortcut opened.
+    [Test]
+    public async Task ActionsThatPointStopOnceTheScreenChanged() {
+        SignIn(Auth.PopulateAccessPath(["ares:write", "rdp:write"]));
+        await using Desktop desktop = await Desktop.OpenAsync(sessionId, 0, 0, 1920, 1080, 1920, 1080);
+        desktop.Outline = () => {
+            byte[] outline = new byte[160 * 90];
+            if (desktop.Session.Written.Contains("keys meta+r")) Array.Fill(outline, (byte)200, 60 * 160, 10 * 160);
+            return outline;
+        };
+
+        List<JsonDocument> payloads = await ChatAsync("ollama", AllowEach,
+            Call("ollama", new { action = "screenshot" }),
+            Call("ollama", new { action = "keys", keys = "win+r", then = new object[] {
+                new { action = "type", text = "notepad" },
+                new { action = "left_click", x = 900, y = 100 },
+                new { action = "type", text = "hello" }
+            } }),
+            ANSWER);
+
+        JsonElement result = JsonDocument.Parse(ToolResults(payloads[^1])[1]).RootElement;
+        Assert.Multiple(() => {
+            Assert.That(desktop.Session.Written, Is.EqualTo(new[] { "keys meta+r", "text notepad" }));
+            Assert.That(result.GetProperty("done").GetString(), Is.EqualTo("Pressed win+r; Typed 7 characters"));
+            Assert.That(result.GetProperty("screen").GetString(), Is.EqualTo("changed"));
+            Assert.That(result.GetProperty("notRun").GetInt32(), Is.EqualTo(2));
+            Assert.That(result.GetProperty("reason").GetString(), Does.Contain("did not run"));
+            Assert.That(result.TryGetProperty("screenshot", out _), Is.True, "to go on from");
+        });
+    }
+
+    //What opens while the user is asked is not on the screenshot the model saw either.
+    [Test]
+    public async Task ActionsThatPointStopOnceTheScreenChangedWhileTheUserIsAsked() {
+        SignIn(Auth.PopulateAccessPath(["ares:write", "rdp:write"]));
+        await using Desktop desktop = await Desktop.OpenAsync(sessionId, 0, 0, 1920, 1080, 1920, 1080);
+        byte[] dialog = new byte[160 * 90];
+        Array.Fill(dialog, (byte)200, 60 * 160, 10 * 160);
+
+        List<JsonDocument> payloads = await ChatAsync("ollama", approvals => {
+                desktop.Outline = () => dialog;
+                return AllowEach(approvals);
+            },
+            Call("ollama", new { action = "screenshot" }),
+            Call("ollama", new { action = "keys", keys = "tab", then = new object[] { new { action = "left_click", x = 900, y = 100 } } }),
+            ANSWER);
+
+        JsonElement result = JsonDocument.Parse(ToolResults(payloads[^1])[1]).RootElement;
+        Assert.Multiple(() => {
+            Assert.That(desktop.Session.Written, Is.EqualTo(new[] { "keys tab" }));
+            Assert.That(result.GetProperty("notRun").GetInt32(), Is.EqualTo(1));
+            Assert.That(result.TryGetProperty("screen", out _), Is.False, "tab changed nothing, but something did");
+        });
+    }
+
+    //The user can take the desktop back between two actions: the rest does not run, and the model is told what did.
+    [Test]
+    public async Task ViewOnlyStopsTheActionsLeft() {
+        SignIn(Auth.PopulateAccessPath(["ares:write", "rdp:write"]));
+        await using Desktop desktop = await Desktop.OpenAsync(sessionId, 0, 0, 1920, 1080, 1920, 1080);
+        desktop.Outline = () => {
+            if (desktop.Session.Written.Count > 0) desktop.Session.ViewOnly = true;
+            return new byte[160 * 90];
+        };
+
+        List<JsonDocument> payloads = await ChatAsync("ollama", AllowEach,
+            Call("ollama", new { action = "type", text = "one", then = new object[] { new { action = "keys", keys = "enter" }, new { action = "type", text = "two" } } }),
+            ANSWER);
+
+        JsonElement result = JsonDocument.Parse(ToolResults(payloads[^1])[0]).RootElement;
+        Assert.Multiple(() => {
+            Assert.That(desktop.Session.Written, Is.EqualTo(new[] { "text one" }));
+            Assert.That(result.GetProperty("done").GetString(), Is.EqualTo("Typed 3 characters"));
+            Assert.That(result.GetProperty("error").GetString(), Does.StartWith("1 of 3 actions ran, then: The user set this session to view only"));
+        });
+    }
+
+    //A list that can not run as given runs none of it. What the card would not show is refused before the user is asked.
+    [TestCase("{\"action\":\"screenshot\",\"then\":[{\"action\":\"keys\",\"keys\":\"enter\"}]}", "Nothing can follow screenshot in the same call", false)]
+    [TestCase("{\"action\":\"open\",\"device\":\"pc1\",\"then\":[{\"action\":\"keys\",\"keys\":\"enter\"}]}", "Nothing can follow open in the same call", false)]
+    [TestCase("{\"then\":[{\"action\":\"keys\",\"keys\":\"enter\"}]}", "Nothing can follow screenshot in the same call", false)]
+    [TestCase("{\"action\":\"type\",\"text\":\"a\",\"then\":[{\"action\":\"screenshot\"}]}", "then can not take the action screenshot", false)]
+    [TestCase("{\"action\":\"type\",\"text\":\"a\",\"then\":[{\"action\":\"open\"}]}", "then can not take the action open", false)]
+    [TestCase("{\"action\":\"type\",\"text\":\"a\",\"then\":[{\"action\":\"type\",\"text\":\"b\",\"Text\":\"c\"}]}", "In then: The remote_desktop parameter text is given more than once", false)]
+    [TestCase("{\"action\":\"type\",\"text\":\"a\",\"then\":[{\"action\":\"type\",\"text\":\"b\",\"session\":\"rdp-9\"}]}", "In then: The remote_desktop tool has no parameter named session", false)]
+    [TestCase("{\"action\":\"type\",\"text\":\"a\",\"then\":\"enter\"}", "The remote_desktop parameter then must be a list of objects", false)]
+    [TestCase("{\"action\":\"type\",\"text\":\"a\",\"then\":[\"enter\"]}", "The remote_desktop parameter then must be a list of objects", false)]
+    [TestCase("{\"action\":\"type\",\"text\":\"a\",\"then\":[{\"action\":\"keys\",\"keys\":\"hyper+a\"}]}", "hyper is not a key", true)]
+    [TestCase("{\"action\":\"type\",\"text\":\"a\",\"then\":[{\"action\":\"left_click\",\"x\":1,\"y\":1}]}", "Take a screenshot first", true)]
+    public async Task AListThatCanNotRunRunsNothing(string arguments, string error, bool asks) {
+        SignIn(Auth.PopulateAccessPath(["ares:write", "rdp:write"]));
+        await using Desktop desktop = await Desktop.OpenAsync(sessionId, 0, 0, 1920, 1080, 1920, 1080);
+
+        int asked = 0;
+        List<JsonDocument> payloads = await ChatAsync("ollama", approvals => {
+                asked += approvals.Length;
+                return AllowEach(approvals);
+            },
+            $"{{\"message\":{{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{{\"function\":{{\"name\":\"remote_desktop\",\"arguments\":{arguments}}}}}]}},\"done\":true}}",
+            ANSWER);
+
+        Assert.Multiple(() => {
+            Assert.That(ToolResults(payloads[^1])[0], Does.Contain(error));
+            Assert.That(asked, Is.EqualTo(asks ? 1 : 0));
+            Assert.That(desktop.Session.Written, Is.Empty);
+        });
+    }
+
+    [Test]
+    public async Task AListIsShort() {
+        SignIn(Auth.PopulateAccessPath(["ares:write", "rdp:write"]));
+        await using Desktop desktop = await Desktop.OpenAsync(sessionId, 0, 0, 1920, 1080, 1920, 1080);
+
+        List<JsonDocument> payloads = await ChatAsync("ollama", AllowEach,
+            Call("ollama", new { action = "keys", keys = "tab", then = Enumerable.Repeat(new { action = "keys", keys = "tab" }, 9).ToArray() }), ANSWER);
+
+        Assert.Multiple(() => {
+            Assert.That(ToolResults(payloads[^1])[0], Does.Contain("then takes at most 8 actions."));
+            Assert.That(desktop.Session.Written, Is.Empty);
+        });
+    }
+
     //The screen is outside content, which could try to steer the model. After a response's first screenshot, its actions wait for the user
     //even when the conversation runs tools without asking, while a screenshot, which only looks, still does not.
     [Test]
@@ -841,6 +1025,7 @@ public class AresDesktopTests {
         public readonly FakeSession Session;
         public readonly string Image;
         public readonly List<string> Requests = new List<string>();
+        public int Screenshots => Requests.Count(request => request.Contains("screenshot") && !request.Contains("outline"));
         public readonly List<bool> Controlled = new List<bool>(); //what the gateway told the window of A.R.E.S.'s control, which asks for no answer
         public readonly List<string> Clipboard = new List<string>();
         public volatile string? Error;

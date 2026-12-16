@@ -300,7 +300,7 @@ class Window {
 
 	static SCREENSHOT_EDGE    = 1280; //pixels on the longer side of a remote desktop's screenshot for A.R.E.S.
 	static SCREENSHOT_QUALITY = .8;
-	static OUTLINE_WIDTH      = 160; //cells of an outline, the small grey picture that tells A.R.E.S. whether the screen changed
+	static OUTLINE_WIDTH      = 160; //cells of an outline, the small grey picture that tells A.R.E.S. whether the screen changed. The server counts on this size
 	static OUTLINE_HEIGHT     = 90;
 
 	constructor() {

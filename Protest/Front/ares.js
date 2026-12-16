@@ -4092,9 +4092,23 @@ class Ares extends Window {
 	}
 
 	//the session, then what the call did, in the screenshot's pixels. The protocol is the card's title.
-	//An open call names its session once it has one
+	//An open call names its session once it has one. Several actions are a line each while the user is asked, and in one line after,
+	//which starts with how many they are, as it may be cut short
 	static DesktopTarget(args, result = null) {
+		const session = args.session ?? result?.session;
+		const next = Array.isArray(args.then) ? args.then.filter(action=> action && typeof action === "object") : [];
+		if (next.length === 0) return [session, Ares.DesktopAction(args)].filter(Boolean).join(" \u00b7 ");
+
+		const actions = [args, ...next].map(Ares.DesktopAction);
+		return result
+			? [session, `${actions.length} actions: ${actions.join(" \u2192 ")}`].filter(Boolean).join(" \u00b7 ")
+			: [[session, `${actions.length} actions`].filter(Boolean).join(" \u00b7 "), ...actions.map((action, i)=> `${i + 1}. ${action}`)].join("\n");
+	}
+
+	//a line break in the text presses Enter, so it shows
+	static DesktopAction(args) {
 		const at = args.x !== undefined && args.y !== undefined ? ` at ${args.x}, ${args.y}` : "";
+		const text = String(args.text ?? "").replace(/\r\n|\r|\n/g, "\u23ce");
 		const what = {
 			open         : `Open ${args.device ?? args.host ?? ""}${args.credential ? ` with credential ${args.credential}` : ""}`,
 			move         : `Move${at}`,
@@ -4104,17 +4118,18 @@ class Ares extends Window {
 			drag         : `Drag from ${args.x ?? ""}, ${args.y ?? ""} to ${args.to_x ?? ""}, ${args.to_y ?? ""}`,
 			scroll       : `Scroll ${args.direction ?? ""} ${args.amount ?? ""}${at}`,
 			keys         : `Press ${args.keys ?? ""}`,
-			type         : `Type "${args.text ?? ""}"`,
-			paste        : `Paste "${args.text ?? ""}"`
+			type         : `Type "${text}"`,
+			paste        : `Paste "${text}"`
 		}[args.action] ?? "Screenshot";
-		return [args.session ?? result?.session, what.replace(/\s+/g, " ").trim()].filter(Boolean).join(" \u00b7 ");
+		return what.replace(/\s+/g, " ").trim();
 	}
 
 	//A remote desktop card is one line, its header, which says what was done in its tooltip. The screenshot's size goes under
 	//its picture, which shows while this window has it: the history does not keep it
-	//An action that changed nothing on the screen probably missed, which a note says.
+	//An action that changed nothing on the screen probably missed, which a note says, as it does when the last ones of several did not run.
 	static RenderDesktopResult(doc, body, result, preview) {
 		if (result?.screen === "unchanged") body.appendChild(Ares.CreateToolNote(doc, "The screen did not change"));
+		if (result?.notRun > 0) body.appendChild(Ares.CreateToolNote(doc, `The screen may have changed, so the last ${result.notRun === 1 ? "action" : `${result.notRun} actions`} did not run`));
 		if (!preview || !result?.screenshot) return;
 		const note = Ares.CreateToolNote(doc, `Screenshot, ${result.screenshot.width} \u00d7 ${result.screenshot.height}`);
 		note.title = "Screenshots are not saved in the history";

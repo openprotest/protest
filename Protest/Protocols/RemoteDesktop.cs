@@ -26,6 +26,15 @@ internal static class RemoteDesktop {
     //is the same picture: a blinking caret or a ticking clock is not a change.
     private const int OUTLINE_CELL_CHANGE = 32;
     private const int OUTLINE_CHANGED_CELLS = 2;
+
+    //An outline's size, as the windows draw it, the cells around a point that hold what is there, such as a button or a field,
+    //and the part of all the cells that changes with a dialog or another page, and not with a line of typing.
+    private const int OUTLINE_WIDTH = 160;
+    private const int OUTLINE_HEIGHT = 90;
+    private const int OUTLINE_NEAR_COLUMNS = 2;
+    private const int OUTLINE_NEAR_ROWS = 1;
+    private const int OUTLINE_MOVED_PART = 50; //one in so many
+
     private const long ARES_WINDOW_MEMORY = 24 * 60 * 60 * 1000; //ms an A.R.E.S. window is remembered once it has no session open
 
     internal enum Button : byte { Left, Right, Middle }
@@ -42,6 +51,27 @@ internal static class RemoteDesktop {
             if (Math.Abs(a[i] - b[i]) > OUTLINE_CELL_CHANGE && ++changed >= OUTLINE_CHANGED_CELLS) return true;
         }
         return false;
+    }
+
+    //Whether a point, given as parts of the screen's width and height, may show something else than it did in an earlier outline:
+    //the screen changed around it, or much of it did. Without both outlines there is no telling, so it may.
+    internal static bool Moved(byte[] before, byte[] now, double x, double y) {
+        if (before is not { Length: OUTLINE_WIDTH * OUTLINE_HEIGHT } || now is not { Length: OUTLINE_WIDTH * OUTLINE_HEIGHT }) return true;
+
+        int column = Math.Clamp((int)(x * OUTLINE_WIDTH), 0, OUTLINE_WIDTH - 1);
+        int row = Math.Clamp((int)(y * OUTLINE_HEIGHT), 0, OUTLINE_HEIGHT - 1);
+        int changed = 0, near = 0;
+
+        for (int i = 0; i < now.Length; i++) {
+            if (Math.Abs(before[i] - now[i]) <= OUTLINE_CELL_CHANGE) continue;
+
+            changed++;
+            if (Math.Abs(i % OUTLINE_WIDTH - column) <= OUTLINE_NEAR_COLUMNS && Math.Abs(i / OUTLINE_WIDTH - row) <= OUTLINE_NEAR_ROWS) {
+                near++;
+            }
+        }
+
+        return near >= OUTLINE_CHANGED_CELLS || changed >= now.Length / OUTLINE_MOVED_PART;
     }
 
     internal static readonly string[] MODIFIERS = ["ctrl", "shift", "alt", "meta"];

@@ -142,7 +142,7 @@
 	top: 28px;
 	display: -webkit-box;
 	-webkit-box-orient: vertical;
-	-webkit-line-clamp: 2;
+	-webkit-line-clamp: 2; line-clamp: 2;
 	overflow: hidden;
 	white-space: normal;
 	overflow-wrap: anywhere;
@@ -951,6 +951,12 @@
 	white-space: nowrap;
 }
 
+.ares-box .ares-tool-pending > .ares-tool-wide[data-tool="remote_desktop"] .ares-tool-target {
+	white-space: pre-wrap;
+	max-height: 240px;
+	overflow-y: auto;
+}
+
 .ares-box .ares-tool-pending {
 	display: flex;
 	align-items: center;
@@ -1489,6 +1495,14 @@
 
 	.ares-box .ares-tool-detail {
 		display: none;
+	}
+
+	.ares-box .ares-tool-pending:has(> [data-tool="remote_desktop"]) {
+		flex-wrap: wrap;
+	}
+
+	.ares-box .ares-tool-pending > .ares-tool[data-tool="remote_desktop"] {
+		flex-basis: 100%;
 	}
 }
 

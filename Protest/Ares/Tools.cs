@@ -1033,41 +1033,67 @@ internal static partial class Core {
         //The user approves a call as its card shows it, and the card reads the arguments by their exact names, while the tools read them
         //in any case. A name given twice, such as command and COMMAND, or one the tool does not take, could run what the card does not show:
         //such a call is refused before it is put to the user. The others are shown and kept by the names of the tool's parameters.
-        Dictionary<string, string> names = ParameterNames(tool);
         Dictionary<string, string> parameters = new Dictionary<string, string>(tool.Defaults, StringComparer.OrdinalIgnoreCase);
         JsonObject shown = new JsonObject();
 
-        PreparedTool Refused(string refusal) => new PreparedTool(Guid.NewGuid().ToString(), call, tool, parameters, refusal, null, call.Arguments);
-
-        foreach (JsonProperty property in arguments.RootElement.EnumerateObject()) {
-            string value = property.Value.ValueKind switch {
-                JsonValueKind.String => property.Value.GetString(),
-                JsonValueKind.True   => "true",
-                JsonValueKind.False  => "false",
-                JsonValueKind.Number => property.Value.GetRawText(),
-                _ => throw new JsonException($"The {tool.Name} parameter '{property.Name}' must be a string, number, or boolean.")
-            };
-
-            if (!names.TryGetValue(property.Name, out string name)) {
-                return Refused($"The {tool.Name} tool has no parameter named {property.Name}. Its parameters are {String.Join(", ", names.Values)}.");
-            }
-
-            if (shown.ContainsKey(name)) {
-                return Refused($"The {tool.Name} parameter {name} is given more than once. Give each parameter once.");
-            }
-
-            parameters[name] = value;
-            shown[name] = JsonNode.Parse(property.Value.GetRawText());
+        if (ReadArguments(tool.Name, arguments.RootElement, ParameterSchemas(tool), parameters, shown) is string misread) {
+            return new PreparedTool(Guid.NewGuid().ToString(), call, tool, parameters, misread, null, call.Arguments);
         }
 
         string refusal = tool.Prepare?.Invoke(ctx, parameters) ?? (tool.Session is null ? null : SessionCheck(ctx, tool.Session, parameters));
         return new PreparedTool(Guid.NewGuid().ToString(), call, tool, parameters, refusal, tool.Kind?.Invoke(ctx, parameters), shown.ToJsonString());
     }
 
-    //The names of a tool's parameters as the model is given them, by any case.
-    private static Dictionary<string, string> ParameterNames(Tool tool) =>
-        (JsonSerializer.SerializeToNode(tool.Parameters, jsonOptions)?["properties"] as JsonObject)?.Select(property => property.Key)
-            .ToDictionary(name => name, StringComparer.OrdinalIgnoreCase) ?? new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+    //A tool's parameters as the model is given them, by name.
+    private static JsonObject ParameterSchemas(Tool tool) =>
+        JsonSerializer.SerializeToNode(tool.Parameters, jsonOptions)?["properties"] as JsonObject ?? new JsonObject();
+
+    //Reads a call's arguments into parameters, and into shown as its card shows them. Returns why the call is refused, or null.
+    //The entries of a parameter that is a list, such as the actions a remote desktop call goes on with, are read with the same checks,
+    //and the tool gets them as JSON, by the names of their parameters.
+    private static string ReadArguments(string tool, JsonElement arguments, JsonObject schemas, Dictionary<string, string> parameters, JsonObject shown) {
+        Dictionary<string, string> names = schemas.Select(schema => schema.Key).ToDictionary(name => name, StringComparer.OrdinalIgnoreCase);
+
+        foreach (JsonProperty property in arguments.EnumerateObject()) {
+            if (!names.TryGetValue(property.Name, out string name)) {
+                return $"The {tool} tool has no parameter named {property.Name}. Its parameters are {String.Join(", ", names.Values)}.";
+            }
+
+            if (shown.ContainsKey(name)) {
+                return $"The {tool} parameter {name} is given more than once. Give each parameter once.";
+            }
+
+            if (schemas[name]?["items"]?["properties"] is JsonObject entrySchemas) {
+                if (property.Value.ValueKind != JsonValueKind.Array || property.Value.EnumerateArray().Any(entry => entry.ValueKind != JsonValueKind.Object)) {
+                    return $"The {tool} parameter {name} must be a list of objects.";
+                }
+
+                JsonArray entries = new JsonArray();
+                foreach (JsonElement entry in property.Value.EnumerateArray()) {
+                    JsonObject shownEntry = new JsonObject();
+                    if (ReadArguments(tool, entry, entrySchemas, new Dictionary<string, string>(), shownEntry) is string misread) {
+                        return $"In {name}: {misread}";
+                    }
+                    entries.Add((JsonNode)shownEntry);
+                }
+
+                parameters[name] = entries.ToJsonString();
+                shown[name] = entries;
+                continue;
+            }
+
+            parameters[name] = property.Value.ValueKind switch {
+                JsonValueKind.String => property.Value.GetString(),
+                JsonValueKind.True   => "true",
+                JsonValueKind.False  => "false",
+                JsonValueKind.Number => property.Value.GetRawText(),
+                _ => throw new JsonException($"The {tool} parameter '{property.Name}' must be a string, number, or boolean.")
+            };
+            shown[name] = JsonNode.Parse(property.Value.GetRawText());
+        }
+
+        return null;
+    }
 
     //Refusals and unanswered or denied calls are reported to the model, which can tell the user, like any other tool error.
     private static ToolResult RunTool(HttpListenerContext ctx, PreparedTool prepared, bool? allowed, ToolContext context) {
