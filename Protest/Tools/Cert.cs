@@ -94,15 +94,7 @@ internal static class Cert {
         X509KeyUsageFlags keyUsageFlags = X509KeyUsageFlags.DigitalSignature | X509KeyUsageFlags.KeyEncipherment;
 
         try {
-            using X509Certificate2 cert = CreateSelfSignedCertificate(
-                domain,
-                keySize,
-                hashAlgorithm,
-                validAfter,
-                validBefore,
-                subjectAlternativeNames,
-                keyUsageFlags,
-                name);
+            using X509Certificate2 cert = CreateSelfSignedCertificate(domain, keySize, hashAlgorithm, validAfter, validBefore, subjectAlternativeNames, keyUsageFlags, name);
 
             string filename = $"{name}.pfx";
             foreach (char c in Path.GetInvalidFileNameChars()) {
@@ -220,7 +212,9 @@ internal static class Cert {
 
     internal static byte[] GetCertInfo(HttpListenerContext ctx) {
         Dictionary<string, string> parameters = Listener.ParseQuery(ctx);
-        if (parameters is null || !parameters.TryGetValue("name", out string name)) return Data.CODE_INVALID_ARGUMENT.Array;
+        if (parameters is null || !parameters.TryGetValue("name", out string name)) {
+            return Data.CODE_INVALID_ARGUMENT.Array;
+        }
 
         string password;
         try {
@@ -258,7 +252,7 @@ internal static class Cert {
 
                     issuedAt      = cert.NotBefore,
                     expiresAt     = cert.NotAfter,
-                    validitySaved,
+                    validitySaved = validitySaved,
 
                     hasPrivateKey = cert.HasPrivateKey,
 
@@ -301,15 +295,21 @@ internal static class Cert {
     internal static byte[] Delete(HttpListenerContext ctx, string origin) {
         Dictionary<string, string> parameters = Listener.ParseQuery(ctx);
 
-        if (parameters is null) { return Data.CODE_FAILED.Array; }
+        if (parameters is null) {
+            return Data.CODE_FAILED.Array;
+        }
 
         parameters.TryGetValue("name", out string name);
-        if (!Data.IsValidFilename(name)) { return Data.CODE_INVALID_ARGUMENT.Array; }
+        if (!Data.IsValidFilename(name)) {
+            return Data.CODE_INVALID_ARGUMENT.Array;
+        }
 
         try {
             lock (filesLock) {
                 string filename = Path.Join(Data.DIR_CERTIFICATES, name);
-                if (!File.Exists(filename)) return Data.CODE_FILE_NOT_FOUND.Array;
+                if (!File.Exists(filename)) {
+                    return Data.CODE_FILE_NOT_FOUND.Array;
+                }
 
                 File.Delete(filename);
                 TryDeleteFile(Path.Join(validityDirectory, name));
@@ -366,6 +366,125 @@ internal static class Cert {
         catch {
             return Data.CODE_FAILED.Array;
         }
+    }
+
+    internal static byte[] Export(HttpListenerContext ctx) {
+        Dictionary<string, string> parameters = Listener.ParseQuery(ctx);
+        if (parameters is null || !parameters.TryGetValue("name", out string name)) return Data.CODE_INVALID_ARGUMENT.Array;
+        if (!Data.IsValidFilename(name)) return Data.CODE_INVALID_ARGUMENT.Array;
+
+        string password, format;
+        try {
+            using JsonDocument body = JsonDocument.Parse(ctx.Request.InputStream);
+            password = body.RootElement.TryGetProperty("password", out JsonElement passwordElement) ? passwordElement.GetString() : null;
+            format = body.RootElement.TryGetProperty("format", out JsonElement formatElement) ? formatElement.GetString() : null;
+        }
+        catch (Exception ex) when (ex is JsonException or InvalidOperationException) {
+            return Data.CODE_INVALID_ARGUMENT.Array;
+        }
+
+        try {
+            byte[] pfxBytes = File.ReadAllBytes(Path.Join(Data.DIR_CERTIFICATES, name));
+            string pem = ExportPem(pfxBytes, password, format);
+            if (pem is null) return Data.CODE_INVALID_ARGUMENT.Array;
+
+            return JsonSerializer.SerializeToUtf8Bytes(new { pem });
+        }
+        catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException) {
+            return Data.CODE_FILE_NOT_FOUND.Array;
+        }
+        catch (Exception ex) {
+            return Encoding.UTF8.GetBytes($"{{\"error\":\"{Data.EscapeJsonText(ex.Message)}\"}}");
+        }
+    }
+
+    internal static string ExportPem(byte[] pfxBytes, string password, string format) {
+        X509KeyStorageFlags flags = X509KeyStorageFlags.Exportable;
+        if (!OperatingSystem.IsMacOS()) { //not supported on macOS
+            flags |= X509KeyStorageFlags.EphemeralKeySet;
+        }
+
+        X509Certificate2Collection certificates = X509CertificateLoader.LoadPkcs12Collection(pfxBytes, password, flags);
+        try {
+            if (certificates.Count == 0) {
+                throw new CryptographicException("The file contains no certificate.");
+            }
+
+            X509Certificate2[] chain = OrderChain(certificates);
+            X509Certificate2 certificate = chain[0];
+
+            string pem = format switch {
+                "certificate"  => certificate.ExportCertificatePem(),
+                "chain"        => ExportChainPem(chain),
+                "pkcs7"        => new X509Certificate2Collection(chain).ExportPkcs7Pem(),
+                "publickey"    => PemEncoding.WriteString("PUBLIC KEY", certificate.PublicKey.ExportSubjectPublicKeyInfo()),
+                "privatekey"   => ExportPrivateKeyPem(certificate),
+                "encryptedkey" => ExportEncryptedPrivateKeyPem(certificate, password),
+                "legacykey"    => ExportLegacyPrivateKeyPem(certificate),
+                "bundle"       => $"{ExportPrivateKeyPem(certificate)}\n{ExportChainPem(chain)}",
+                _              => null
+            };
+
+            return pem is null ? null : $"{pem}\n";
+        }
+        finally {
+            foreach (X509Certificate2 certificate in certificates) {
+                certificate.Dispose();
+            }
+        }
+    }
+
+    //the certificate that owns the private key goes first, followed by its issuers
+    private static X509Certificate2[] OrderChain(X509Certificate2Collection certificates) {
+        List<X509Certificate2> remaining = certificates.ToList();
+        List<X509Certificate2> chain = new List<X509Certificate2>(remaining.Count);
+
+        X509Certificate2 current = remaining.Find(o => o.HasPrivateKey) ?? remaining[0];
+        while (current is not null) {
+            chain.Add(current);
+            remaining.Remove(current);
+
+            byte[] issuer = current.IssuerName.RawData;
+            current = remaining.Find(o => o.SubjectName.RawData.AsSpan().SequenceEqual(issuer));
+        }
+
+        chain.AddRange(remaining);
+        return chain.ToArray();
+    }
+
+    private static string ExportChainPem(X509Certificate2[] chain) =>
+        String.Join('\n', chain.Select(o => o.ExportCertificatePem()));
+
+    private static AsymmetricAlgorithm GetPrivateKey(X509Certificate2 certificate) {
+        if (!certificate.HasPrivateKey) throw new CryptographicException("The certificate has no private key.");
+
+        return certificate.GetRSAPrivateKey()
+            ?? (AsymmetricAlgorithm)certificate.GetECDsaPrivateKey()
+            ?? certificate.GetDSAPrivateKey()
+            ?? throw new CryptographicException("The private key type is not supported.");
+    }
+
+    private static string ExportPrivateKeyPem(X509Certificate2 certificate) {
+        using AsymmetricAlgorithm key = GetPrivateKey(certificate);
+        return key.ExportPkcs8PrivateKeyPem();
+    }
+
+    private static string ExportEncryptedPrivateKeyPem(X509Certificate2 certificate, string password) {
+        if (String.IsNullOrEmpty(password)) {
+            throw new CryptographicException("This certificate has no password to encrypt the private key with.");
+        }
+
+        using AsymmetricAlgorithm key = GetPrivateKey(certificate);
+        return key.ExportEncryptedPkcs8PrivateKeyPem(password, new PbeParameters(PbeEncryptionAlgorithm.Aes256Cbc, HashAlgorithmName.SHA256, 100_000));
+    }
+
+    private static string ExportLegacyPrivateKeyPem(X509Certificate2 certificate) {
+        using AsymmetricAlgorithm key = GetPrivateKey(certificate);
+        return key switch {
+            RSA rsa     => rsa.ExportRSAPrivateKeyPem(),
+            ECDsa ecdsa => ecdsa.ExportECPrivateKeyPem(),
+            _           => throw new CryptographicException("This private key has no traditional format.")
+        };
     }
 
     private static X509Certificate2 CreateSelfSignedCertificate(
@@ -431,8 +550,12 @@ internal static class Cert {
             }
             catch {
                 try {
-                    if (previousValidity is null) File.Delete(validityPath);
-                    else WriteValidityFile(validityPath, previousValidity);
+                    if (previousValidity is null) {
+                        File.Delete(validityPath);
+                    }
+                    else {
+                        WriteValidityFile(validityPath, previousValidity);
+                    }
                 }
                 catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) {
                     Logger.Debug(ex);
@@ -458,7 +581,9 @@ internal static class Cert {
 
     private static void TryDeleteFile(string path) {
         try {
-            if (File.Exists(path)) File.Delete(path);
+            if (File.Exists(path)) {
+                File.Delete(path);
+            }
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) {
             Logger.Debug(ex);

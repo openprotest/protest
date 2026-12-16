@@ -43,6 +43,7 @@ class SnmpTraps extends Window {
 
 		this.args = {
 			autoScroll         : true,
+			detailsHeight      : 136,
 			device             : "",
 			find               : "",
 			criticalFilter     : true,
@@ -339,7 +340,6 @@ class SnmpTraps extends Window {
 		this.listBox.SetupTitleBar();
 		this.listBox.SetupCounter(()=> this.EntryCount());
 		this.listBox.list.classList.add("snmptraps-list");
-		this.listBox.list.style.bottom = "170px";
 		this.listBox.Attach(this.content);
 
 		this.listBox.SetupColumns([
@@ -395,7 +395,33 @@ class SnmpTraps extends Window {
 		this.statusLabel.className = "snmptraps-status";
 		this.options.appendChild(this.statusLabel);
 
-		this.content.append(this.details, this.options);
+		this.detailsResizer = document.createElement("div");
+		this.detailsResizer.className = "snmptraps-details-resizer";
+		this.detailsResizer.addEventListener("pointerdown", event=> {
+			if (event.button !== 0) return;
+
+			const startHeight = this.details.offsetHeight;
+			const y0 = event.clientY;
+
+			WIN.DragWithCapture(this.detailsResizer, event, e=> {
+				this.SetDetailsHeight(startHeight + y0 - e.clientY);
+				this.args.detailsHeight = this.details.offsetHeight; //after the limits
+				if (this.args.autoScroll && this.isAtBottom) this.listBox.list.scrollTop = this.listBox.list.scrollHeight; //before the scroll event updates isAtBottom
+				this.listBox.UpdateViewport();
+			}, ()=> this.FillViewport());
+		});
+
+		this.content.append(this.details, this.detailsResizer, this.options);
+
+		this.SetDetailsHeight(this.args.detailsHeight);
+	}
+
+	//the list takes the remaining height, limited in css to follow the window size
+	SetDetailsHeight(height) {
+		const limited = `clamp(40px, ${height}px, 100% - 152px)`;
+		this.details.style.height = limited;
+		this.detailsResizer.style.bottom = `calc(28px + ${limited})`;
+		this.listBox.list.style.bottom = `calc(34px + ${limited})`;
 	}
 
 	static LocalTime(utc) {

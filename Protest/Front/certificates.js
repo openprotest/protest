@@ -1,8 +1,20 @@
 "use strict";
 class Certificates extends List {
+	static DOWNLOAD_FORMATS = [
+		{name:"PEM", format:"certificate", suffix:".crt", info:"The certificate as text, without the private key."},
+		{name:"DER", format:"certificate", suffix:".cer", info:"The certificate in binary form, without the private key.", isBinary:true},
+		{name:"Chain", format:"chain", suffix:"-chain.pem", info:"The certificate followed by its issuers, as text."},
+		{name:"P7B", format:"pkcs7", suffix:".p7b", info:"The certificate and its issuers, in a PKCS #7 container."},
+		{name:"Public", format:"publickey", suffix:".pub", info:"Only the public key, as text."},
+		{name:"Private", format:"privatekey", suffix:".key", info:"Only the private key, as PKCS #8 text. (NOT ENCRYPTED)", encrypted:{format:"encryptedkey", suffix:"-encrypted.key", info:"Only the private key, as PKCS #8 text, encrypted with the password of the certificate."}},
+		{name:"Legacy", format:"legacykey", suffix:".key", info:"Only the private key, in the traditional RSA or EC form. (NOT ENCRYPTED)"},
+		{name:"Bundle", format:"bundle", suffix:".pem", info:"The private key, the certificate, and its issuers in one text file. (NOT ENCRYPTED)"}
+	];
+
 	constructor(args) {
 		super(args);
 
+		Window.AddCssDependencies("certificates.css");
 		Window.AddCssDependencies("list.css");
 
 		this.SetTitle("Certificates");
@@ -67,8 +79,12 @@ class Certificates extends List {
 			const now = Date.now();
 			for (const entry of Object.values(this.link.data)) {
 				const status = this.GetValidityStatus(entry["issued at"]?.v, entry["expired at"]?.v, now);
-				if (status) entry.status = {v:status};
-				else delete entry.status;
+				if (status) {
+					entry.status = {v:status};
+				}
+				else {
+					delete entry.status;
+				}
 			}
 		}
 		super.RefreshList();
@@ -186,6 +202,7 @@ class Certificates extends List {
 			method: "POST",
 			body: JSON.stringify({password: password})
 		});
+
 		if (response.status !== 200) LOADER.HttpErrorHandler(response.status);
 
 		const json = await response.json();
@@ -201,7 +218,7 @@ class Certificates extends List {
 		const dialog = this.DialogBox("80%");
 		if (dialog === null) return;
 
-		const {cancelButton, innerBox} = dialog;
+		const {okButton, cancelButton, innerBox} = dialog;
 		cancelButton.style.display = "none";
 
 		innerBox.style.padding = "20px 20px 0 20px";
@@ -254,6 +271,7 @@ class Certificates extends List {
 
 		CreateLine("DNS Names", json.dnsNames);
 
+		setTimeout(()=>{ okButton.focus(); }, WIN.ANIME_DURATION);
 	}
 
 	CreateDialog() {
@@ -403,86 +421,60 @@ class Certificates extends List {
 	}
 
 	UploadDialog() {
-		const dialog = this.DialogBox("260px");
+		const dialog = this.DialogBox("200px");
 		if (dialog === null) return;
 
 		const {okButton, cancelButton, innerBox} = dialog;
 		okButton.value = "Upload";
 		okButton.disabled = true;
-
-		const dropArea = document.createElement("div");
-		dropArea.style.minHeight = "20px";
-		dropArea.style.margin = "16px";
-		dropArea.style.padding = "32px 0";
-		dropArea.style.border = "2px dashed var(--clr-dark)";
-		dropArea.style.borderRadius = "8px";
-		dropArea.style.transition = ".4s";
+		innerBox.className = "certificates-upload";
 
 		const message = document.createElement("div");
+		message.className = "certificates-upload-message";
 		message.textContent = "Drop a certificate file here to upload it";
-		message.style.color = "var(--clr-dark)";
-		message.style.fontWeight = "600";
-		message.style.textAlign = "center";
-		message.style.overflowWrap = "anywhere";
 		message.setAttribute("aria-live", "polite");
-		dropArea.append(message);
 
 		const passwordLabel = document.createElement("label");
 		passwordLabel.textContent = "Certificate password (optional)";
-		passwordLabel.style.margin = "0 16px";
 		passwordLabel.style.display = "none";
 
 		const passwordInput = document.createElement("input");
 		passwordInput.type = "password";
 		passwordInput.autocomplete = "off";
-		passwordInput.style.display = "block";
-		passwordInput.style.width = "100%";
 		passwordLabel.appendChild(passwordInput);
 
 		let file = null;
 		let isBusy = false;
 
-		dropArea.ondragover = ()=> {
-			if (isBusy) return;
-			dropArea.style.backgroundColor = "var(--clr-control)";
-			dropArea.style.border = "2px solid var(--clr-dark)";
-			return false;
-		};
-		dropArea.ondragleave = ()=> {
-			if (isBusy) return;
-			dropArea.style.backgroundColor = "";
-			dropArea.style.border = "2px dashed var(--clr-dark)";
-		};
-		dropArea.ondrop = event=> {
-			event.preventDefault();
+		this.AddDropTarget(innerBox.parentElement, {
+			accept: [Window.DRAG_FILES],
+			text  : "Drop a certificate here to upload...",
+			onDrop: (format, data, event)=> {
+				if (isBusy) return;
 
-			if (isBusy) return;
+				file = null;
+				passwordInput.value = "";
+				passwordLabel.style.display = "none";
+				okButton.disabled = true;
 
-			dropArea.style.backgroundColor = "";
-			dropArea.style.border = "2px dashed var(--clr-dark)";
+				if (event.dataTransfer.files.length !== 1) {
+					message.textContent = "Please drop a single file.";
+					return;
+				}
 
-			file = null;
-			passwordInput.value = "";
-			passwordLabel.style.display = "none";
-			okButton.disabled = true;
+				const droppedFile = event.dataTransfer.files[0];
+				if (!droppedFile.name.toLowerCase().endsWith(".pfx")) {
+					message.textContent = "Unsupported file type.";
+					return;
+				}
 
-			if (event.dataTransfer.files.length !== 1) {
-				message.textContent = "Please drop a single file.";
-				return;
+				file = droppedFile;
+				message.textContent = file.name;
+				passwordLabel.style.display = "block";
+				okButton.disabled = false;
+				passwordInput.focus();
 			}
-
-			const droppedFile = event.dataTransfer.files[0];
-			if (!droppedFile.name.toLowerCase().endsWith(".pfx")) {
-				message.textContent = "Unsupported file type.";
-				return;
-			}
-
-			file = droppedFile;
-			message.textContent = file.name;
-			passwordLabel.style.display = "block";
-			okButton.disabled = false;
-			passwordInput.focus();
-		};
+		});
 
 		passwordInput.onkeydown = event=> {
 			if (event.key === "Enter") okButton.click();
@@ -517,22 +509,292 @@ class Certificates extends List {
 			}
 			catch (ex) {
 				message.textContent = ex;
-			}
-			finally {
 				isBusy = false;
 				okButton.disabled = cancelButton.disabled = passwordInput.disabled = false;
 			}
 		};
 
-		innerBox.append(dropArea, passwordLabel);
+		innerBox.append(message, passwordLabel);
 	}
 
 	Download() {
-		let link = document.createElement("a");
-		link.download = "name";
-		link.href = `config/cert/download?name=${encodeURIComponent(this.args.select)}`;
-		link.click();
-		link.remove();
+		if (!this.args.select) return;
+
+		const dialog = this.DialogBox("260px");
+		if (dialog === null) return;
+
+		const {okButton, innerBox} = dialog;
+		const dialogBox = innerBox.parentElement;
+
+		const name = this.args.select;
+		const baseName = name.replace(/\.[^.]+$/, "");
+		const extension = name.slice(baseName.length);
+
+		const formats = [
+			{name:extension.slice(1).toUpperCase() || "Original", suffix:extension, info:"The original file, unchanged.", isOriginal:true},
+			...Certificates.DOWNLOAD_FORMATS
+		];
+
+		const cache = {};
+		let isUnlocked = false;
+		let isExpanded = false;
+		let isAsking = false; //download was clicked, and it needs the password
+		let isBusy = false;
+		let previewTimeout = null;
+
+		okButton.value = "Download";
+
+		dialogBox.style.left = "16px";
+		dialogBox.style.right = "16px";
+		dialogBox.style.maxWidth = "720px";
+		dialogBox.style.transition = ".2s";
+		innerBox.className = "certificates-download";
+
+		const formatBox = new FewBox(formats.map(o=> o.name));
+		formatBox.container.setAttribute("role", "group");
+		formatBox.container.setAttribute("aria-label", "Format");
+		formatBox.select.setAttribute("aria-label", "Format");
+
+		const fileLabel = document.createElement("div");
+		fileLabel.className = "certificates-file";
+
+		const infoLabel = document.createElement("div");
+		infoLabel.className = "certificates-info";
+		infoLabel.setAttribute("aria-live", "polite");
+
+		const encryptBox = document.createElement("div");
+		encryptBox.className = "certificates-info";
+		const encryptToggle = this.CreateToggle("Encrypt with the certificate password", false, encryptBox);
+
+		const previewHeader = document.createElement("div");
+		previewHeader.tabIndex = 0;
+		previewHeader.className = "certificates-preview-header";
+		previewHeader.textContent = "Preview";
+		previewHeader.setAttribute("role", "button");
+
+		const passwordLabel = document.createElement("label");
+		passwordLabel.className = "certificates-password";
+		passwordLabel.textContent = "Password:";
+
+		const passwordInput = document.createElement("input");
+		passwordInput.type = "password";
+		passwordInput.autocomplete = "off";
+		passwordLabel.appendChild(passwordInput);
+
+		const errorLabel = document.createElement("div");
+		errorLabel.className = "certificates-error";
+		errorLabel.setAttribute("aria-live", "polite");
+
+		const previewBox = document.createElement("div");
+		previewBox.className = "certificates-preview";
+
+		const previewInput = document.createElement("textarea");
+		previewInput.readOnly = true;
+		previewInput.spellcheck = false;
+		previewInput.setAttribute("aria-label", "Preview");
+
+		const copyButton = document.createElement("button");
+		copyButton.type = "button";
+		copyButton.className = "certificates-copy";
+
+		previewBox.append(previewInput, copyButton);
+		innerBox.append(formatBox.container, fileLabel, infoLabel, encryptBox, previewHeader, passwordLabel, errorLabel, previewBox);
+
+		let copyTimeout = null;
+		const ResetCopyButton = ()=> {
+			clearTimeout(copyTimeout);
+			copyButton.textContent = "Copy";
+			copyButton.style.backgroundImage = "";
+		};
+
+		const GetEntry = ()=> {
+			const entry = formats[formatBox.index];
+			return entry.encrypted && encryptToggle.checkbox.checked ? entry.encrypted : entry;
+		};
+
+		const CanPreview = entry=> !entry.isOriginal && !entry.isBinary;
+
+		const UpdateForm = ()=> {
+			const entry = GetEntry();
+			const canPreview = CanPreview(entry);
+			const needsPassword = !isUnlocked && (isAsking || (canPreview && isExpanded));
+			const showPreview = isUnlocked && canPreview && isExpanded;
+
+			if (!isUnlocked && !needsPassword) passwordInput.value = "";
+
+			fileLabel.textContent = baseName + entry.suffix;
+			infoLabel.textContent = entry.info;
+			errorLabel.textContent = "";
+			previewInput.value = showPreview ? cache[entry.format] ?? "" : "";
+
+			encryptBox.style.display = formats[formatBox.index].encrypted && (!isUnlocked || passwordInput.value) ? "" : "none";
+			previewHeader.style.display = canPreview ? "" : "none";
+			previewHeader.setAttribute("aria-expanded", String(isExpanded));
+			passwordLabel.style.display = needsPassword ? "" : "none";
+			previewBox.style.display = showPreview ? "" : "none";
+			previewInput.setSelectionRange(0, 0); //otherwise it scrolls to the end when it gets the focus
+			previewInput.scrollTop = 0;
+			copyButton.style.display = previewInput.value ? "" : "none";
+			ResetCopyButton();
+			dialogBox.style.maxHeight = showPreview ? "680px" : "260px";
+		};
+
+		const ShowError = text=> {
+			errorLabel.textContent = text;
+			if (previewBox.style.display === "none") { //an open preview already has room for it
+				dialogBox.style.maxHeight = "320px";
+			}
+		};
+
+
+		const RequestPem = async (format, password)=> {
+			const response = await fetch(`config/cert/export?name=${encodeURIComponent(name)}`, {
+				method: "POST",
+				body: JSON.stringify({password: password, format: format})
+			});
+			if (response.status !== 200) LOADER.HttpErrorHandler(response.status);
+
+			const json = await response.json();
+			if (json.error) throw(json.error);
+
+			cache[format] = json.pem;
+			isUnlocked = true;
+		};
+
+		const GetPem = async entry=> {
+			errorLabel.textContent = "";
+
+			try {
+				if (!cache[entry.format]) await RequestPem(entry.format, passwordInput.value);
+			}
+			catch (ex) {
+				if (entry === GetEntry()) {
+					ShowError(ex);
+					passwordInput.select();
+				}
+			}
+
+			return cache[entry.format];
+		};
+
+		const LoadPreview = async ()=> {
+			const entry = GetEntry();
+			if (!isExpanded || !CanPreview(entry)) return;
+			if (await GetPem(entry) && entry === GetEntry()) UpdateForm();
+		};
+
+		//waits a little, so moving through the formats with the arrow keys does not request each one
+		const OnFormatChange = ()=> {
+			UpdateForm();
+			clearTimeout(previewTimeout);
+			previewTimeout = setTimeout(async ()=> {
+				await probe;
+				if (isUnlocked) LoadPreview();
+			}, 200);
+		};
+
+		const SaveFile = (filename, url)=> {
+			const link = document.createElement("a");
+			link.download = filename;
+			link.href = url;
+			link.click();
+		};
+
+		formatBox.Select(0);
+		formatBox.container.onchange = ()=> {
+			isAsking = false;
+			OnFormatChange();
+		};
+		encryptToggle.checkbox.onchange = OnFormatChange;
+		UpdateForm();
+		formatBox.container.focus();
+
+		//a certificate that opens with an empty password never asks for one
+		const probe = RequestPem("certificate", "").then(()=> {
+			passwordInput.value = "";
+			encryptToggle.checkbox.checked = false;
+			UpdateForm();
+		}).catch(()=> {});
+
+		previewHeader.onclick = async ()=> {
+			isExpanded = !isExpanded;
+			isAsking = false;
+			UpdateForm();
+
+			await probe;
+			if (isUnlocked) LoadPreview();
+			else if (isExpanded) passwordInput.select();
+		};
+
+		previewHeader.onkeydown = event=> {
+			if (event.key === "Enter" || event.key === " ") {
+				event.preventDefault();
+				previewHeader.onclick();
+			}
+		};
+
+		passwordInput.onkeydown = async event=> {
+			if (event.key !== "Enter" || !passwordInput.value) return;
+
+			if (isAsking) {
+				okButton.click();
+				return;
+			}
+
+			await LoadPreview();
+			if (isUnlocked) previewInput.focus();
+		};
+
+		copyButton.onclick = async ()=> {
+			ResetCopyButton();
+			errorLabel.textContent = "";
+
+			try {
+				await Ares.CopyText(previewInput.value, previewInput.ownerDocument);
+				copyButton.textContent = "Copied";
+				copyButton.style.backgroundImage = "url(mono/checked.svg)";
+				copyTimeout = setTimeout(ResetCopyButton, 2000);
+			}
+			catch {
+				ShowError("Unable to copy");
+			}
+		};
+
+		const Save = async entry=> {
+			if (entry.isOriginal) {
+				SaveFile(name, `config/cert/download?name=${encodeURIComponent(name)}`);
+				return true;
+			}
+
+			await probe;
+			if (!isUnlocked && !passwordInput.value) {
+				isAsking = true;
+				UpdateForm();
+				passwordInput.select();
+				return false;
+			}
+
+			const pem = await GetPem(entry);
+			if (!pem || !innerBox.isConnected) return false;
+
+			const content = entry.isBinary
+				? Uint8Array.from(atob(pem.replace(/-----[^-]+-----|\s/g, "")), c=> c.charCodeAt(0))
+				: pem;
+
+			const url = URL.createObjectURL(new Blob([content], {type: "application/octet-stream"}));
+			SaveFile(baseName + entry.suffix, url);
+			setTimeout(()=> URL.revokeObjectURL(url), 1000);
+			return true;
+		};
+
+		okButton.onclick = async ()=> {
+			if (isBusy) return;
+			isBusy = true;
+
+			//once saved it stays busy, the button can still be clicked while the dialog fades out
+			if (await Save(GetEntry())) dialog.Close();
+			else isBusy = false;
+		};
 	}
 
 	InflateElement(element, entry) { //overrides

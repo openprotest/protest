@@ -856,6 +856,7 @@ internal static class Auth {
                 path.Add("/config/cert/info");
                 path.Add("/config/cert/upload");
                 path.Add("/config/cert/download");
+                path.Add("/config/cert/export");
                 break;
 
             case "backup:write":

@@ -1,0 +1,147 @@
+.certificates-upload {
+	display: flex;
+	flex-direction: column;
+	justify-content: safe center;
+	gap: 16px;
+	margin: 20px;
+	border: 2px dashed var(--clr-dark);
+	border-radius: 12px;
+}
+
+.certificates-upload-message {
+	margin: 0 16px;
+	font-weight: 600;
+	text-align: center;
+	overflow-wrap: anywhere;
+}
+
+.certificates-upload > label {
+	margin: 0 16px;
+}
+
+.certificates-upload input {
+	display: block;
+	width: 100%;
+}
+
+.certificates-download {
+	display: flex;
+	flex-direction: column;
+	gap: 4px;
+	padding: 12px 8px 0 8px;
+}
+
+.certificates-download > .few-box {
+	flex-shrink: 0;
+	max-width: none;
+}
+
+.certificates-file {
+	margin: 4px 8px 0 8px;
+	font-weight: 600;
+	overflow-wrap: anywhere;
+}
+
+.certificates-info {
+	margin: 0 8px;
+}
+
+.certificates-password {
+	display: flex;
+	align-items: center;
+	margin: 12px 8px;
+}
+
+.certificates-password > input[type="password"] {
+	width: 200px;
+}
+
+.certificates-error {
+	margin: 0 8px;
+	font-weight: 600;
+	color: oklch(from var(--clr-critical) calc(l / 1.2) c h);
+}
+
+.certificates-preview-header {
+	display: inline-block;
+	align-self: flex-start; /*the dialog is a flex column, it would stretch to the full width*/
+	margin: 0 4px;
+	padding: 0 8px 0 4px;
+	font-weight: 600;
+	line-height: 28px;
+	border-radius: 4px;
+	-webkit-user-select: none; user-select: none;
+}
+
+.certificates-preview-header:focus-visible {
+	outline: none;
+	animation: focus-outline .3s ease-in forwards;
+}
+
+.certificates-preview-header::before {
+	content: "";
+	display: inline-block;
+	width: 10px;
+	height: 10px;
+	margin-right: 6px;
+	background-color: currentColor;
+	mask: url(mono/guitarpick.svg) center / contain no-repeat;
+	transform: rotate(-90deg);
+	transition: transform .2s;
+}
+
+.certificates-preview-header[aria-expanded="true"]::before {
+	transform: none;
+}
+
+.certificates-preview {
+	position: relative;
+	display: flex;
+	flex: 1;
+	min-height: 80px;
+}
+
+.certificates-preview > textarea {
+	flex: 1;
+	resize: none;
+	font-family: monospace;
+	font-size: 14px;
+	white-space: pre;
+}
+
+.certificates-preview > .certificates-copy {
+	position: absolute;
+	top: 4px;
+	right: 16px;
+	display: inline-flex;
+	align-items: center;
+	gap: 4px;
+	min-width: 40px;
+	height: 24px;
+	padding: 2px 4px 2px 24px;
+
+	font-size: small;
+	color: var(--clr-dark);
+	background-color: var(--clr-pane);
+	opacity: 0;
+	pointer-events: none;
+
+	background-image: url(mono/copy.svg);
+	background-size: 16px 16px;
+	background-position: 4px 50%;
+	background-repeat: no-repeat;
+
+	transition: opacity .2s;
+}
+
+.certificates-preview:hover > .certificates-copy {
+	opacity: 1;
+	pointer-events: auto;
+	transition-delay: .2s;
+}
+
+.certificates-preview > .certificates-copy:focus-visible {
+	opacity: 1;
+	pointer-events: auto;
+	transition-delay: 0s;
+}

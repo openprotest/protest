@@ -216,6 +216,7 @@ internal static class Router {
         ["/config/cert/info"]                    = new Route((ctx, username) => new(Tools.Cert.GetCertInfo(ctx)), "POST"),
         ["/config/cert/upload"]                  = new Route(Tools.Cert.Upload, "POST"),
         ["/config/cert/download"]                = new Route((ctx, username) => new(Tools.Cert.Download(ctx, username))),
+        ["/config/cert/export"]                  = new Route((ctx, username) => new(Tools.Cert.Export(ctx)), "POST"),
 
         ["/config/dataretention/lifeline"]       = new Route((ctx, username) => new(DataRetention.Handler(ctx, username, "lifeline")), "POST"),
         ["/config/dataretention/lastseen"]       = new Route((ctx, username) => new(DataRetention.Handler(ctx, username, "lastseen")), "POST"),
