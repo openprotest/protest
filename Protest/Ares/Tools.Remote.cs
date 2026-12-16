@@ -206,7 +206,7 @@ internal static partial class Core {
 
         if (tool.Session is not null) {
             string guide = offered.First(other => other.Session is not null).Name;
-            notes.Add(tool.Name == guide ? SESSION_GUIDANCE : $"Its sessions work as the description of {guide} says: follow it to open, use, read and close them.");
+            notes.Add(tool.Name == guide ? SESSION_GUIDANCE : $"Its sessions work as the description of {guide} says: follow it to open, reuse, read and close them.");
         }
 
         if (TellsManufacturerFirst(tool.Group, authorized)) notes.Add(MANUFACTURER_FIRST);
@@ -214,13 +214,11 @@ internal static partial class Core {
         string checks = String.Join(", ", CHECK_TOOLS.Where(name => offered.Any(other => other.Name == name)));
         if (checks.Length > 0) {
             notes.Add(sessionTool.Session == "terminal"
-                ? $"For a check Pro-test has a tool for ({checks}), call that tool instead of a command in this shell, unless the user asks for the shell."
-                : $"For a check Pro-test has a tool for ({checks}), call that tool, unless the user asks to run the check from the remote host itself.");
+                ? $"For a check Pro-test has a tool for ({checks}), call that tool, not this shell, unless the user asks for the shell."
+                : $"For a check Pro-test has a tool for ({checks}), call that tool, unless the user asks to check from the remote host itself.");
         }
 
-        notes.Add(tool.Session is not null
-            ? "The sessions open now are listed at the end of the user's latest message, by id: reuse one rather than open another."
-            : $"To reuse a session open now, listed at the end of the user's latest message, call {sessionTool.Name} with its id instead.");
+        if (tool.Session is null) notes.Add(Reuse(sessionTool.Name));
 
         return tool with { Description = String.Join(" ", [tool.Description, .. notes]) };
     }
@@ -557,9 +555,12 @@ internal static partial class Core {
 
     private const string WINDOWS_ONLY = "The remote shell is available on Windows servers only.";
 
-    //WinRM authenticates with Kerberos, which needs a hostname. To an IP address it can only fall back to NTLM, which the host must trust,
-    //so the connection is often dropped.
-    private const string WINRM_HOSTNAME = "WinRM needs a hostname and often drops a connection to an IP address: give a host by its hostname, which a device's entry or a reverse DNS lookup can tell, and by its IP address only when no hostname is found.";
+    private const string WINRM_HOSTNAME = "WinRM needs a hostname and often drops a connection to an IP address: give a host by its hostname, from a device's entry or a reverse DNS lookup, and by its IP address only when no hostname is found.";
+
+    private const string READABLE_POWERSHELL = "The user reads your PowerShell, and may have to approve it: write it so that an administrator understands it at a glance. Never send a huge one-liner or a dense script: put each statement on its own line, without ;, and break a long pipeline after each |. " +
+        "Use full cmdlet and parameter names, not aliases such as ? or %, and clear variable names. Prefer a cmdlet and its own parameters to .NET calls, nested expressions and custom formatting.";
+
+    private const string POWERSHELL_CONSOLE = "Do longer work in small steps, over more than one call: variables stay set. A statement runs as soon as a line completes it, so keep } else { on one line. Indent with spaces, not tabs, which the console takes as completion.";
 
     private static byte[] RunWinRmCommand(HttpListenerContext ctx, Dictionary<string, string> parameters) => Connect(() => OperatingSystem.IsWindows()
         ? CommandResultJson(WinRM.Run(WinRmHost(ctx, parameters), RequireCommand(parameters), TimeLimit(parameters), Auth.GetPrincipal(ctx), Stopping(ctx)))
@@ -609,7 +610,7 @@ internal static partial class Core {
     private static object SessionProperties => new {
         session   = new { type = "string", description = "Id of the open session to use, from an earlier result or the list of open sessions." },
         open      = new { type = "boolean", description = "True to open a new session, even when one of this kind is open." },
-        input     = new { type = "string", description = "Text to type, such as a command; Enter is pressed after it. It can go with the call that opens the session. Leave it out to only read new output." },
+        input     = new { type = "string", description = "Text to type, such as a command; Enter is pressed after it. Leave it out to only read new output." },
         interrupt = new { type = "boolean", description = "True to press Ctrl+C and stop the running command." },
         close     = new { type = "boolean", description = "True to close the session." },
         wait      = new { type = "integer", description = $"Longest wait for output in seconds, at most 120. Defaults to {DEFAULT_SESSION_WAIT}." }
@@ -630,8 +631,8 @@ internal static partial class Core {
     }
 
     private static object LoginTarget(string protocol) => new {
-        device     = new { type = "string", description = $"A device in Pro-test's devices database, by name, hostname or IP address. Its address and saved credentials for {protocol} are used: the server logs in with them, you never see them." },
-        host       = new { type = "string", description = "A hostname or IP address, with :port for a port other than the usual one. Only for a target that is not in the devices database." },
+        device     = new { type = "string", description = $"A device in Pro-test's devices database, by name, hostname or IP address. Its address and saved credentials for {protocol} are used." },
+        host       = new { type = "string", description = "Only for a target not in the devices database: a hostname or IP address, with :port unless it is the usual one." },
         credential = new { type = "string", description = CREDENTIAL_CHOICE + " It replaces the device's saved credentials." }
     };
 
@@ -642,7 +643,7 @@ internal static partial class Core {
 
     private static object WinRmTarget => new {
         device = new { type = "string", description = "A Windows device in Pro-test's devices database, by name, hostname or IP address. Its hostname is used, or its IP address when it has none." },
-        host   = new { type = "string", description = "A Windows hostname, or an IP address only when no hostname is found. Only for a target that is not in the devices database." }
+        host   = new { type = "string", description = "Only for a target not in the devices database: a Windows hostname, or an IP address only when no hostname is found." }
     };
 
     private static object SerialProperties => new {
@@ -656,17 +657,17 @@ internal static partial class Core {
 
     //How every session tool works. The first input goes with the call that opens the session, and none is spent on closing it: each call
     //sends the whole conversation again.
-    private static string SESSION_GUIDANCE => "Send the first command in the call that opens the session, as its input. Put commands that only read, and do not depend on each other's output, in one input, one per line, such as the one that turns a pager off and the one after it. Send a command that changes something on its own. " +
-        "To keep working in a session, pass its session id from an earlier result. A call with no session id and no target uses the only open session of this kind; set open to true to open another one. Each call types the input, presses Enter, and returns the new output once it stops for a moment. If running is true, the output did not end at a prompt yet: the command may still be running or wait for input, so call again with the session id and no input to read more. " +
-        "On a later request, reuse an open session to the same target instead of opening a new one. The user can take a session over in its window: you can still use it, and the output includes what they type. The open sessions also include the ones the user opened in their own windows: when the user asks you to work in one of them, or on its target, use it by its session id like your own. " +
+    private static string SESSION_GUIDANCE => "Send the first command in the call that opens the session, as its input. Put commands that only read, and do not depend on each other's output, in one input, one per line, such as one that turns a pager off and the next one. Send a command that changes something on its own. " +
+        "To keep working in a session, pass its session id. A call with no session id and no target uses the only open session of this kind; set open to true to open another. Each call returns the new output once it stops for a moment. If running is true, the output did not end at a prompt yet: the command may still run or wait for input, so call again with the session id and no input to read more. " +
+        "When a session to the same target is open, reuse it instead of opening a new one: the ones open now are listed at the end of the user's latest message, by id. They include the ones the user opened in their own windows: when the user asks you to work in one, or on its target, use it like your own. The user can also take a session over in its window: you can still use it, and the output includes what they type. " +
         "If the output asks for a password, never type one: ask the user to take over and type it, then read the output. " +
-        $"Sessions stay open after you reply. One left at its prompt closes on its own after {RemoteSession.IDLE_MINUTES} minutes without use, and ends what still runs in it, so do not spend a call on closing it. Close one, with close set to true, only when the user asks, when no more can be open, or when you are done with one that is not at its prompt, but never one the user opened in their window: only they close it.";
+        $"Sessions stay open after you reply. One left at its prompt closes after {RemoteSession.IDLE_MINUTES} minutes without use, and ends what still runs in it, so do not spend a call on closing it. Set close to true only when the user asks, when no more can be open, or when you are done with one that is not at its prompt, but never for one the user opened in their window: only they close it.";
 
     //When a call names a vault credential: the user chooses it, the model never picks one of a device's credentials itself.
-    private const string CREDENTIAL_CHOICE = "A credential saved in Pro-test's vault, by name. Only one the user names, such as the one they chose when the device has more than one: then ask the user which to use, never pick one yourself.";
+    private const string CREDENTIAL_CHOICE = "A credential in Pro-test's vault, by name. Only one the user names: when the device has more than one, ask the user which to use, never pick one yourself.";
 
     //How the SSH and telnet tools log in: the server uses the saved credentials, the model never sees them.
-    private const string LOGS_IN = "Give a device: the server logs in with its saved credentials, the vault credential the device names or its saved username and password, and you never see them. Only for a host that is not in the devices database, give a vault credential with it. Never ask the user for a username or password, and never type one.";
+    private const string LOGS_IN = "Give a device: the server logs in with the device's vault credential or saved username and password, which you never see. Only for a host that is not in the devices database, give a vault credential with it. Never ask the user for a username or password, and never type one.";
 
     //Models that did not know a switch's manufacturer spent calls on another one's commands. Told by the tools, and by their loader, so the search loads with them.
     private const string MANUFACTURER_FIRST = "A network device's commands depend on its manufacturer: before the first one, find it and the model with search_devices, unless you know them.";
@@ -675,12 +676,12 @@ internal static partial class Core {
 
     //One-off tools point to a session that is already open.
     private static string Reuse(string sessionTool) =>
-        $"If a session to the same target is already open, from this request or an earlier one, send the command with {sessionTool} and its session id instead.";
+        $"If a session to the same target is open, from this request or listed at the end of the user's latest message, call {sessionTool} with its id instead.";
 
     //A one-off command has no one to answer it, and nothing stops it but its time limit.
     private const string RUNS_TO_END = "The command must finish on its own and can not answer prompts: one that runs until stopped, such as tail -f, is stopped at the time limit.";
 
     //The time limit of a command, and how long a command without one waits for its output.
-    private static string TIME_LIMIT => $"Time limit in seconds, at most 900, after which the command is stopped. Defaults to {DEFAULT_COMMAND_TIMEOUT}.";
-    private static string REPLY_WAIT => $"Longest wait for the output in seconds, at most 120. Defaults to {DEFAULT_REPLY_WAIT}.";
+    private static string TIME_LIMIT => $"Time limit in seconds, at most 900. Defaults to {DEFAULT_COMMAND_TIMEOUT}. Set it only when the user asks.";
+    private static string REPLY_WAIT => $"Longest wait for the output in seconds, at most 120. Defaults to {DEFAULT_REPLY_WAIT}. Set it only when the user asks.";
 }

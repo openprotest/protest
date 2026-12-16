@@ -121,7 +121,7 @@ internal static partial class Core {
     private static object AddressParameters(string find) => new {
         type = "object",
         properties = new {
-            address = new { type = "string", description = $"An IPv4 address, such as 10.0.0.5, {find}. Leave it out to list all of them." }
+            address = new { type = "string", description = $"An IPv4 address, {find}. Leave it out to list all." }
         }
     };
 }

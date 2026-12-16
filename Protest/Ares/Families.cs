@@ -8,7 +8,6 @@ namespace Protest.Ares;
 //An id without a version, as gpt-4o, is matched whole.
 internal static partial class Core {
 
-    //gpt-6.3-astra is the family gpt-*-astra, version 6.3. o4-mini is o*-mini 4. gemini-3.1-flash-lite is gemini-*-flash-lite 3.1.
     private readonly record struct ModelFamily(string Name, int Major, int Minor);
 
     [GeneratedRegex(@"^(?<prefix>[a-z]+-?)(?<major>\d+)(?:\.(?<minor>\d+))?(?<suffix>(?:-[a-z][a-z0-9]*)*)$")]
@@ -17,11 +16,9 @@ internal static partial class Core {
     [GeneratedRegex(@"-\d{4}-\d{2}-\d{2}$")]
     private static partial Regex ModelSnapshotSuffix();
 
-    //Google's preview, experimental and latest tags, with their dates.
     [GeneratedRegex(@"-(?:preview|exp|latest)(?:-\d{2}-\d{2,4}|-\d{4})?$")]
     private static partial Regex ModelTagSuffix();
 
-    //The model a snapshot, a tagged release, or Google's "models/" id is of.
     private static string BaseModel(string model) {
         string name = model.StartsWith("models/", StringComparison.Ordinal) ? model["models/".Length..] : model;
         return ModelTagSuffix().Replace(ModelSnapshotSuffix().Replace(name, String.Empty), String.Empty);

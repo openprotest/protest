@@ -32,7 +32,6 @@ internal static partial class Core {
                     continue;
                 }
 
-                //provider text can be a content string or an Anthropic-style text/thinking block.
                 if (reader.TokenType == JsonTokenType.String && property is "content" or "text" or "thinking" or "reasoning" or "reasoning_content" or "refusal" or "message") {
                     int start = (int)reader.TokenStartIndex + 1;
                     int end = (int)reader.BytesConsumed - 1;
@@ -46,7 +45,7 @@ internal static partial class Core {
             }
         }
         catch (JsonException) {
-            return json; //Malformed responses and stream terminators remain visible without affecting parsing.
+            return json;
         }
 
         output.Append(Encoding.UTF8.GetString(bytes, copied, bytes.Length - copied));

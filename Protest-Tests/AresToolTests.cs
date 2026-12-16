@@ -1631,7 +1631,7 @@ public class AresToolTests {
                 Assert.That(UserMessage(closed), Is.EqualTo("Ping 127.0.0.1"), "nothing when none is open");
                 Assert.That(open.RootElement.GetProperty("tools").GetRawText(), Is.EqualTo(closed.RootElement.GetProperty("tools").GetRawText()));
                 Assert.That(ToolDescription(open, "terminal_session"), Does.Contain("reuse").And.Not.Contain(session.Id));
-                Assert.That(ToolDescription(open, "terminal_command"), Does.Contain("To reuse a session open now").And.Contain("call terminal_session"));
+                Assert.That(ToolDescription(open, "terminal_command"), Does.Contain("listed at the end of the user's latest message, call terminal_session with its id"));
             });
         }
         finally {

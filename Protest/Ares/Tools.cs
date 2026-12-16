@@ -141,7 +141,7 @@ internal static partial class Core {
     //Preferred are the tools to load even if another tool could do it too. Only these say so: when all did, models loaded ones the request had no use for.
     private sealed record ToolGroup(string Name, string Gateway, string Description, string[] With = null, string Note = null, string For = null, bool Preferred = false);
 
-    private const string LOG_IN_NOTE = "Given a device, they log in to it with its saved credentials on the server, so never ask the user for a username or password.";
+    private const string LOG_IN_NOTE = "Given a device, they log in with its saved credentials on the server: never ask the user for a username or password.";
 
     //A shell can also ping, resolve or trace, and models pick a shell they have over a tool they still have to load, so the checks that the shells
     //point to, see CHECK_TOOLS, load with them. The other network checks load only when asked for. WMI is one more way into a Windows host, and loads with WinRM.
@@ -186,11 +186,11 @@ internal static partial class Core {
             Name        : "dns_lookup",
             Group       : "network",
             Path        : "/tools/dnslookup",
-            Description : "Resolve DNS records with Pro-test's resolver. Returns the answers, each with its type, data (such as an A record's address) and TTL. Set only the domain; leave the other parameters out unless the user asks to change them.",
+            Description : "Resolve DNS records with Pro-test's resolver. Returns each answer's type, data (such as an A record's address) and TTL. Set only the domain, unless the user asks to change the rest.",
             Parameters  : new {
                 type = "object",
                 properties = new {
-                    domain    = new { type = "string", description = "Domain names or IP addresses, separated by commas." },
+                    domain    = new { type = "string", description = "Domain names or IP addresses, comma-separated." },
                     server    = new { type = "string", description = "DNS server IP address or DNS-over-HTTPS host. Empty uses the system resolver." },
                     timeout   = new { type = "integer", description = "Milliseconds. Defaults to 2000, also the minimum." },
                     transport = new { type = "string", @enum = new[] { "auto", "udp", "tcp", "tls", "https" }, description = "Defaults to auto. TLS uses port 853, UDP and TCP port 53, HTTPS /dns-query." },
@@ -221,11 +221,11 @@ internal static partial class Core {
             Name        : "ping",
             Group       : "network",
             Path        : "/tools/bulkping",
-            Description : "Ping hosts with ICMP from the Pro-test server. Returns one value per host, in order: the round trip in milliseconds, -1 for no reply, or -2 for an invalid host or a failed ping. Leave the timeout out unless the user asks to change it.",
+            Description : "Ping hosts with ICMP from the Pro-test server. Returns one value per host, in order: the round trip in milliseconds, -1 for no reply, or -2 for an invalid host or a failed ping. Set the timeout only when the user asks.",
             Parameters  : new {
                 type = "object",
                 properties = new {
-                    query   = new { type = "string", description = "Hostnames or IP addresses, separated by semicolons." },
+                    query   = new { type = "string", description = "Hostnames or IP addresses, semicolon-separated." },
                     timeout = new { type = "integer", description = "Milliseconds, at least 50. Defaults to 1000." }
                 },
                 required = new[] { "query" }
@@ -245,7 +245,7 @@ internal static partial class Core {
             Parameters  : new {
                 type = "object",
                 properties = new {
-                    query = new { type = "string", description = "Hostnames or IPv4 addresses, separated by semicolons." }
+                    query = new { type = "string", description = "Hostnames or IPv4 addresses, semicolon-separated." }
                 },
                 required = new[] { "query" }
             },
@@ -258,7 +258,7 @@ internal static partial class Core {
             Name        : "mdns_lookup",
             Group       : "network_other",
             Path        : "/tools/mdnslookup",
-            Description : "Query mDNS and DNS-SD on the Pro-test server's network segment, for .local names and DNS-SD service types only: use dns_lookup for anything else. Only devices on that segment answer, so no answer does not prove a device is down. Each answer has its type, data, TTL and the responding device's address (remote). Set only the query; leave the other parameters out unless the user asks to change them.",
+            Description : "Query mDNS and DNS-SD on the Pro-test server's network segment, only for .local names and DNS-SD service types: use dns_lookup for anything else. Only devices on that segment answer, so no answer does not prove a device is down. Returns each answer's type, data, TTL and responding device's address (remote). Set only the query, unless the user asks to change the rest.",
             Parameters  : new {
                 type = "object",
                 properties = new {
@@ -281,11 +281,11 @@ internal static partial class Core {
             Name        : "traceroute",
             Group       : "network",
             Path        : "/ws/traceroute",
-            Description : "Trace the path from the Pro-test server to hosts with ICMP echoes of rising TTL: up to 30 hops, 2000 ms per hop, so up to a minute when hops do not reply. Returns one entry per host, in order: the host, whether it was reached, and its hops, each with its number and either the address, round trip in milliseconds and reverse DNS name, or timedOut.",
+            Description : "Trace the path from the Pro-test server to hosts with ICMP: up to 30 hops, 2000 ms per hop, so up to a minute when hops do not reply. Returns one entry per host, in order: the host, whether it was reached, and its hops, each with its number and either its address, round trip in milliseconds and reverse DNS name, or timedOut.",
             Parameters  : new {
                 type = "object",
                 properties = new {
-                    query = new { type = "string", description = "Hostnames or IP addresses, separated by semicolons." }
+                    query = new { type = "string", description = "Hostnames or IP addresses, semicolon-separated." }
                 },
                 required = new[] { "query" }
             },
@@ -297,11 +297,11 @@ internal static partial class Core {
             Name        : "port_scan",
             Group       : "network",
             Path        : "/ws/portscan",
-            Description : "Scan the TCP ports of hosts from the Pro-test server. Returns one entry per host, in order, with its open ports. The default range takes seconds per host; all 65535 ports can take minutes. Set only the query; leave the other parameters out unless the user asks to change them.",
+            Description : "Scan the TCP ports of hosts from the Pro-test server. Returns one entry per host, in order, with its open ports. The default range takes seconds per host; all 65535 ports can take minutes. Set only the query, unless the user asks to change the rest.",
             Parameters  : new {
                 type = "object",
                 properties = new {
-                    query   = new { type = "string", description = "Hostnames or IP addresses, separated by semicolons." },
+                    query   = new { type = "string", description = "Hostnames or IP addresses, semicolon-separated." },
                     from    = new { type = "integer", description = "First port. Defaults to 1." },
                     to      = new { type = "integer", description = "Last port, at most 65535. Defaults to 1023." },
                     timeout = new { type = "integer", description = "Milliseconds per port, 50 to 30000. Defaults to 2000." }
@@ -325,7 +325,7 @@ internal static partial class Core {
             Parameters  : new {
                 type = "object",
                 properties = new {
-                    query = new { type = "string", description = "MAC addresses, separated by semicolons, in any common format, such as 00:1A:2B:3C:4D:5E, 00-1A-2B-3C-4D-5E or 001A.2B3C.4D5E." }
+                    query = new { type = "string", description = "MAC addresses in any common format, semicolon-separated." }
                 },
                 required = new[] { "query" }
             },
@@ -339,7 +339,7 @@ internal static partial class Core {
             Name        : "ntp",
             Group       : "network_other",
             Path        : "/tools/ntp",
-            Description : "Ask a time server for the time over NTP, from the Pro-test server. Returns its time of day in UTC (transmit) and in the Pro-test server's time zone (local), the round trip in milliseconds, and its offset in milliseconds from the Pro-test clock, positive when that clock is behind. Leave the server and the timeout out unless the user asks to change them.",
+            Description : "Ask a time server for the time over NTP, from the Pro-test server. Returns its time of day in UTC (transmit) and in the Pro-test server's time zone (local), and in milliseconds the round trip and its offset from the Pro-test clock, positive when that clock is behind. Set the server and the timeout only when the user asks.",
             Parameters  : new {
                 type = "object",
                 properties = new {
@@ -359,8 +359,8 @@ internal static partial class Core {
             Name        : "snmp_get",
             Group       : "logs",
             Path        : "/snmp/get",
-            Description : "Read values from a device with SNMP get. Returns one variable per OID: its OID, type and value, with printable octet strings as text and others in hex. Uses SNMP v2c with the community public: set only the target and the OIDs; leave the other parameters out unless the user asks to change them.",
-            Parameters  : SnmpParameters("OIDs in dotted notation, separated by commas, such as 1.3.6.1.2.1.1.5.0 for sysName."),
+            Description : "Read values from a device with SNMP get. Returns each OID's type and value, printable octet strings as text and others in hex. Set only the target and the OIDs, unless the user asks to change the rest.",
+            Parameters  : SnmpParameters("OIDs in dotted notation, comma-separated, such as 1.3.6.1.2.1.1.5.0 for sysName."),
             Defaults    : new Dictionary<string, string> {
                 ["version"] = "2",
                 ["timeout"] = "5000"
@@ -374,7 +374,7 @@ internal static partial class Core {
             Name        : "snmp_walk",
             Group       : "logs",
             Path        : "/snmp/walk",
-            Description : $"Walk an SNMP subtree of a device and return every value under one OID (OID, type and value, with printable octet strings as text and others in hex) and the total count. At most {MAX_TOOL_ROWS} are returned, so walk the narrowest subtree that answers the question. Uses SNMP v2c with the community public: set only the target and the OID; leave the other parameters out unless the user asks to change them.",
+            Description : $"Walk an SNMP subtree of a device. Returns every value under one OID (OID, type and value, printable octet strings as text and others in hex), at most {MAX_TOOL_ROWS}, and the total count: walk the narrowest subtree that answers the question. Set only the target and the OID, unless the user asks to change the rest.",
             Parameters  : SnmpParameters("The subtree's OID in dotted notation, such as 1.3.6.1.2.1.1 for the system group or 1.3.6.1.2.1.2.2 for the interfaces table."),
             Defaults    : new Dictionary<string, string> {
                 ["version"] = "2",
@@ -389,8 +389,8 @@ internal static partial class Core {
             Name        : "snmp_traps",
             Group       : "logs",
             Path        : "/snmptraps/list",
-            Description : $"Read the SNMP traps Pro-test received and stored, newest first: the last {DEFAULT_LOG_ENTRIES} unless the user asks for another number. Each entry has the UTC time, device, severity, version, source address, trap OID, the device's uptime and the variables; more is true when older entries exist. Set only what the user asks for.",
-            Parameters  : LogParameters(Enum.GetNames<Protocols.Snmp.Traps.Severity>(), "all of them"),
+            Description : "Read the SNMP traps Pro-test received and stored, newest first. Each entry has the UTC time, device, severity, version, source address, trap OID, the device's uptime and the variables; more is true when older entries exist. Set only what the user asks for.",
+            Parameters  : LogParameters(Enum.GetNames<Protocols.Snmp.Traps.Severity>(), "all"),
             Defaults    : new Dictionary<string, string> {
                 ["limit"] = DEFAULT_LOG_ENTRIES.ToString()
             },
@@ -402,7 +402,7 @@ internal static partial class Core {
             Name        : "syslog",
             Group       : "logs",
             Path        : "/syslog/list",
-            Description : $"Read the syslog messages Pro-test received and stored, newest first: the last {DEFAULT_LOG_ENTRIES} unless the user asks for another number, and only emergency to warning unless the user asks for other severities. Each entry has the UTC time, device, severity, facility, source address, and the hostname, app and message when set; more is true when older entries exist. Set only what the user asks for.",
+            Description : "Read the syslog messages Pro-test received and stored, newest first. Each entry has the UTC time, device, severity, facility, source address, and the hostname, app and message when set; more is true when older entries exist. Set only what the user asks for.",
             Parameters  : LogParameters(Enum.GetNames<Protocols.Syslog.Severity>(), "emergency, alert, critical, error and warning"),
             Defaults    : new Dictionary<string, string> {
                 ["limit"]    = DEFAULT_LOG_ENTRIES.ToString(),
@@ -416,8 +416,8 @@ internal static partial class Core {
             Name        : "windows_events",
             Group       : "logs",
             Path        : "/winevents/list",
-            Description : $"Read the Windows events Pro-test collected and stored, newest first: the last {DEFAULT_LOG_ENTRIES} unless the user asks for another number. Pro-test collects the critical, error and warning events of the System and Application logs. Each entry has the UTC time, device, severity, log, event ID, source, task and message; more is true when older entries exist. Set only what the user asks for. Fall back to `wevtutil` or `Get-WinEvent` if data is outdated.",
-            Parameters  : LogParameters(Enum.GetNames<Protocols.WinEvents.Severity>(), "all of them"),
+            Description : "Read the Windows events Pro-test collected and stored, newest first: the critical, error and warning events of the System and Application logs. Each entry has the UTC time, device, severity, log, event ID, source, task and message; more is true when older entries exist. Set only what the user asks for. Fall back to `wevtutil` or `Get-WinEvent` if data is outdated.",
+            Parameters  : LogParameters(Enum.GetNames<Protocols.WinEvents.Severity>(), "all"),
             Defaults    : new Dictionary<string, string> {
                 ["limit"] = DEFAULT_LOG_ENTRIES.ToString()
             },
@@ -429,7 +429,7 @@ internal static partial class Core {
             Name        : "search_devices",
             Group       : "database",
             Path        : "/db/device/list",
-            Description : $"Search Pro-test's devices database: an entry matches when every word of the keyword is in one of its attributes, or is its file id. Returns up to {DEFAULT_DATABASE_ENTRIES} matches unless the user asks for more, each with its file id and attributes, and the total count. Passwords are never included. {SAVED_CREDENTIALS} Leave attributes out to read all of them but {INTERFACES_ATTRIBUTE}, a switch's long list of ports: name it when you need the ports.",
+            Description : $"Search Pro-test's devices database: an entry matches when every word of the keyword is in one of its attributes, or is its file id. Returns each match's file id and attributes, never passwords, and the total count. {SAVED_CREDENTIALS} {INTERFACES_ATTRIBUTE} is a switch's long list of ports: name it when you need the ports.",
             Parameters  : DatabaseParameters("device", "name, type, ip, hostname, mac address, serial number", $"all but {INTERFACES_ATTRIBUTE}", MANUFACTURER_ATTRIBUTES),
             Defaults    : new Dictionary<string, string> {
                 ["limit"] = DEFAULT_DATABASE_ENTRIES.ToString()
@@ -442,7 +442,7 @@ internal static partial class Core {
             Name        : "search_users",
             Group       : "database",
             Path        : "/db/user/list",
-            Description : $"Search Pro-test's users database: an entry matches when every word of the keyword is in one of its attributes. Returns up to {DEFAULT_DATABASE_ENTRIES} matches unless the user asks for more, each with its file id and attributes, and the total count. Passwords are never included. Leave attributes out to read all of them.",
+            Description : "Search Pro-test's users database: an entry matches when every word of the keyword is in one of its attributes. Returns each match's file id and attributes, never passwords, and the total count.",
             Parameters  : DatabaseParameters("user", "first name, last name, username, e-mail"),
             Defaults    : new Dictionary<string, string> {
                 ["limit"] = DEFAULT_DATABASE_ENTRIES.ToString()
@@ -455,7 +455,7 @@ internal static partial class Core {
             Name        : "device_history",
             Group       : "monitoring",
             Path        : "/lifeline/ping/view",
-            Description : $"A device's monitoring history from Pro-test's Lifeline, which samples every {Protest.Tasks.Lifeline.intervalHours} hours: ping replies and round trip, CPU, GPU (its busiest engine, as Task Manager tells it), memory, disk space and disk activity of Windows devices, and the counters of printers and switches. Returns summaries over the days asked: the latest values, averages and peaks, how fast each disk fills and the days until it is full. Use it for what happened over time, such as a slow server or a filling disk; for the state right now, use a network tool or a WMI query.",
+            Description : $"A device's monitoring history from Pro-test's Lifeline, which samples every {Protest.Tasks.Lifeline.intervalHours} hours: ping replies and round trip, CPU, GPU (its busiest engine, as in Task Manager), memory, disk space and disk activity of Windows devices, and the counters of printers and switches. Returns the latest values, averages and peaks over the days asked, how fast each disk fills and the days until it is full. Use it for what happened over time, such as a slow server or a filling disk; for the state now, use a network tool or a WMI query.",
             Parameters  : HistoryParameters,
             Defaults    : new Dictionary<string, string>(),
             Handler     : DeviceHistory,
@@ -466,7 +466,7 @@ internal static partial class Core {
             Name        : "last_seen",
             Group       : "monitoring",
             Path        : "/ws/livestats/device",
-            Description : $"When devices last answered a ping, from Pro-test's records: Lifeline, every {Protest.Tasks.Lifeline.intervalHours} hours, the device's window and the Last seen job record each reply. Given a device, returns each of its addresses with the time of its last reply, in the Pro-test server's time zone, and how long ago, or never. Without a device, lists the devices none of whose addresses answered in the last days, the oldest first, at most {MAX_UNSEEN}, and the total count. It only reads the records: to check a device now, use ping.",
+            Description : $"When devices last answered a ping, from Pro-test's records: Lifeline, every {Protest.Tasks.Lifeline.intervalHours} hours, the device's window and the Last seen job record each reply. Given a device, returns when each of its addresses last replied, in the Pro-test server's time zone, and how long ago, or never. Without one, lists the devices none of whose addresses answered in the last days, oldest first, at most {MAX_UNSEEN}, and the total count. To check a device now, use ping.",
             Parameters  : LastSeenParameters,
             Defaults    : new Dictionary<string, string>(),
             Handler     : DeviceLastSeen,
@@ -488,7 +488,7 @@ internal static partial class Core {
             Name        : "issues",
             Group       : "monitoring",
             Path        : "/ws/issues",
-            Description : $"The problems Pro-test's issues scan found in the devices and users: high CPU, GPU, memory or disk activity, full disks, ping slower than usual, weak passwords, locked or expired domain users, printer supplies, missing Windows updates and more, by severity. Lists the latest scan's issues, at most {MAX_ISSUES}; set scan to true to start a new scan, which takes a few minutes.",
+            Description : $"The problems Pro-test's latest issues scan found in the devices and users, by severity, at most {MAX_ISSUES}: high CPU, GPU, memory or disk activity, full disks, ping slower than usual, weak passwords, locked or expired domain users, printer supplies, missing Windows updates and more. It can also start a new scan.",
             Parameters  : IssuesParameters,
             Defaults    : new Dictionary<string, string>(),
             Handler     : IssuesList,
@@ -512,7 +512,7 @@ internal static partial class Core {
             Name        : "network_zones",
             Group       : "infrastructure",
             Path        : "/config/zones/list",
-            Description : $"Pro-test's network zones, as its Infrastructure window lists them: each one's name, IP range as entered (a subnet such as 10.0.1.0/24, or first and last addresses), its first and last addresses, VLAN ID and color. Pro-test's windows color an address by its zone. Given an IPv4 address, returns only the zones that contain it, the narrowest first. At most {MAX_TOOL_ROWS}, and the total count.",
+            Description : $"Pro-test's network zones, from its Infrastructure window: each one's name, IP range as entered (a subnet such as 10.0.1.0/24, or first and last addresses), first and last addresses, VLAN ID and color, which Pro-test's windows show its addresses in. Given an IPv4 address, returns only the zones that contain it, narrowest first. At most {MAX_TOOL_ROWS}, and the total count.",
             Parameters  : AddressParameters("to find the zones that contain it"),
             Defaults    : new Dictionary<string, string>(),
             Handler     : NetworkZones,
@@ -524,7 +524,7 @@ internal static partial class Core {
             Name        : "dhcp_ranges",
             Group       : "infrastructure",
             Path        : "/config/dhcprange/list",
-            Description : $"The DHCP ranges entered in Pro-test's Infrastructure window, not read from the DHCP servers: each one's name, IP range as entered and its first and last addresses. Pro-test's ping window marks an address in a DHCP range. Given an IPv4 address, tells whether a DHCP range contains it (inDhcpRange) and returns only those ranges. At most {MAX_TOOL_ROWS}, and the total count.",
+            Description : $"The DHCP ranges entered in Pro-test's Infrastructure window, not read from the DHCP servers: each one's name, IP range as entered, and first and last addresses. Pro-test's ping window marks the addresses in them. Given an IPv4 address, tells whether a range contains it (inDhcpRange) and returns only those ranges. At most {MAX_TOOL_ROWS}, and the total count.",
             Parameters  : AddressParameters("to find whether a DHCP range contains it"),
             Defaults    : new Dictionary<string, string>(),
             Handler     : DhcpRanges,
@@ -536,7 +536,7 @@ internal static partial class Core {
             Name        : "wake_device",
             Group       : "wake",
             Path        : "/manage/device/wol",
-            Description : "Wake a device with Wake-on-LAN, as the button of its window does: Pro-test sends the magic packet for the device's MAC address to its subnet's broadcast address. Returns status ok once the packet is sent; the device takes a minute or two to start, so ping it to check. The device needs a MAC address and an IP address in Pro-test's devices database, and Wake-on-LAN enabled.",
+            Description : "Wake a device with Wake-on-LAN: Pro-test sends the magic packet to its subnet's broadcast address. Returns status ok once the packet is sent; the device takes a minute or two to start, so ping it to check. It needs a MAC address and an IP address in the devices database, and Wake-on-LAN enabled.",
             Parameters  : new {
                 type = "object",
                 properties = new {
@@ -554,7 +554,7 @@ internal static partial class Core {
             Name        : "terminal_command",
             Group       : "terminal",
             Path        : "/ws/terminal",
-            Description : $"Run one command in a new shell ({SHELL}) on the Pro-test server, as the account Pro-test runs as, and return its output and exit code. Use it only for a single action, such as restarting a service or the host. To troubleshoot or investigate, or for more than one command, use terminal_session. {RUNS_TO_END} Leave the timeout out unless the user asks. {Reuse("terminal_session")}",
+            Description : $"Run one command in a new shell ({SHELL}) on the Pro-test server, as the account Pro-test runs as. Returns its output and exit code. Use it only for a single action, such as restarting a service or the host: to troubleshoot, investigate or run more than one command, use terminal_session. {RUNS_TO_END}",
             Parameters  : RemoteParameters(null, CommandProperty(TIME_LIMIT), ["command"]),
             Defaults    : new Dictionary<string, string>(),
             Handler     : RunTerminalCommand
@@ -564,7 +564,7 @@ internal static partial class Core {
             Name        : "terminal_session",
             Group       : "terminal",
             Path        : "/ws/terminal",
-            Description : $"An interactive shell ({SHELL}) on the Pro-test server, as the account Pro-test runs as. It stays open between calls: use it to troubleshoot or investigate, or for more than one command or anything interactive. To open one, set open to true.",
+            Description : $"An interactive shell ({SHELL}) on the Pro-test server, as the account Pro-test runs as. It stays open between calls: use it to troubleshoot, investigate, or run more than one command or anything interactive. To open one, set open to true.",
             Parameters  : RemoteParameters(null, SessionProperties),
             Defaults    : new Dictionary<string, string>(),
             Handler     : UseTerminalSession,
@@ -575,7 +575,7 @@ internal static partial class Core {
             Name        : "ssh_command",
             Group       : "ssh",
             Path        : "/ws/ssh",
-            Description : $"Run one command on a host over SSH with its saved credentials, and return its output and exit code. Use it only for a single action, such as restarting a service or the host. To troubleshoot or investigate, or for more than one command, use ssh_session. {LOGS_IN} {RUNS_TO_END} Leave the timeout out unless the user asks. {Reuse("ssh_session")}",
+            Description : $"Run one command on a host over SSH. Returns its output and exit code. Use it only for a single action, such as restarting a service or the host: to troubleshoot, investigate or run more than one command, use ssh_session. {LOGS_IN} {RUNS_TO_END}",
             Parameters  : RemoteParameters(LoginTarget("SSH"), CommandProperty(TIME_LIMIT), ["command"]),
             Defaults    : new Dictionary<string, string>(),
             Handler     : RunSshCommand,
@@ -587,7 +587,7 @@ internal static partial class Core {
             Name        : "ssh_session",
             Group       : "ssh",
             Path        : "/ws/ssh",
-            Description : $"An interactive SSH shell on a host, with its saved credentials. It stays open between calls: use it to troubleshoot or investigate, or for more than one command or anything interactive, such as a network device's CLI. To open one: {LOGS_IN} Pagers wait for keys, so turn them off, such as with terminal length 0 on network devices.",
+            Description : $"An interactive SSH shell on a host. It stays open between calls: use it to troubleshoot, investigate, or run more than one command or anything interactive, such as a network device's CLI. To open one: {LOGS_IN} Pagers wait for keys: turn them off, such as with terminal length 0 on network devices.",
             Parameters  : RemoteParameters(LoginTarget("SSH"), SessionProperties),
             Defaults    : new Dictionary<string, string>(),
             Handler     : UseSshSession,
@@ -600,7 +600,7 @@ internal static partial class Core {
             Name        : "telnet_command",
             Group       : "telnet",
             Path        : "/ws/telnet",
-            Description : $"Send one command to a host over telnet and return what it printed until the output stopped, with no exit code. {LOGS_IN} Pro-test answers the login prompts itself. Use it only for a single command. To troubleshoot, or for more than one command, use telnet_session. Leave the timeout out unless the user asks. {Reuse("telnet_session")}",
+            Description : $"Send one command to a host over telnet. Returns what it printed until the output stopped, with no exit code. {LOGS_IN} Pro-test answers the login prompts. Use it only for a single command: to troubleshoot, or for more than one, use telnet_session.",
             Parameters  : RemoteParameters(LoginTarget("telnet"), CommandProperty(REPLY_WAIT), ["command"]),
             Defaults    : new Dictionary<string, string>(),
             Handler     : RunTelnetCommand,
@@ -612,7 +612,7 @@ internal static partial class Core {
             Name        : "telnet_session",
             Group       : "telnet",
             Path        : "/ws/telnet",
-            Description : $"A telnet session on a host. It stays open between calls: use it to troubleshoot, or for more than one command, such as a network device's CLI. To open one: {LOGS_IN} Pro-test answers the login prompts itself.",
+            Description : $"A telnet session on a host. It stays open between calls: use it to troubleshoot, or for more than one command, such as a network device's CLI. To open one: {LOGS_IN} Pro-test answers the login prompts.",
             Parameters  : RemoteParameters(LoginTarget("telnet"), SessionProperties),
             Defaults    : new Dictionary<string, string>(),
             Handler     : UseTelnetSession,
@@ -642,7 +642,7 @@ internal static partial class Core {
             Name        : "serial_command",
             Group       : "serial",
             Path        : "/ws/serial",
-            Description : $"Send one command to the device on a serial port of the Pro-test server, through the RS-232 console, and return what it printed until the output stopped, with no exit code. Use it only for a single command. To troubleshoot, or for more than one command, use serial_session. A port can be open in one place at a time. Leave the port settings out unless the user gives them. {Reuse("serial_session")}",
+            Description : "Send one command to the device on a serial port of the Pro-test server, through the RS-232 console. Returns what it printed until the output stopped, with no exit code. Use it only for a single command: to troubleshoot, or for more than one, use serial_session. A port can be open in one place at a time. Set the port's settings only when the user gives them.",
             Parameters  : RemoteParameters(SerialProperties, CommandProperty(REPLY_WAIT), ["port", "command"]),
             Defaults    : new Dictionary<string, string>(),
             Handler     : RunSerialCommand
@@ -652,7 +652,7 @@ internal static partial class Core {
             Name        : "serial_session",
             Group       : "serial",
             Path        : "/ws/serial",
-            Description : $"A session with the device on a serial port of the Pro-test server, through the RS-232 console. It stays open between calls: use it to troubleshoot, or for more than one command. A port can be open in one place at a time. To open one, give the port, and leave its settings out unless the user gives them.",
+            Description : "A session with the device on a serial port of the Pro-test server, through the RS-232 console. It stays open between calls: use it to troubleshoot, or for more than one command. A port can be open in one place at a time. To open one, give the port, and its settings only when the user gives them.",
             Parameters  : RemoteParameters(SerialProperties, SessionProperties),
             Defaults    : new Dictionary<string, string>(),
             Handler     : UseSerialSession,
@@ -665,7 +665,7 @@ internal static partial class Core {
                 Name        : "winrm_command",
                 Group       : "winrm",
                 Path        : "/ws/winrm",
-                Description : $"Run one PowerShell command on a Windows host through the remote shell (WinRM), as the account Pro-test runs as, and return its output and an exit code: 0, or 1 when it failed. Use it only for a single action, such as restarting a service or the host. To troubleshoot or investigate, or for more than one command, use winrm_session. {WINRM_HOSTNAME} {RUNS_TO_END} Leave the timeout out unless the user asks. {Reuse("winrm_session")}",
+                Description : $"Run one PowerShell command on a Windows host through the remote shell (WinRM), as the account Pro-test runs as. Returns its output and an exit code: 0, or 1 when it failed. Use it only for a single action, such as restarting a service or the host: to troubleshoot, investigate or run more than one command, use winrm_session. {WINRM_HOSTNAME} {RUNS_TO_END}",
                 Parameters  : RemoteParameters(WinRmTarget, CommandProperty(TIME_LIMIT), ["command"]),
                 Defaults    : new Dictionary<string, string>(),
                 Handler     : RunWinRmCommand,
@@ -676,7 +676,7 @@ internal static partial class Core {
                 Name        : "winrm_session",
                 Group       : "winrm",
                 Path        : "/ws/winrm",
-                Description : $"An interactive PowerShell session on a Windows host through the remote shell (WinRM), as the account Pro-test runs as. It stays open between calls: use it to troubleshoot or investigate, or for more than one command. To open one, give a device or a host. {WINRM_HOSTNAME}",
+                Description : $"An interactive PowerShell session on a Windows host through the remote shell (WinRM), as the account Pro-test runs as. It stays open between calls: use it to troubleshoot, investigate or run more than one command. To open one, give a device or a host. {WINRM_HOSTNAME} {READABLE_POWERSHELL} {POWERSHELL_CONSOLE}",
                 Parameters  : RemoteParameters(WinRmTarget, SessionProperties),
                 Defaults    : new Dictionary<string, string>(),
                 Handler     : UseWinRmSession,
@@ -688,7 +688,7 @@ internal static partial class Core {
                 Name        : "user_lockout",
                 Group       : "database",
                 Path        : "/ws/livestats/user",
-                Description : "Whether a user of Pro-test's users database is locked out of the domain, from Active Directory's lockoutTime attribute alone: when it was locked out, if it is. It only reads, and can not unlock: unlocking is the user's, in the user's window.",
+                Description : "Whether a user of Pro-test's users database is locked out of the domain, from Active Directory's lockoutTime attribute alone: when it was locked out, if it is. It can not unlock: the user does that, in the user's window.",
                 Parameters  : new {
                     type = "object",
                     properties = new {
@@ -705,7 +705,7 @@ internal static partial class Core {
                 Name        : "wmi_query",
                 Group       : "winrm",
                 Path        : "/wmi/query",
-                Description : $"Run a read-only WQL query on a Windows host with Pro-test's WMI client and the Pro-test server's credentials, such as SELECT Caption, Version FROM Win32_OperatingSystem. Returns the property names (columns), one row per object, and the total count. At most {MAX_TOOL_ROWS} rows are returned: select only the properties you need instead of *. Leave the namespace out unless the user asks to change it.",
+                Description : $"Run a read-only WQL query on a Windows host with Pro-test's WMI client and the Pro-test server's credentials, such as SELECT Caption, Version FROM Win32_OperatingSystem. Returns the property names (columns), one row per object, at most {MAX_TOOL_ROWS}, and the total count: select only the properties you need, not *. Set the namespace only when the user asks.",
                 Parameters  : new {
                     type = "object",
                     properties = new {
@@ -873,14 +873,14 @@ internal static partial class Core {
         string notes = String.Concat(waiting.Select(group => group.Note).Where(note => note is not null).Distinct().Select(note => $" {note}"));
         string manufacturer = waiting.Any(group => TellsManufacturerFirst(group.Name, authorized)) ? $" {MANUFACTURER_FIRST}" : String.Empty;
         string when = waiting[0].Preferred
-            ? "Call it whenever the user asks for something these tools do, even if another tool could do it too."
-            : "Call it only when the request needs one of these tools.";
+            ? "Call it whenever the user asks for something these tools do, even if another tool could do it too,"
+            : "Call it only when the request needs one of these tools,";
 
         return new Tool(
             Name        : waiting[0].Gateway,
             Group       : waiting[0].Name,
             Path        : null,
-            Description : $"Makes Pro-test's {waiting[0].Description} tools {callable}{briefs}{notes}{manufacturer} It runs nothing itself: call it first, in the same reply as the other loaders and ready tools the request needs, then call its tools. {when}",
+            Description : $"Makes Pro-test's {waiting[0].Description} tools {callable}{briefs}{notes}{manufacturer} It runs nothing itself. {when} in the same reply as the other loaders and ready tools the request needs, then call its tools.",
             Parameters  : typed ? new {
                 type = "object",
                 properties = new {

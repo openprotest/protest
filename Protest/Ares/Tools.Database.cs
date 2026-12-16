@@ -24,8 +24,8 @@ internal static partial class Core {
         properties = new {
             keyword    = new { type = "string", description = $"Words to find, separated by spaces, ignoring case. Leave it out to list the {kind}s." },
             type       = new { type = "string", description = $"The {kind} type, as a whole value, ignoring case." },
-            attributes = new { type = "string", description = $"Attribute names to return, separated by commas, such as {attributes}. Defaults to {defaults}.{(always is null ? String.Empty : $" With any of them come {String.Join(", ", always)}, when set.")}" },
-            limit      = new { type = "integer", description = $"Number of entries, at most {MAX_TOOL_ROWS}. Defaults to {DEFAULT_DATABASE_ENTRIES}." }
+            attributes = new { type = "string", description = $"Attribute names to return, comma-separated, such as {attributes}. Defaults to {defaults}.{(always is null ? String.Empty : $" With any of them come {String.Join(", ", always)}, when set.")}" },
+            limit      = new { type = "integer", description = $"Number of entries, at most {MAX_TOOL_ROWS}. Defaults to {DEFAULT_DATABASE_ENTRIES}: set it only when the user asks for more." }
         }
     };
 
@@ -35,7 +35,7 @@ internal static partial class Core {
     private static bool IsCredentialAttribute(string name) =>
         name.Contains("credentials", StringComparison.OrdinalIgnoreCase) || String.Equals(name, "ssh key", StringComparison.OrdinalIgnoreCase);
 
-    private const string SAVED_CREDENTIALS = "Attributes such as credentials or ssh credentials name the entry's vault credentials, by name: the remote access tools log in with them on the server, given the device, and their usernames and passwords are never shown.";
+    private const string SAVED_CREDENTIALS = "Attributes such as credentials or ssh credentials name the device's vault credentials: given the device, the remote access tools log in with them on the server, and their usernames and passwords are never shown.";
 
     //A device by its file, or with access to the devices, by its name, hostname or address, like the windows that list them.
     private static string FindDeviceFile(HttpListenerContext ctx, string device) {

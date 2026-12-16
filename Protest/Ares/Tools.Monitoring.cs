@@ -513,14 +513,14 @@ internal static partial class Core {
         type = "object",
         properties = new {
             device = new { type = "string", description = "A device in Pro-test's devices database, by name, hostname or IP address. Leave it out to list the devices not seen for days." },
-            days   = new { type = "integer", description = $"Without a device: list the devices none of whose addresses answered for at least this many days, 1 to 3650. Defaults to {DEFAULT_UNSEEN_DAYS}." }
+            days   = new { type = "integer", description = $"Without a device: list those with no answer for at least this many days, 1 to 3650. Defaults to {DEFAULT_UNSEEN_DAYS}." }
         }
     };
 
     private static object WatchdogParameters => new {
         type = "object",
         properties = new {
-            name = new { type = "string", description = "Part of a monitor's name or target, to find monitors. Leave it out for all of them." },
+            name = new { type = "string", description = "Part of a monitor's name or target. Leave it out for all." },
             days = new { type = "integer", description = $"Days of uptime and outages, 1 to 30. Defaults to {DEFAULT_WATCHDOG_DAYS}." }
         }
     };
@@ -528,7 +528,7 @@ internal static partial class Core {
     private static object IssuesParameters => new {
         type = "object",
         properties = new {
-            name     = new { type = "string", description = "Part of a device's or a user's name, or its address or username, to list its issues alone." },
+            name     = new { type = "string", description = "Part of a device's or user's name, address or username, to list only its issues." },
             severity = new { type = "string", @enum = SEVERITIES, description = "The lowest severity to list. Defaults to warning." },
             scan     = new { type = "boolean", description = "True to start a new scan instead of listing. It takes a few minutes." }
         }
