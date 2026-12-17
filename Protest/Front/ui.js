@@ -505,6 +505,8 @@ const MENU = {
 	lastAltPress: 0,
 	filterIndex: -1,
 	lastSearchValue: "",
+	searchTimeout: null,
+	searchText: new WeakMap(),
 	PIN_SIZE: 96,
 	PIN_STEP: 104,
 	PIN_MARGIN: 20,
@@ -524,10 +526,6 @@ const MENU = {
 	},
 
 	Open: ()=> {
-		if (MENU.filterIndex === 1) { //recent
-			searchinput.value = "";
-		}
-
 		MENU.Update();
 
 		cap.inert = false;
@@ -544,21 +542,15 @@ const MENU = {
 
 		searchinput.value = "";
 		MENU.Update();
+		MENU.searchText = new WeakMap();
 	},
 
 	Toggle: ()=> {
-		if (MENU.filterIndex === 1) { //recent
-			searchinput.value = "";
-		}
-
-		MENU.Update("");
-
-		cap.inert = MENU.isOpen;
-		MENU.isOpen = !MENU.isOpen;
-		MENU.UpdatePosition();
-
 		if (MENU.isOpen) {
-			setTimeout(()=> searchinput.focus(), 150);
+			MENU.Close();
+		}
+		else {
+			MENU.Open();
 		}
 	},
 
@@ -625,25 +617,23 @@ const MENU = {
 		localStorage.setItem("menu_attached", false);
 	},
 
-	Update: filter=> {
+	Update: ()=> {
+		clearTimeout(MENU.searchTimeout);
+		MENU.lastSearchValue = searchinput.value.trim();
+
 		menulist.textContent = "";
 		MENU.list = [];
 		MENU.index = -1;
 
-		const normalizedFilter = filter ? filter.trim() : "";
-		const keywords = normalizedFilter.toLowerCase().split(" ").filter(o=> o.length > 0);
-
-		const isGrid = normalizedFilter.length === 0;
+		const keywords = MENU.lastSearchValue.toLowerCase().split(/\s+/).filter(o=> o.length > 0);
+		const isGrid = keywords.length === 0;
 		const showHidden = MENU.filterIndex > -1 || keywords.length > 0;
 
 		MENU.FilterPinned(keywords);
 
 		if (MENU.filterIndex === 1) { //recent
 			if (WIN.array.length > 0) {
-				const groupOpen = document.createElement("div");
-				groupOpen.className = "menu-group";
-				groupOpen.textContent = "Open";
-				menulist.appendChild(groupOpen);
+				MENU.AppendGroup("Open");
 			}
 
 			for (let i = 0; i < WIN.array.length; i++) {
@@ -666,10 +656,7 @@ const MENU = {
 			}
 
 			if (MENU.history.length > 0) {
-				const groupClosed = document.createElement("div");
-				groupClosed.className = "menu-group";
-				groupClosed.textContent = "Recently closed";
-				menulist.appendChild(groupClosed);
+				MENU.AppendGroup("Recently closed");
 			}
 
 			for (let i = MENU.history.length-1; i >= Math.max(MENU.history.length-32, 0) ; i--) {
@@ -718,166 +705,32 @@ const MENU = {
 				if (MENU.filterIndex === 4 && items[i].g !== "tools" && items[i].g !== "utilities") continue;
 			}
 
-			if (isGrid && lastGroup !== items[i].g) { //group label
-				const newGroup = document.createElement("div");
-				newGroup.className = "menu-group";
-				newGroup.textContent = items[i].g;
-				menulist.appendChild(newGroup);
+			if (isGrid && lastGroup !== items[i].g) {
+				MENU.AppendGroup(items[i].g);
 				lastGroup = items[i].g;
 			}
 
-			let item;
-			if (items[i].t in MENU.cache && !isGrid) {
-				item = MENU.cache[items[i].t];
-				item.style.backgroundColor = "";
-				item.style.animation = "unset";
-				cache[items[i].t] = item;
-				MENU.list.push(item);
-				menulist.appendChild(item);
-			}
-			else {
-				item = document.createElement("div");
-				item.className = isGrid ? "menu-grid-item" : "menu-list-item";
-				item.textContent = items[i].t;
-				item.style.backgroundImage = `url(${items[i].i})`;
-				menulist.appendChild(item);
+			const element = isGrid
+				? MENU.CreateItem(items[i].t, items[i], "menu-grid-item")
+				: MENU.ListItem(items[i].t, items[i], null, cache);
 
-				MENU.list.push(item);
-				MENU.ItemEvent(item, items[i].f);
-				MENU.PinEvent(item, items[i].t);
-
-				if (!isGrid) {
-					cache[items[i].t] = item;
-				}
-			}
+			MENU.list.push(element);
+			menulist.appendChild(element);
 		}
 
 		if (keywords.length > 0) { //inventory
 			const devices = MENU.RankRecords(LOADER.devices.data, keywords);
-			let exactMatchDevices = [];
-
-			for (let i = 0; i < devices.files.length; i++) {
-				const file = devices.files[i];
-				const exactMatch = i < devices.exact;
-
-				let type = LOADER.devices.data[file].type ? LOADER.devices.data[file].type.v.toLowerCase() : null;
-
-				let title = LOADER.devices.data[file].name ? LOADER.devices.data[file].name.v : null;
-				title ??= LOADER.devices.data[file].hostname ? LOADER.devices.data[file].hostname.v : null;
-				title ??= LOADER.devices.data[file].fqdn ? LOADER.devices.data[file].fqdn.v : null;
-
-				let item;
-				if (file in MENU.cache) {
-					item = MENU.cache[file];
-					item.style.backgroundColor = "";
-					item.style.animation = "unset";
-					cache[file] = item;
-				}
-				else {
-					item = document.createElement("div");
-					item.className = "menu-list-item";
-					item.style.backgroundImage = `url(${type in LOADER.deviceIcons ? LOADER.deviceIcons[type] : "mono/gear.svg"}?light)`;
-					item.textContent = title;
-
-					if (LOADER.devices.data[file].ip && LOADER.devices.data[file].ip.v.length > 0) {
-						item.style.lineHeight = "26px";
-						const info = document.createElement("div");
-						info.textContent = LOADER.devices.data[file].ip.v;
-						info.style.lineHeight = "16px";
-						info.style.fontWeight = "400";
-						item.appendChild(info);
-
-						if (title === null || title.length === 0) {
-							info.style.paddingTop = "16px";
-						}
-					}
-
-					MENU.ItemEvent(item, ()=> LOADER.OpenDeviceByFile(file));
-					MENU.PinEvent(item, `device:${file}`);
-
-					if (!isGrid) {
-						cache[file] = item;
-					}
-				}
-
-				if (exactMatch) {
-					//MENU.list.unshift(item);
-					//menulist.prepend(item);
-					exactMatchDevices.push(item);
-				}
-				else {
-					MENU.list.push(item);
-					menulist.appendChild(item);
-				}
-			}
-
 			const users = MENU.RankRecords(LOADER.users.data, keywords);
-			let exactMatchUsers = [];
 
-			for (let i = 0; i < users.files.length; i++) {
-				const file = users.files[i];
-				const exactMatch = i < users.exact;
+			const ListDevice = file=> MENU.ListItem(`device:${file}`, MENU.DeviceItem(file), LOADER.devices.data[file].ip?.v, cache);
+			const ListUser = file=> MENU.ListItem(`user:${file}`, MENU.UserItem(file), LOADER.users.data[file].username?.v, cache);
 
-				let type = LOADER.users.data[file].type ? LOADER.users.data[file].type.v.toLowerCase()  : null;
+			const exact = [...devices.exact.map(ListDevice), ...users.exact.map(ListUser)];
+			const partial = [...devices.partial.map(ListDevice), ...users.partial.map(ListUser)];
 
-				let title = LOADER.users.data[file]["display name"] ? LOADER.users.data[file]["display name"].v : null;
-				title ??= LOADER.users.data[file].title ? LOADER.users.data[file].title.v : null;
-				title ??= LOADER.users.data[file]["e-mail"] ? LOADER.users.data[file]["e-mail"].v : null;
-
-				let item;
-				if (file in MENU.cache && !isGrid) {
-					item = MENU.cache[file];
-					item.style.backgroundColor = "";
-					item.style.animation = "unset";
-					cache[file] = item;
-				}
-				else {
-					item = document.createElement("div");
-					item.className = "menu-list-item";
-					item.style.backgroundImage = `url(${type in LOADER.userIcons ? LOADER.userIcons[type] : "mono/user.svg"}?light)`;
-					item.textContent = title;
-
-					if (LOADER.users.data[file].username && LOADER.users.data[file].username.v.length > 0) {
-						item.style.lineHeight = "26px";
-						const info = document.createElement("div");
-						info.textContent = LOADER.users.data[file].username.v;
-						info.style.lineHeight = "16px";
-						info.style.fontWeight = "400";
-						item.appendChild(info);
-
-						if (title === null || title.length === 0) {
-							info.style.paddingTop = "16px";
-						}
-					}
-
-					MENU.ItemEvent(item, ()=> LOADER.OpenUserByFile(file));
-					MENU.PinEvent(item, `user:${file}`);
-
-					if (!isGrid) {
-						cache[file] = item;
-					}
-				}
-
-				if (exactMatch) {
-					//MENU.list.unshift(item);
-					//menulist.prepend(item);
-					exactMatchUsers.push(item);
-				}
-				else {
-					MENU.list.push(item);
-					menulist.appendChild(item);
-				}
-			}
-
-			for (let i=exactMatchUsers.length-1; i>=0; i--) {
-				MENU.list.unshift(exactMatchUsers[i]);
-				menulist.prepend(exactMatchUsers[i]);
-			}
-
-			for (let i=exactMatchDevices.length-1; i>=0; i--) {
-				MENU.list.unshift(exactMatchDevices[i]);
-				menulist.prepend(exactMatchDevices[i]);
-			}
+			MENU.list = [...exact, ...MENU.list, ...partial];
+			menulist.prepend(...exact);
+			menulist.append(...partial);
 
 			if (MENU.list.length > 0) {
 				MENU.index = 0;
@@ -886,6 +739,49 @@ const MENU = {
 		}
 
 		MENU.cache = cache;
+	},
+
+	AppendGroup: name=> {
+		const group = document.createElement("div");
+		group.className = "menu-group";
+		group.textContent = name;
+		menulist.appendChild(group);
+	},
+
+	CreateItem: (key, item, className)=> {
+		const element = document.createElement("div");
+		element.className = className;
+		element.textContent = item.t;
+		element.style.backgroundImage = `url(${item.i})`;
+
+		MENU.ItemEvent(element, item.f);
+		MENU.PinEvent(element, key);
+
+		return element;
+	},
+
+	ListItem: (key, item, info, cache)=> { //reuses the element of the previous search
+		let element = MENU.cache[key];
+
+		if (element) {
+			element.style.backgroundColor = "";
+			element.style.animation = "unset";
+		}
+		else {
+			element = MENU.CreateItem(key, item, "menu-list-item");
+
+			if (info && info !== item.t) {
+				element.style.lineHeight = "26px";
+				const label = document.createElement("div");
+				label.textContent = info;
+				label.style.lineHeight = "16px";
+				label.style.fontWeight = "400";
+				element.appendChild(label);
+			}
+		}
+
+		cache[key] = element;
+		return element;
 	},
 
 	ItemEvent: (element, func)=> {
@@ -923,10 +819,18 @@ const MENU = {
 		return rank;
 	},
 
+	SearchText: record=> {
+		let text = MENU.searchText.get(record);
+		if (text === undefined) {
+			text = `\0${Object.values(record).map(attr=> attr.v?.toLowerCase()).join("\0")}\0`;
+			MENU.searchText.set(record, text);
+		}
+		return text;
+	},
+
 	MatchRecord: (record, keywords)=> {
-		return keywords.every(
-			keyword=> Object.values(record).some(attr=> attr.v.toLowerCase().includes(keyword))
-		);
+		const text = MENU.SearchText(record);
+		return keywords.every(keyword=> text.includes(keyword));
 	},
 
 	RankRecords: (data, keywords)=> { //exact matches first, cap after ranking
@@ -934,10 +838,10 @@ const MENU = {
 		const partial = [];
 
 		for (const file in data) {
-			if (!MENU.MatchRecord(data[file], keywords)) continue;
+			const text = MENU.SearchText(data[file]);
+			if (!keywords.every(keyword=> text.includes(keyword))) continue;
 
-			const values = Object.values(data[file]);
-			if (keywords.some(keyword=> values.some(attr=> attr.v.toLowerCase() === keyword))) {
+			if (keywords.some(keyword=> text.includes(`\0${keyword}\0`))) {
 				exact.push(file);
 				if (exact.length === 33) break;
 			}
@@ -946,7 +850,7 @@ const MENU = {
 			}
 		}
 
-		return { files: exact.concat(partial).slice(0, 33), exact: exact.length };
+		return { exact: exact, partial: partial.slice(0, 33 - exact.length) };
 	},
 
 	MatchPin: (key, keywords)=> {
@@ -1303,7 +1207,7 @@ const MENU = {
 			menufilterdot.style.left = `${menufilter.offsetLeft + Math.max(index, 0)  * 40 + 1}px`;
 			MENU.filterIndex = index;
 		}
-		MENU.Update(searchinput.value);
+		MENU.Update();
 	},
 
 	UpdatePosition: ()=> {
@@ -1571,19 +1475,24 @@ attachedmenubutton.onmousedown = event=> {
 menubox.onclick = ()=> searchinput.focus();
 
 searchinput.onchange = searchinput.oninput = event=> {
+	clearTimeout(MENU.searchTimeout);
 	if (MENU.lastSearchValue === searchinput.value.trim()) return;
-	let current = searchinput.value;
-	MENU.lastSearchValue = current.trim();
 
-	setTimeout(()=> {
-		if (current !== searchinput.value) return;
-		MENU.Update(current);
-	}, 100);
+	if (event.inputType === "insertFromPaste") {
+		MENU.Update();
+	}
+	else {
+		MENU.searchTimeout = setTimeout(MENU.Update, 100);
+	}
 };
 
 searchinput.onclick = event=> event.stopPropagation();
 
 searchinput.onkeydown = event=> {
+	if (MENU.lastSearchValue !== searchinput.value.trim() && (event.key === "Enter" || event.key.startsWith("Arrow"))) { //don't act on outdated results
+		MENU.Update();
+	}
+
 keyMux:
 	switch (event.key) {
 	case "Escape":
@@ -1592,15 +1501,15 @@ keyMux:
 		break;
 
 	case "Enter":
+		if (MENU.index === -1) break;
+
 		if (event.ctrlKey) {
 			MENU.list[MENU.index].onmousedown({ button: 1 });
 			searchinput.focus();
 			setTimeout(() => searchinput.focus(), 10);
 		}
 		else {
-			if (MENU.index > -1) {
-				MENU.list[MENU.index].onclick(event);
-			}
+			MENU.list[MENU.index].onclick(event);
 		}
 		break;
 
