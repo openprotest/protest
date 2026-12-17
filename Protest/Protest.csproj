@@ -62,10 +62,10 @@
     <PackageReference Include="System.IO.Ports" Version="11.0.1" />
     <PackageReference Include="Yarp.ReverseProxy" Version="2.3.0" />
     <PackageReference Include="SSH.NET" Version="2026.0.1" />
-    <PackageReference Include="Lextm.SharpSnmpLib" Version="12.5.9" />
+    <PackageReference Include="Lextm.SharpSnmpLib" Version="12.5.11" />
     <PackageReference Include="Otp.NET" Version="1.4.1" />
     <PackageReference Include="Porta.Pty" Version="2.2.5" />
-    <PackageReference Include="MailKit" Version="5.1.0" />
+    <PackageReference Include="MailKit" Version="5.1.1" />
   </ItemGroup>
 
 </Project>
