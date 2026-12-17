@@ -627,7 +627,7 @@ internal static partial class RemoteSession {
         return new CommandResult(exited ? process.ExitCode : null, !exited, text);
     }
 
-    private static void EndProcess(Process process) {
+    internal static void EndProcess(Process process) {
         try {
             process.Kill(true);
         }
