@@ -1272,8 +1272,8 @@ class Rtsp extends Window {
 //when it falls behind, and what's behind the playhead is removed up to a key frame.
 class RtspMediaSource {
 	static MAX_LATENCY = 1;        //seconds behind the newest frame, past a frame's own duration, before playback jumps ahead
-	static CATCH_UP_LATENCY = 0.3; //past it playback speeds up a little
-	static TARGET_LATENCY = 0.1;   //where a jump lands
+	static CATCH_UP_LATENCY = .3;  //past it playback speeds up a little
+	static TARGET_LATENCY = .1;    //where a jump lands
 	static KEEP_BEHIND = 2;        //seconds kept behind the playhead
 	static MAX_PENDING = 120;      //fragments waiting on the source buffer, past it they're dropped up to the next key frame
 	static SILENT_LIMIT = 90;      //fragments taken without a picture before playback is given up
@@ -1459,8 +1459,8 @@ class RtspMediaSource {
 		if (index < 0) return false;
 
 		const start = buffered.start(0);
-		const end = this.keyTimes[index] - 0.001;
-		if (end - start < (force ? 0.001 : 1)) return false; //in steps of a second at least
+		const end = this.keyTimes[index] - .001;
+		if (end - start < (force ? .001 : 1)) return false; //in steps of a second at least
 
 		this.keyTimes.splice(0, index);
 

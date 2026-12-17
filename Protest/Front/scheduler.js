@@ -346,7 +346,7 @@ class Scheduler extends List {
 
 		const note = document.createElement("div");
 		note.style.fontSize = "smaller";
-		note.style.opacity = "0.8";
+		note.style.opacity = ".8";
 		note.style.marginBottom = "8px";
 		note.textContent = "Permanently deletes historical data older than the chosen number of days for each selected category below. Runs align to the top of the hour (UTC). This cannot be undone.";
 		innerBox.appendChild(note);

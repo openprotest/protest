@@ -1,7 +1,7 @@
 "use strict";
 class PassGen extends Window {
 	static GUESSES_PER_SECOND = 3e12; //a fast, unsalted hash (e.g. NTLM) on an 8-GPU rig
-	static SUBSTITUTION_BITS = -(0.6 * Math.log2(0.6) + 0.4 * Math.log2(0.4)); //a 60/40 coin flip, ~0.97 bits
+	static SUBSTITUTION_BITS = -(.6 * Math.log2(.6) + .4 * Math.log2(.4)); //a 60/40 coin flip, ~0.97 bits
 
 	static COMMON = [
 		"123456789", "12345678", "1234567", "123456", "12345", "1234", "123",

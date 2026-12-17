@@ -1114,7 +1114,7 @@
 	box-sizing: border-box;
 	width: fit-content;
 	padding: 8px;
-	border-radius: 16px;
+	border-radius: 8px;
 	background-color: light-dark(rgba(168,168,168,.8), rgba(48,48,48,.8));
 	box-shadow: light-dark(rgba(168,168,168,.8), rgba(48,48,48,.8)) 0 0 12px 8px;
 	font-weight: 600;

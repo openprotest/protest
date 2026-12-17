@@ -138,7 +138,7 @@ class PortScan extends Console {
 		9100: "Print Server",
 		10000: "NDMP	Network Data Management Protocol",
 		10001: "UniFi Discovery Service",
-		21118: "RustDesk	Direct IP access"
+		21118: "RustDesk"
 	};
 
 	constructor(args) {
@@ -567,7 +567,8 @@ class PortScan extends Console {
 
 						const port = document.createElement("div");
 						port.textContent = split[i];
-						this.hashtable[name].result.appendChild(port);
+						const result = this.hashtable[name].result;
+						result.insertBefore(port, Array.from(result.childNodes).find(o=> parseInt(o.textContent) > parseInt(split[i])) ?? null);
 						if (parseInt(split[i]) in PortScan.PROTOCOL) {
 							port.className = "tool-after-label";
 							port.setAttribute("after-label", PortScan.PROTOCOL[parseInt(split[i])]);

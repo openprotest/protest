@@ -2101,11 +2101,11 @@ class Ares extends Window {
 	//Suggestions for a new conversation: one that is complete is asked at once, and one that needs a detail fills the message box, for
 	//the user to finish
 	static STARTERS = [
-		{icon:"mono/ares.svg",       title:"What can you do?", detail:"Ways A.R.E.S. can help you",        prompt:"What can you help me with?"},
-		{icon:"mono/reportfile.svg", title:"Daily report",     detail:"Watchdog and Issues, today",        prompt:"Give me today's report from Watchdog and Issues: the monitors that are down or had outages in the last day, and the issues found, by severity."},
-		{icon:"mono/log.svg",        title:"Recent errors",    detail:"From syslog and Windows events",    prompt:"Summarize the latest errors and warnings from syslog and Windows events, grouped by device. Point out anything that keeps repeating."},
-		{icon:"mono/lock.svg",       title:"Locked-out users", detail:"Locked or expired domain accounts", prompt:"Which domain users are locked out, or have an expired account or password?"},
-		{icon:"mono/lifeline.svg",   title:"Check a device",   detail:"Its health and recent history",     prompt:"Check the health of ", fill:true}
+		{icon:"mono/ares.svg",       title:"What can you do?", detail:"Ways A.R.E.S. can help you", prompt:"What can you help me with?"},
+		{icon:"mono/reportfile.svg", title:"Daily report",     detail:"Watchdog and Issues",        prompt:"Give me today's report from Watchdog and Issues: the monitors that are down or had outages in the last day, and the issues found, by severity."},
+		{icon:"mono/log.svg",        title:"Recent errors",    detail:"Syslog and Windows events",  prompt:"Summarize the latest errors and warnings from syslog and Windows events, grouped by device. Point out anything that keeps repeating."},
+		{icon:"mono/lock.svg",       title:"Locked-out users", detail:"Locked or expired accounts", prompt:"Which domain users are locked out, or have an expired account or password?"},
+		{icon:"mono/lifeline.svg",   title:"Check a device",   detail:"Health and recent history",  prompt:"Check the health of ", fill:true}
 	];
 
 	CreateStarters() {
@@ -2123,7 +2123,6 @@ class Ares extends Window {
 			const button = document.createElement("button");
 			button.type = "button";
 			button.className = "ares-starter";
-			button.title = starter.fill ? `${starter.prompt.trim()}...` : starter.prompt;
 			button.onclick = ()=> this.UseStarter(starter);
 
 			const icon = document.createElement("span");

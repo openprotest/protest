@@ -206,7 +206,7 @@ class Infrastructure extends Tabs {
 		const recordingDescription = document.createElement("div");
 		recordingDescription.textContent = "Record VNC, RDP, RustDesk, SSH, telnet, remote shell, serial console, and terminal sessions.";
 		recordingDescription.style.fontSize = "smaller";
-		recordingDescription.style.opacity = "0.8";
+		recordingDescription.style.opacity = ".8";
 		recordingContainer.appendChild(recordingDescription);
 
 		this.retentionRows.push({row:recordingContainer, description:recordingDescription, columns:"48px 32px 200px 1fr", compactColumns:"48px 32px 1fr"});
@@ -301,7 +301,7 @@ class Infrastructure extends Tabs {
 			const description = document.createElement("div");
 			description.textContent = category.description;
 			description.style.fontSize = "smaller";
-			description.style.opacity = "0.8";
+			description.style.opacity = ".8";
 			row.appendChild(description);
 
 			this.retentionRows.push({row, description, columns:"48px 32px 160px 1fr auto", compactColumns:"48px 32px 1fr auto"});
@@ -624,7 +624,7 @@ class Infrastructure extends Tabs {
 			const descriptionBox = document.createElement("div");
 			descriptionBox.textContent = description;
 			descriptionBox.style.fontSize = "smaller";
-			descriptionBox.style.opacity = "0.8";
+			descriptionBox.style.opacity = ".8";
 			descriptionBox.style.padding = "4px 0 16px 40px";
 			container.appendChild(descriptionBox);
 

@@ -967,7 +967,7 @@ internal static class Auth {
         }
 
         if (Configuration.backdoor) {
-            Console.ForegroundColor = ConsoleColor.Red;
+            Console.ForegroundColor = ConsoleColor.Yellow;
             Console.WriteLine("The backdoor access is enabled: Requests from the loopback address bypass authentication with full access.");
             Console.WriteLine($"Set \"backdoor = false\" in {Data.FILE_CONFIG} unless you depend on it.");
             Console.ResetColor();

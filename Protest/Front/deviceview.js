@@ -858,8 +858,8 @@ class DeviceView extends View {
 
 			const iconElement = document.createElement("div");
 			iconElement.backgroundColor = "var(--clr-dark)";
-			iconElement.style.transitionDelay = `${(i / (obj.i.length - 1)) * 0.2}s`;
-			iconElement.style.animationDelay = `${(i / (obj.i.length - 1)) * 0.2}s`;
+			iconElement.style.transitionDelay = `${(i / (obj.i.length - 1)) * .2}s`;
+			iconElement.style.animationDelay = `${(i / (obj.i.length - 1)) * .2}s`;
 
 			switch (obj.i[i].i) {
 			case "Ethernet": iconElement.style.maskImage = "url(mono/ethernetport.svg)"; break;

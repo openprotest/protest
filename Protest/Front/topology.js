@@ -3030,8 +3030,8 @@ class Topology extends Window {
 		}
 
 		const minX = Math.min(px, sx);
-		const x1 = p.isUnmanaged ? px : minX + (px - minX) * 0.7 + (sx - minX) * 0.3;
-		const x2 = s.isUnmanaged ? sx : minX + (px - minX) * 0.3 + (sx - minX) * 0.7;
+		const x1 = p.isUnmanaged ? px : minX + (px - minX) * .7 + (sx - minX) * .3;
+		const x2 = s.isUnmanaged ? sx : minX + (px - minX) * .3 + (sx - minX) * .7;
 		return {
 			primary  : {x:px, y:py},
 			secondary: {x:sx, y:sy},

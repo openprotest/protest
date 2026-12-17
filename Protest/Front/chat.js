@@ -416,11 +416,11 @@ class Chat extends Window {
 			ctx.clearRect(0, 0, w, h);
 			ctx.fillStyle = handle.color;
 			ctx.strokeStyle = handle.color;
-			ctx.lineWidth = Math.max(2, Math.min(w, h) * 0.0075);
+			ctx.lineWidth = Math.max(2, Math.min(w, h) * .0075);
 
 			const cx = w / 2;
 			const cy = h / 2;
-			const baseR = Math.min(w, h) * 0.18;
+			const baseR = Math.min(w, h) * .18;
 
 			analyser.getByteTimeDomainData(data);
 
