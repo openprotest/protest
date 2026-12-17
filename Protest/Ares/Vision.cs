@@ -138,16 +138,16 @@ internal static partial class Core {
             if (!response.IsSuccessStatusCode) return null;
 
             using JsonDocument doc = JsonDocument.Parse(await response.Content.ReadAsStringAsync(check.Token));
-            return CanSee(doc.RootElement) == false ? $"{model} can not read images. Choose a model with vision." : null;
+            return HasCapability(doc.RootElement, "vision") == false ? $"{model} can not read images. Choose a model with vision." : null;
         }
         catch (Exception ex) when (ex is HttpRequestException or JsonException or OperationCanceledException) {
             return null;
         }
     }
 
-    //Whether an Ollama model lists vision among its capabilities. Null when it lists none.
-    private static bool? CanSee(JsonElement show) =>
+    //Whether an Ollama model lists a capability. Null when it lists none.
+    private static bool? HasCapability(JsonElement show, string name) =>
         show.ValueKind == JsonValueKind.Object && show.TryGetProperty("capabilities", out JsonElement capabilities) && capabilities.ValueKind == JsonValueKind.Array
-            ? capabilities.EnumerateArray().Any(capability => capability.ValueKind == JsonValueKind.String && capability.GetString() == "vision")
+            ? capabilities.EnumerateArray().Any(capability => capability.ValueKind == JsonValueKind.String && capability.GetString() == name)
             : null;
 }

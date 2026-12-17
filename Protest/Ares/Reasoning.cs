@@ -122,6 +122,11 @@ internal static partial class Core {
             return options.Length == 1 && options[0] == "false" ? [] : options;
         }
 
+        //https://docs.ollama.com/capabilities/thinking
+        if (type == "ollama" && HasCapability(root, "thinking") == true) {
+            return ["false", "true"];
+        }
+
         return [];
     }
 
