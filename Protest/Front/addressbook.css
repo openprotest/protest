@@ -47,14 +47,41 @@
 	border: 0;
 	border-radius: 2px;
 	margin-top: 10px !important;
-	padding: 4px 8px;
-	width: 400px;
+	padding: 4px 36px !important;
+	width: 416px;
+	box-sizing: border-box;
 	transition: .2s;
 
 	background-image: url(/mono/search.svg);
 	background-repeat: no-repeat;
 	background-size: 28px 28px;
 	background-position: -32px 4px !important;
+}
+
+.address-book-search-clear {
+	position: absolute;
+	left: calc(50% + 176px);
+	top: 14px;
+	width: 28px;
+	height: 28px;
+	border-radius: 4px;
+	background-image: url(/mono/delete.svg);
+	background-size: 16px 16px;
+	background-position: center;
+	background-repeat: no-repeat;
+	backdrop-filter: none !important;
+	transition: .2s;
+}
+.address-book-search-clear:hover {
+	background-color: var(--clr-select);
+}
+.address-book-search-clear:active {
+	background-color: color-mix(in hsl shorter hue, var(--clr-accent) 85%, #000);
+}
+
+.address-book-search-box:placeholder-shown + .address-book-search-clear {
+	visibility: hidden;
+	opacity: 0;
 }
 
 .address-book-frequent {
@@ -132,8 +159,6 @@
 	box-sizing: border-box;
 	color: var(--clr-dark);
 	background-color: rgba(255,255,255,.5);
-
-	transition: opacity .15s;
 }
 
 .address-book-list > div:hover {
@@ -246,10 +271,15 @@
 
 .address-book-preview {
 	position: absolute;
+	left: calc(50% - 250px);
+	top: calc(50% - 160px);
+	width: 500px;
+	height: 320px;
 	color: var(--clr-dark);
 	font-size: large;
 	box-shadow: rgba(0,0,0,.8) 2px 2px 8px;
-	border-radius: 8px;
+	border-radius: 8px 20px 8px 8px;
+	corner-shape: round scoop round round;
 	padding: 8px;
 	box-sizing: border-box;
 	overflow-y: auto;
@@ -258,6 +288,15 @@
 	-webkit-user-select: text; user-select: text;
 
 	backdrop-filter: blur(8px);
+}
+
+.address-book-preview::-webkit-scrollbar {
+	display: none;
+}
+@-moz-document url-prefix() {
+	.address-book-preview {
+		scrollbar-width: none;
+	}
 }
 
 .address-book-preview > div:first-child {
@@ -343,29 +382,149 @@
 
 .address-book-close-button {
 	position: absolute;
-	left: calc(50% + 232px);
-	top: calc(50% - 180px);
-	width: 36px;
-	height: 36px;
-	border-radius: 20px;
+	left: calc(50% + 234px);
+	top: calc(50% - 176px);
+	width: 32px;
+	height: 32px;
+	border-radius: 16px;
+	box-shadow: rgba(64,64,64,.6) 0 0 1px 2px inset;
 	background-color: var(--clr-accent);
 	background-image: url(/controls/close.svg);
-	background-size: 32px 32px;
+	background-size: 26px 26px;
 	background-position: center;
 	background-repeat: no-repeat;
 	transition: .15s;
-	animation: delayed-fade-in .3s ease-in 0s 1;
 }
 .address-book-close-button:hover {
-	transform: scale(115%);
+	filter: brightness(115%)
 }
 .address-book-close-button:active {
-	transform: scale(95%);
+	filter: brightness(105%);
+}
+
+.address-book-list .title-text,
+.address-book-preview .title-text {
+	display: inline-block;
+	max-width: 100%;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	vertical-align: top;
+}
+
+.address-book-list > div > div:not(.title),
+.address-book-list .title-text,
+.address-book-preview > :not(.title),
+.address-book-preview .title-text {
+	view-transition-class: address-book-attribute;
+}
+
+.address-book-moving > .address-book-close-button {
+	view-transition-name: address-book-close;
+}
+
+:root.address-book-transition {
+	view-transition-name: none;
+}
+:root.address-book-transition::view-transition {
+	clip-path: var(--address-book-clip);
+}
+:root.address-book-closing::view-transition-group(*) {
+	animation-duration: .2s;
+}
+
+/*The close button follows the corner of the card*/
+:root.address-book-opening::view-transition-group(address-book-close) {
+	animation-name: address-book-corner-opening;
+}
+:root.address-book-closing::view-transition-group(address-book-close) {
+	animation-name: address-book-corner-closing;
+}
+
+/*The panel, and the line under the title, stretch*/
+::view-transition-old(address-book-contact),
+::view-transition-new(address-book-contact),
+::view-transition-old(address-book-title),
+::view-transition-new(address-book-title) {
+	height: 100%;
+}
+
+/*The preview shows icons and text 1.2 times larger than the card. Both are scaled around the icon, to overlap all the way*/
+::view-transition-group(.address-book-attribute) {
+	--address-book-card-icon: 2px;
+	--address-book-preview-icon: 8px;
+	overflow: clip;
+}
+::view-transition-group(address-book-title-text) {
+	--address-book-card-icon: 0px;
+	--address-book-preview-icon: 0px;
+	overflow-clip-margin: 8px;
+}
+::view-transition-old(.address-book-attribute),
+::view-transition-new(.address-book-attribute) {
+	top: 50%;
+	width: auto;
+	height: auto;
+	translate: 0 -50%;
+	mix-blend-mode: plus-lighter;
+}
+::view-transition-old(.address-book-attribute) {
+	animation-name: address-book-attribute-old;
+}
+::view-transition-new(.address-book-attribute) {
+	animation-name: address-book-attribute-new;
+}
+:root.address-book-opening::view-transition-old(.address-book-attribute),
+:root.address-book-closing::view-transition-new(.address-book-attribute) {
+	--address-book-scaled: translateX(calc(var(--address-book-preview-icon) - var(--address-book-card-icon))) scale(1.2);
+	transform-origin: var(--address-book-card-icon) 50%;
+}
+:root.address-book-opening::view-transition-new(.address-book-attribute),
+:root.address-book-closing::view-transition-old(.address-book-attribute) {
+	--address-book-scaled: translateX(calc(var(--address-book-card-icon) - var(--address-book-preview-icon))) scale(calc(1 / 1.2));
+	transform-origin: var(--address-book-preview-icon) 50%;
+}
+
+/*The QR codes turn back to the front while they return to the card*/
+:root.address-book-flipped::view-transition-old(address-book-contact),
+:root.address-book-flipped::view-transition-new(address-book-contact) {
+	backface-visibility: hidden;
+	animation: address-book-flip .2s both;
+}
+:root.address-book-flipped::view-transition-old(address-book-contact) {
+	--address-book-flip-to: 180deg;
+}
+:root.address-book-flipped::view-transition-new(address-book-contact) {
+	--address-book-flip-from: -180deg;
+}
+
+@keyframes address-book-corner-opening {
+	0%   { translate: var(--address-book-corner) }
+}
+
+@keyframes address-book-corner-closing {
+	100% { translate: var(--address-book-corner) }
+}
+
+@keyframes address-book-attribute-old {
+	100% { transform: var(--address-book-scaled); opacity: 0 }
+}
+
+@keyframes address-book-attribute-new {
+	0%   { transform: var(--address-book-scaled); opacity: 0 }
+}
+
+@keyframes address-book-flip {
+	0%   { transform: perspective(1000px) rotateY(var(--address-book-flip-from, 0deg)) }
+	100% { transform: perspective(1000px) rotateY(var(--address-book-flip-to, 0deg)) }
 }
 
 @container address-book-search-container (max-width: 680px) {
 	.address-book-search-box {
-		width: calc(100% - 40px);
+		width: calc(100% - 24px);
+	}
+	.address-book-search-clear {
+		left: auto;
+		right: 16px;
 	}
 	.address-book-button {
 		visibility: hidden;

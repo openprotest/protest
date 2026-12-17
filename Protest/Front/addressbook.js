@@ -1,5 +1,8 @@
 "use strict";
 class AddressBook extends Window {
+	static ATTRIBUTES = ["title", "title-text", "name", "department", "email", "telephone", "mobile"];
+	static cancelTransition = null;
+
 	constructor(args) {
 		super();
 
@@ -39,6 +42,10 @@ class AddressBook extends Window {
 		this.searchBox.placeholder = "Search...";
 		this.searchBox.className = "address-book-search-box";
 
+		this.clearButton = document.createElement("div");
+		this.clearButton.className = "address-book-search-clear";
+		this.clearButton.onclick = ()=> this.ClearSearch();
+
 		this.frequentWords = document.createElement("div");
 		this.frequentWords.className = "address-book-frequent";
 
@@ -64,7 +71,7 @@ class AddressBook extends Window {
 			this.viewButton.appendChild(item);
 		}
 
-		this.searchBar.append(this.searchBox, this.frequentWords, this.viewButton, this.downloadButton);
+		this.searchBar.append(this.searchBox, this.clearButton, this.frequentWords, this.viewButton, this.downloadButton);
 
 		this.searchBox.value = this.args.search;
 
@@ -80,8 +87,7 @@ class AddressBook extends Window {
 
 		this.searchBox.onkeydown = event=> {
 			if (event.key === "Escape") {
-				this.searchBox.value = "";
-				this.searchBox.oninput();
+				this.ClearSearch();
 			}
 		};
 	}
@@ -134,6 +140,13 @@ class AddressBook extends Window {
 		this.args.search = this.searchBox.value;
 	}
 
+	ClearSearch() {
+		this.searchBox.value = "";
+		this.args.search = "";
+		this.RefreshList();
+		this.searchBox.focus();
+	}
+
 	Contact_onclick(element, index) {
 		const dim = document.createElement("div");
 		dim.className = "win-dim";
@@ -153,37 +166,16 @@ class AddressBook extends Window {
 			this.win.appendChild(dim);
 		}
 
-		if (this.args.view === "card")
-			element.style.opacity = "0";
-
 		const preview = document.createElement("div");
 		const backDiv = document.createElement("div");
 
 		preview.className = "address-book-preview";
-		if (this.args.view === "card") {
-			preview.style.width = `${element.clientWidth*2}px`;
-			preview.style.height = `${element.clientHeight*2}px`;
-			preview.style.left = `${element.offsetLeft - element.clientWidth/2}px`;
-			preview.style.top = `${element.offsetTop - this.content.scrollTop - element.clientHeight/2}px`;
-			preview.style.transform = "scale(50%)";
-		}
-		else {
-			preview.style.width = "500px";
-			preview.style.height = "320px";
-			preview.style.left = "calc(50% - 250px)";
-			preview.style.top = `${element.offsetTop - this.content.scrollTop - 160}px`;
-			preview.style.transform = "scaleY(5%)";
-		}
-
-		dim.appendChild(preview);
 
 		const closeButton = document.createElement("div");
 		closeButton.className = "address-book-close-button";
-		dim.appendChild(closeButton);
 
 		const title = document.createElement("div");
 		title.className = "title";
-		title.textContent = this.contacts[index].title ?? "--";
 		title.style.fontWeight = "600";
 		title.style.textAlign = "center";
 		title.style.textTransform = "uppercase";
@@ -191,6 +183,11 @@ class AddressBook extends Window {
 		title.style.borderBottomWidth = "2px";
 		title.style.borderBottomStyle = "solid";
 		preview.appendChild(title);
+
+		const titleText = document.createElement("span");
+		titleText.textContent = this.contacts[index].title ?? "--";
+		titleText.className = "title-text";
+		title.appendChild(titleText);
 
 		if (this.contacts[index].name) {
 			const label = document.createElement("div");
@@ -288,10 +285,6 @@ class AddressBook extends Window {
 				}
 
 				backDiv.className = "address-book-preview";
-				backDiv.style.width           = preview.style.width;
-				backDiv.style.height          = preview.style.height;
-				backDiv.style.left            = preview.style.left;
-				backDiv.style.top             = preview.style.top;
 				backDiv.style.transform       = "perspective(1000px) rotateY(180deg)";
 				backDiv.style.scrollSnapType  = "y mandatory";
 				backDiv.style.scrollSnapAlign = "bottom";
@@ -350,54 +343,30 @@ class AddressBook extends Window {
 			};
 		}
 
-		setTimeout(()=>{
-			preview.style.transition = ".25s";
-			preview.style.width = "500px";
-			preview.style.height = "320px";
-			preview.style.left = `calc(50% - 250px)`;
-			preview.style.top = `calc(50% - 160px)`;
-			preview.style.transform = "scale(100%)";
-		}, 0);
+		const Close = ()=> {
+			dim.onclick = null;
 
-		dim.onclick = ()=> {
-			dim.onclick = ()=>{};
-
-			dim.style.background = "rgba(0,0,0,0)";
-			dim.style.transition = ".2s";
-
-			preview.style.transition = backDiv.style.transition = ".2s";
-			closeButton.style.opacity = "0";
-
-			const qrButton = preview.querySelector(".qr-icon");
-			if (qrButton) {
-				qrButton.style.transition = ".2s";
-				qrButton.style.opacity = "0";
+			const isFlipped = backDiv.isConnected;
+			if (isFlipped) {
+				preview.remove();
 			}
 
-			if (this.args.view === "card") {
-				preview.style.width     = backDiv.style.width     = `${element.clientWidth*2}px`;
-				preview.style.height    = backDiv.style.height    = `${element.clientHeight*2}px`;
-				preview.style.left      = backDiv.style.left      = `${element.offsetLeft - element.clientWidth/2}px`;
-				preview.style.top       = backDiv.style.top       = `${element.offsetTop - this.content.scrollTop - element.clientHeight/2}px`;
-				preview.style.transform = "scale(50%)";
-				backDiv.style.transform = "scale(50%) rotateY(180deg)";
-			}
-			else {
-				preview.style.transform = "scaleY(5%)";
-				backDiv.style.transform = "scaleY(5%)  rotateY(180deg)";
-				preview.style.opacity   = backDiv.style.opacity   = ".2";
-			}
-
-			setTimeout(()=>{
-				preview.style.opacity = "0";
-				backDiv.style.opacity = "0";
-				element.style.opacity = "1";
-			}, 100);
-
-			setTimeout(()=>{
-				dim.parentElement.removeChild(dim);
-			}, 200);
+			this.Transition(dim, element, isFlipped ? backDiv : preview, false, ()=> {
+				dim.textContent = "";
+				dim.style.opacity = "0";
+				element.style.visibility = "";
+			}).then(()=> dim.remove());
 		};
+
+		preview.style.visibility = "hidden";
+		dim.appendChild(preview);
+
+		this.Transition(dim, element, preview, true, ()=> {
+			element.style.visibility = "hidden";
+			preview.style.visibility = "";
+			dim.appendChild(closeButton);
+			dim.onclick = Close;
+		});
 
 		dim.onmouseup = dim.onmousedown = event=> {
 			event.stopPropagation();
@@ -406,6 +375,98 @@ class AddressBook extends Window {
 
 		preview.onclick = event=> event.stopPropagation();
 		backDiv.onclick = event=> event.stopPropagation();
+	}
+
+	//Moves each attribute between the card and the preview, paired by class name. The rest of the page stays live under the transition.
+	Transition(dim, card, preview, isOpening, Update) {
+		AddressBook.cancelTransition?.();
+
+		const viewDocument = dim.ownerDocument;
+		const view = viewDocument.defaultView;
+		if (typeof viewDocument.startViewTransition !== "function" ||
+			localStorage.getItem("animations") === "false" ||
+			view.matchMedia("(prefers-reduced-motion: reduce)").matches) {
+			Update();
+			return Promise.resolve();
+		}
+
+		//An attribute that is hidden, or scrolled out of the preview, stays a part of its panel.
+		const FindVisible = (contact, attribute)=> {
+			const element = contact.querySelector(`.${attribute}`);
+			const rect = element?.getBoundingClientRect();
+			const panel = contact.getBoundingClientRect();
+			return rect?.height > 0 && rect.top >= panel.top && rect.bottom <= panel.bottom ? element : null;
+		};
+
+		const pairs = [{name:"contact", card, preview}];
+		for (const name of AddressBook.ATTRIBUTES) {
+			const pair = {name, card:FindVisible(card, name), preview:FindVisible(preview, name)};
+			if (pair.card && pair.preview) {
+				pairs.push(pair);
+			}
+		}
+
+		const SetNames = side=> {
+			for (const pair of pairs) {
+				pair.card.style.viewTransitionName = side === "card" ? `address-book-${pair.name}` : "";
+				pair.preview.style.viewTransitionName = side === "preview" ? `address-book-${pair.name}` : "";
+			}
+		};
+
+		const root = viewDocument.documentElement;
+		const bounds = dim.getBoundingClientRect();
+		const classes = ["address-book-transition", isOpening ? "address-book-opening" : "address-book-closing"];
+		if (preview.querySelector(".address-book-qrcode")) {
+			classes.push("address-book-flipped");
+		}
+		root.style.setProperty("--address-book-clip", `inset(${bounds.top}px ${view.innerWidth - bounds.right}px ${view.innerHeight - bounds.bottom}px ${bounds.left}px)`);
+		if (card.isConnected) {
+			const cardBounds = card.getBoundingClientRect();
+			const previewBounds = preview.getBoundingClientRect();
+			root.style.setProperty("--address-book-corner", `${cardBounds.right - previewBounds.right}px ${cardBounds.top - previewBounds.top}px`);
+		}
+		root.classList.add(...classes);
+		dim.classList.add("address-book-moving");
+		SetNames(isOpening ? "card" : "preview");
+
+		const transition = viewDocument.startViewTransition(()=> {
+			Update();
+			if (AddressBook.cancelTransition === Cancel) {
+				SetNames(isOpening ? "preview" : "card");
+			}
+		});
+
+		const Finish = ()=> {
+			if (AddressBook.cancelTransition !== Cancel) return;
+			AddressBook.cancelTransition = null;
+			root.classList.remove(...classes);
+			root.style.removeProperty("--address-book-clip");
+			root.style.removeProperty("--address-book-corner");
+			dim.classList.remove("address-book-moving");
+			SetNames(null);
+		};
+		const Cancel = ()=> {
+			Finish();
+			transition.skipTransition();
+		};
+		AddressBook.cancelTransition = Cancel;
+
+		transition.ready.catch(()=> {}); // The browser may skip the animation.
+		return transition.finished.then(Finish, Finish);
+	}
+
+	PopOut() { //overrides
+		//an open preview does not move along with the window, so its card has to show again
+		const ShowCards = ()=> {
+			for (const card of this.list.children) {
+				card.style.visibility = "";
+			}
+		};
+
+		ShowCards();
+		const popInButton = super.PopOut();
+		popInButton.addEventListener("click", ShowCards);
+		return popInButton;
 	}
 
 	RefreshList() {
@@ -450,9 +511,13 @@ class AddressBook extends Window {
 			const contact = document.createElement("div");
 
 			const title = document.createElement("div");
-			title.textContent = this.contacts[i].title ?? "--";
 			title.className = "title";
 			contact.appendChild(title);
+
+			const titleText = document.createElement("span");
+			titleText.textContent = this.contacts[i].title ?? "--";
+			titleText.className = "title-text";
+			title.appendChild(titleText);
 
 			if (this.contacts[i].name) {
 				const label = document.createElement("div");
