@@ -360,6 +360,7 @@ internal static partial class Core {
                 -2 => "certificate expired",
                 -3 => "certificate expires within 7 days",
                 -4 => "certificate not valid yet",
+                -5 => "certificate not trusted",
                 _  => "unreachable"
             },
             _ => "down"

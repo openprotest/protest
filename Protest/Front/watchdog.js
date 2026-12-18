@@ -1415,6 +1415,9 @@ class Watchdog extends Window {
 		else if (status === -4) {
 			return "not valid";
 		}
+		else if (status === -5) {
+			return "untrusted";
+		}
 		else if (status >= 0) {
 			switch (watcher.type) {
 			case "ICMP" : return `${status}ms`;
@@ -1438,6 +1441,9 @@ class Watchdog extends Window {
 		}
 		else if (status === -4) { //tls not yet valid
 			return "light-dark(hsl(from rgb(0,162,232) h s calc(l / 1.2)), rgb(0,162,232))";
+		}
+		else if (status === -5) { //tls not trusted
+			return "light-dark(hsl(from rgb(168,96,232) h s calc(l / 1.2)), rgb(168,96,232))";
 		}
 		else if (status >=0) { //alive
 			return `light-dark(${UI.PingColor(status, 35)}, ${UI.PingColor(status)})`;

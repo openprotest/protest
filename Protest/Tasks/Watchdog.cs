@@ -57,6 +57,8 @@ internal static class Watchdog {
 
         public long lastCheck;
         public short lastStatus = short.MinValue;
+        public short baseline = short.MinValue;
+        public int checking;
 
         public Lock mutex;
     }
@@ -142,8 +144,6 @@ internal static class Watchdog {
     }
 
     private static void WatchLoop() {
-        int nextSleep = FIVE_MINUTE_IN_MILLI;
-
         //align time to the next 5-min interval
         long gap = (FIVE_MINUTE_IN_TICKS - DateTime.UtcNow.Ticks % FIVE_MINUTE_IN_TICKS) / 10_000;
         task?.status = TaskWrapper.TaskStatus.Idle;
@@ -153,6 +153,7 @@ internal static class Watchdog {
             task?.status = TaskWrapper.TaskStatus.Running;
 
             long loopStartTimeStamp = DateTime.UtcNow.Ticks;
+            int nextSleep = FIVE_MINUTE_IN_MILLI;
 
             SmtpProfiles.Profile[] smtpProfiles = SmtpProfiles.Load();
 
@@ -161,7 +162,23 @@ internal static class Watchdog {
 
                 long ticksElapsed = DateTime.UtcNow.Ticks - watcher.lastCheck;
                 if (watcher.interval * TimeSpan.TicksPerMinute - ticksElapsed < 10_000_000) { // < 1s
-                    _ = Task.Run(async () => await Watch(watcher, smtpProfiles));
+                    //a check that is still queued or running must not be dispatched again
+                    if (Interlocked.CompareExchange(ref watcher.checking, 1, 0) != 0) {
+                        continue;
+                    }
+
+                    watcher.lastCheck = DateTime.UtcNow.Ticks;
+                    _ = Task.Run(async () => {
+                        try {
+                            await Watch(watcher, smtpProfiles);
+                        }
+                        catch (Exception ex) {
+                            Logger.Error(ex);
+                        }
+                        finally {
+                            Interlocked.Exchange(ref watcher.checking, 0);
+                        }
+                    });
                 }
                 else {
                     int millisRemain = (int)((watcher.interval * TimeSpan.TicksPerMinute - ticksElapsed) / 10_000);
@@ -186,21 +203,28 @@ internal static class Watchdog {
     }
 
     private static async Task Watch(Watcher watcher, SmtpProfiles.Profile[] smtpProfiles) {
-        watcher.lastCheck = DateTime.UtcNow.Ticks;
-
         short status = watcher.type switch {
             WatcherType.icmp        => CheckIcmp(watcher),
             WatcherType.tcp         => CheckTcp(watcher),
             WatcherType.dns         => CheckDns(watcher),
             WatcherType.http        => await CheckHttp(watcher),
             WatcherType.httpKeyword => await CheckHttpKeyword(watcher),
-            WatcherType.tls         => CheckTls(watcher),
+            WatcherType.tls         => await CheckTls(watcher),
             _ => -9
         };
 
         WriteResult(watcher, status);
+        watcher.lastStatus = status;
 
-        if (watcher.lastStatus != status && watcher.lastStatus != short.MinValue) {
+        //an unreachable host tells nothing about its certificate
+        if (watcher.type == WatcherType.tls && status == -1) {
+            return;
+        }
+
+        short previous = watcher.baseline;
+        watcher.baseline = status;
+
+        if (previous != status && previous != short.MinValue) {
             Notification[] gist = notifications.Where(n => n.watchers.Any(w => w.Equals(watcher.file))).ToArray();
             for (int i = 0; i < gist.Length; i++) {
                 SmtpProfiles.Profile profile;
@@ -213,16 +237,14 @@ internal static class Watchdog {
 
                 if (profile is null) continue;
 
-                if (watcher.lastStatus < 0 && status >= 0 && (gist[i].notify == NotifyWhen.rise || gist[i].notify == NotifyWhen.both)) { //rise
+                if (previous < 0 && status >= 0 && (gist[i].notify == NotifyWhen.rise || gist[i].notify == NotifyWhen.both)) { //rise
                     SendSmtpNotification(watcher, gist[i], profile, status);
                 }
-                else if (watcher.lastStatus >= 0 && status < 0 && (gist[i].notify == NotifyWhen.fall || gist[i].notify == NotifyWhen.both)) { //fall
+                else if (previous >= 0 && status < 0 && (gist[i].notify == NotifyWhen.fall || gist[i].notify == NotifyWhen.both)) { //fall
                     SendSmtpNotification(watcher, gist[i], profile, status);
                 }
             }
         }
-
-        watcher.lastStatus = status;
     }
 
     private static short CheckIcmp(Watcher watcher) {
@@ -379,7 +401,8 @@ internal static class Watchdog {
     // -2  = expired
     // -3  = expires within 7 days
     // -4  = not yet valid
-    public static short CheckTls(Watcher watcher) {
+    // -5  = not trusted, when errors are acknowledged
+    public static async Task<short> CheckTls(Watcher watcher) {
         if (String.IsNullOrWhiteSpace(watcher.target)) return -1;
 
         string target = watcher.target.Trim();
@@ -408,18 +431,20 @@ internal static class Watchdog {
 
         if (port < 1 || port > 65535) return -1;
 
-        return CheckTls(host, port, watcher.timeout, watcher.retries, watcher.ackerror);
+        return await CheckTls(host, port, watcher.timeout, watcher.retries, watcher.ackerror);
     }
 
-    private static short CheckTls(string host, int port, int timeout, int attempts, bool acknowledgeError) {
+    private static async Task<short> CheckTls(string host, int port, int timeout, int attempts, bool acknowledgeError) {
+        timeout = Math.Max(timeout, 2000);
+
         for (int i = 0; i < Math.Max(attempts, 1); i++) {
             SslPolicyErrors policyErrors = SslPolicyErrors.None;
             X509Certificate2 cert2 = null;
 
             try {
                 using TcpClient tcp = new TcpClient();
-
-                if (!tcp.ConnectAsync(host, port).Wait(Math.Max(timeout, 2000))) continue;
+                using CancellationTokenSource cts = new CancellationTokenSource(timeout);
+                await tcp.ConnectAsync(host, port, cts.Token);
 
                 using NetworkStream networkStream = tcp.GetStream();
                 using SslStream ssl = new SslStream(networkStream, false,
@@ -433,34 +458,36 @@ internal static class Watchdog {
                     }
                 );
 
-                using CancellationTokenSource cts = new CancellationTokenSource(Math.Max(timeout, 2000));
                 SslClientAuthenticationOptions sslOptions = new SslClientAuthenticationOptions {
                     TargetHost = host
                 };
-                ssl.AuthenticateAsClientAsync(sslOptions, cts.Token).GetAwaiter().GetResult();
+                cts.CancelAfter(timeout); //the handshake gets its own time once the host is reached
+                await ssl.AuthenticateAsClientAsync(sslOptions, cts.Token);
 
                 if (cert2 is null) continue;
 
+                //NotBefore and NotAfter are local times
                 long now = DateTime.UtcNow.Ticks;
+                long notAfter = cert2.NotAfter.ToUniversalTime().Ticks;
 
-                if (cert2.NotBefore.Ticks > now) {
+                if (cert2.NotBefore.ToUniversalTime().Ticks > now) {
                     cert2.Dispose();
                     return -4;
                 }
 
-                if (cert2.NotAfter.Ticks < now) {
+                if (notAfter < now) {
                     cert2.Dispose();
                     return -2;
                 }
 
-                if (cert2.NotAfter.Ticks < now + WEEK_IN_TICKS) {
+                if (notAfter < now + WEEK_IN_TICKS) {
                     cert2.Dispose();
                     return -3;
                 }
 
                 if (acknowledgeError && policyErrors != SslPolicyErrors.None) {
                     cert2.Dispose();
-                    continue;
+                    return -5;
                 }
 
                 return 0;
@@ -722,6 +749,7 @@ internal static class Watchdog {
         const string yellowDot = "&#128993;"; //🟡
         const string orangeDot = "&#128992;"; //🟠
         const string redDot    = "&#128308;"; //🔴
+        const string purpleDot = "&#128995;"; //🟣
 
         /*string dotEmoji = status switch {
              0 => "🟢",
@@ -743,6 +771,7 @@ internal static class Watchdog {
         case -2: body.Append(orangeDot); break; //expired
         case -3: body.Append(yellowDot); break; //expiration warning
         case -4: body.Append(blueDot);   break; //tls not yet valid
+        case -5: body.Append(purpleDot); break; //tls not trusted
         default: body.Append(greenDot);  break;
         }
 
@@ -755,10 +784,10 @@ internal static class Watchdog {
 
             WatcherType.tls => status switch {
                  0 => "Certificate is valid",
-                -1 => "Host is unreachable",
                 -2 => "Certificate expired",
                 -3 => "Expiration warning",
                 -4 => "Certificate is not yet valid",
+                -5 => "Certificate is not trusted",
                 _  => $"Unknown status: {status}",
             },
 
@@ -833,10 +862,10 @@ internal static class Watchdog {
         case WatcherType.tls:
             switch (status) {
             case  0: body.Append($"Certificate for <b>{watcher.target}</b> is now valid."); break;
-            case -1: body.Append($"Host for <b>{watcher.target}</b> is unreachable."); break;
             case -2: body.Append($"Certificate for <b>{watcher.target}</b> is expired."); break;
             case -3: body.Append($"Certificate for <b>{watcher.target}</b> is close to its expiration date."); break;
             case -4: body.Append($"Activation date of the certificate of <b>{watcher.target}</b> hasn't been reached."); break;
+            case -5: body.Append($"Certificate for <b>{watcher.target}</b> is not trusted."); break;
             default: body.Append($"Unknown status code: {status} for {watcher.target}."); break;
             }
             break;

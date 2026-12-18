@@ -30,7 +30,7 @@ class Certificates extends List {
 		if (this.args.sort === "date" || this.args.sort === "size") this.args.sort = "";
 		this.SetupColumns(columns);
 		this.columnsOptions.style.display = "none";
-		this.listBox.onDoubleClick = (entry, element)=> this.PasswordDialog(element.id);
+		this.listBox.onDoubleClick = (entry, element)=> this.OpenInfo(element.id);
 
 		this.SetupToolbar();
 		this.createButton = this.AddToolbarButton("Create certificate", "mono/add.svg?light");
@@ -154,12 +154,29 @@ class Certificates extends List {
 		return label;
 	}
 
+	async OpenInfo(name) {
+		try {
+			this.ShowInfo(await this.GetInfo(name, ""));
+		}
+		catch (ex) {
+			if (ex instanceof Error) {
+				this.ConfirmBox(ex, true, "mono/error.svg");
+			}
+			else {
+				this.PasswordDialog(name);
+			}
+		}
+	}
+
 	PasswordDialog(name) {
-		const dialog = this.DialogBox("108px");
+		const dialog = this.DialogBox("120px");
 		if (dialog === null) return;
 
-		dialog.innerBox.parentElement.style.maxWidth = "400px";
-		dialog.innerBox.style.textAlign = "center";
+		const {okButton, innerBox} = dialog;
+		const dialogBox = innerBox.parentElement;
+		dialogBox.style.maxWidth = "400px";
+		dialogBox.style.transition = ".2s";
+		innerBox.style.textAlign = "center";
 
 		const passwordLabel = document.createElement("div");
 		passwordLabel.textContent = "Password:";
@@ -173,30 +190,42 @@ class Certificates extends List {
 		passwordInput.style.marginTop = "20px";
 		passwordInput.style.width = "min(calc(100% - 8px), 200px)";
 
-		dialog.innerBox.append(passwordLabel, passwordInput);
+		const errorLabel = document.createElement("div");
+		errorLabel.className = "certificates-error";
+		errorLabel.style.marginTop = "8px";
+
+		innerBox.append(passwordLabel, passwordInput, errorLabel);
 
 		passwordInput.focus();
 
-		dialog.okButton.onclick = async ()=> {
-			dialog.cancelButton.onclick();
-			setTimeout(async()=>{
-				try {
-					await this.CertInto(name, passwordInput.value);
-				}
-				catch (ex) {
-					this.ConfirmBox(ex, true, "mono/error.svg");
-				}
-			}, WIN.ANIME_DURATION);
+		let isBusy = false;
+		okButton.onclick = async ()=> {
+			if (isBusy) return;
+			isBusy = true;
+
+			try {
+				const json = await this.GetInfo(name, passwordInput.value);
+				if (!innerBox.isConnected) return;
+
+				dialog.Close();
+				setTimeout(()=> this.ShowInfo(json), WIN.ANIME_DURATION);
+			}
+			catch (ex) {
+				errorLabel.textContent = ex;
+				dialogBox.style.maxHeight = `${dialogBox.offsetHeight + innerBox.scrollHeight - innerBox.clientHeight}px`;
+				passwordInput.select();
+				isBusy = false;
+			}
 		};
 
 		passwordInput.onkeydown = event=> {
 			if (event.key === "Enter") {
-				dialog.okButton.click();
+				okButton.click();
 			}
 		};
 	}
 
-	async CertInto(name, password) {
+	async GetInfo(name, password) {
 		const entry = this.link?.data[name];
 		const response = await fetch(`config/cert/info?name=${encodeURIComponent(name)}`, {
 			method: "POST",
@@ -215,10 +244,17 @@ class Certificates extends List {
 			this.RefreshList();
 		}
 
+		return json;
+	}
+
+	ShowInfo(json) {
+		const status = this.GetValidityStatus(json.issuedAt, json.expiresAt);
+
 		const dialog = this.DialogBox("80%");
 		if (dialog === null) return;
 
 		const {okButton, cancelButton, innerBox} = dialog;
+		okButton.value = "Close";
 		cancelButton.style.display = "none";
 
 		innerBox.style.padding = "20px 20px 0 20px";

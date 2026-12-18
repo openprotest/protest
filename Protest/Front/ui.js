@@ -46,8 +46,9 @@ const UI = {
 			accentColor = [];
 		}
 
-		let accentSaturation = localStorage.getItem("accent_saturation") ?
-			localStorage.getItem("accent_saturation") : 100;
+		let accentSaturation = localStorage.getItem("accent_saturation")
+			? localStorage.getItem("accent_saturation")
+			: 100;
 
 		if (accentSaturation !== 100) {
 			UI.SetAccentColor(accentColor, accentSaturation / 100);
@@ -61,8 +62,9 @@ const UI = {
 
 		document.documentElement.style.colorScheme = localStorage.getItem("color_mode") ?? "light dark";
 
-		UI.regionalFormat = localStorage.getItem("regional_format") ?
-			localStorage.getItem("regional_format") : "sys";
+		UI.regionalFormat = localStorage.getItem("regional_format")
+			? localStorage.getItem("regional_format")
+			: "sys";
 
 		MENU.isAttached = localStorage.getItem("menu_attached") !== "false";
 		MENU.isAttached ? MENU.Attach() : MENU.Detach();
@@ -216,13 +218,11 @@ const UI = {
 			pingResult = 500;
 		}
 
-		let calculatedLightness =
-			pingResult > 260 && pingResult <= 400
+		let calculatedLightness = pingResult > 260 && pingResult <= 400
 			? lightness + (70 - Math.abs(pingResult - 330)) / 3
 			: lightness;
 
-		let calculatedSaturation =
-			pingResult > 260 && pingResult <= 400
+		let calculatedSaturation = pingResult > 260 && pingResult <= 400
 			? 66 + (70 - Math.abs(pingResult - 330)) / 2
 			: 66;
 
@@ -354,8 +354,8 @@ const UI = {
 		osc.frequency.value = 360;
 
 		gain.gain.setValueAtTime(0, ctx.currentTime);
-		gain.gain.linearRampToValueAtTime(0.4, ctx.currentTime + 0.01);
-		gain.gain.linearRampToValueAtTime(0, ctx.currentTime + 0.15);
+		gain.gain.linearRampToValueAtTime(.4, ctx.currentTime + .01);
+		gain.gain.linearRampToValueAtTime(0, ctx.currentTime + .15);
 
 		osc.connect(gain);
 		gain.connect(ctx.destination);
@@ -376,12 +376,12 @@ const UI = {
 
 		osc.type = "sine";
 		osc.frequency.setValueAtTime(523.25, now);
-		osc.frequency.setValueAtTime(659.25, now + 0.09);
+		osc.frequency.setValueAtTime(659.25, now + .09);
 
 		gain.gain.setValueAtTime(0, now);
-		gain.gain.linearRampToValueAtTime(0.35, now + 0.008);
-		gain.gain.setValueAtTime(0.35, now + 0.07);
-		gain.gain.linearRampToValueAtTime(0, now + 0.18);
+		gain.gain.linearRampToValueAtTime(.35, now + .008);
+		gain.gain.setValueAtTime(.35, now + .07);
+		gain.gain.linearRampToValueAtTime(0, now + .18);
 
 		osc.connect(gain);
 		gain.connect(ctx.destination);
@@ -389,7 +389,7 @@ const UI = {
 		osc.onended = ()=> onComplete?.();
 
 		osc.start(now);
-		osc.stop(now + 0.18);
+		osc.stop(now + .18);
 	}
 };
 
@@ -1218,7 +1218,7 @@ const MENU = {
 		let left;
 		if (MENU.isAttached) {
 			left = UI.taskbarPosition === "right" ? 91 : 0;
-			attachedmenubutton.style.animation = MENU.isOpen ? "half-rotate-cw 0.4s" : "half-rotate-ccw 0.4s";
+			attachedmenubutton.style.animation = MENU.isOpen ? "half-rotate-cw .4s" : "half-rotate-ccw .4s";
 		}
 		else {
 			left = menubutton.style.left ? parseInt(menubutton.style.left) : 0;
@@ -1739,7 +1739,6 @@ for (let i=0; i<filters.length; i++) {
 			.then(response=> { if (response.status === 200) location.reload(); });
 	}
 
-	//update clock
 	const now = new Date();
 	const m = now.getMinutes();
 	const h = (now.getHours() % 12) + m / 60;
@@ -1749,9 +1748,9 @@ for (let i=0; i<filters.length; i++) {
 
 	const regionalFormat = localStorage.getItem("regional_format") ? localStorage.getItem("regional_format") : "sys";
 
-	date_month.textContent = now.toLocaleDateString(regionalFormat, { month: "short" }).toUpperCase();
+	date_month.textContent = now.toLocaleDateString(regionalFormat, {month:"short"}).toUpperCase();
 	date_date.textContent = now.getDate();
-	date_day.textContent = now.toLocaleDateString(regionalFormat, { weekday: "long" });
+	date_day.textContent = now.toLocaleDateString(regionalFormat, {weekday:"long"});
 
 	setTimeout(()=> minuteLoop(), 60000);
 })();

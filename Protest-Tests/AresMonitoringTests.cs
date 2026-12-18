@@ -267,6 +267,7 @@ public class AresMonitoringTests {
                 Assert.That(Ares.WatcherStatus(Watchdog.WatcherType.http, -503), Is.EqualTo("down, HTTP 503"));
                 Assert.That(Ares.WatcherStatus(Watchdog.WatcherType.http, 0), Is.EqualTo("up"));
                 Assert.That(Ares.WatcherStatus(Watchdog.WatcherType.tls, -3), Is.EqualTo("certificate expires within 7 days"));
+                Assert.That(Ares.WatcherStatus(Watchdog.WatcherType.tls, -5), Is.EqualTo("certificate not trusted"));
                 Assert.That(Ares.WatcherStatus(Watchdog.WatcherType.icmp, -1), Is.EqualTo("down"));
                 Assert.That(Ares.WatcherStatus(Watchdog.WatcherType.dns, short.MinValue), Is.EqualTo("not checked yet"));
             });
