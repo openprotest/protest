@@ -205,7 +205,7 @@ internal static class Watchdog {
     private static async Task Watch(Watcher watcher, SmtpProfiles.Profile[] smtpProfiles) {
         short status = watcher.type switch {
             WatcherType.icmp        => CheckIcmp(watcher),
-            WatcherType.tcp         => CheckTcp(watcher),
+            WatcherType.tcp         => await CheckTcp(watcher),
             WatcherType.dns         => CheckDns(watcher),
             WatcherType.http        => await CheckHttp(watcher),
             WatcherType.httpKeyword => await CheckHttpKeyword(watcher),
@@ -225,6 +225,10 @@ internal static class Watchdog {
         watcher.baseline = status;
 
         if (previous != status && previous != short.MinValue) {
+            bool rise = previous < 0 && status >= 0;
+            //for a certificate, a move from one problem to another, like from expiring to expired, is a fall too
+            bool fall = status < 0 && (previous >= 0 || watcher.type == WatcherType.tls);
+
             Notification[] gist = notifications.Where(n => n.watchers.Any(w => w.Equals(watcher.file))).ToArray();
             for (int i = 0; i < gist.Length; i++) {
                 SmtpProfiles.Profile profile;
@@ -237,10 +241,10 @@ internal static class Watchdog {
 
                 if (profile is null) continue;
 
-                if (previous < 0 && status >= 0 && (gist[i].notify == NotifyWhen.rise || gist[i].notify == NotifyWhen.both)) { //rise
+                if (rise && (gist[i].notify == NotifyWhen.rise || gist[i].notify == NotifyWhen.both)) {
                     SendSmtpNotification(watcher, gist[i], profile, status);
                 }
-                else if (previous >= 0 && status < 0 && (gist[i].notify == NotifyWhen.fall || gist[i].notify == NotifyWhen.both)) { //fall
+                else if (fall && (gist[i].notify == NotifyWhen.fall || gist[i].notify == NotifyWhen.both)) {
                     SendSmtpNotification(watcher, gist[i], profile, status);
                 }
             }
@@ -266,15 +270,15 @@ internal static class Watchdog {
         return result;
     }
 
-    private static short CheckTcp(Watcher watcher) {
+    private static async Task<short> CheckTcp(Watcher watcher) {
         short result = -1;
         for (int i = 0; i < watcher.retries; i++) {
             try {
                 using TcpClient client = new TcpClient();
-                client.ReceiveTimeout = watcher.timeout;
+                using CancellationTokenSource cts = new CancellationTokenSource(watcher.timeout);
 
                 long before = DateTime.UtcNow.Ticks;
-                client.Connect(watcher.target, watcher.port);
+                await client.ConnectAsync(watcher.target, watcher.port, cts.Token);
                 long after = DateTime.UtcNow.Ticks;
 
                 if (!client.Connected) {
@@ -657,10 +661,6 @@ internal static class Watchdog {
                 File.Delete(path);
             }
 
-            if (task?.status == TaskWrapper.TaskStatus.Running) {
-                StopTask(origin);
-            }
-
             Logger.Action(origin, "Watchdog", $"Delete watcher: {watcher.name}");
         }
         catch (Exception ex) {
@@ -958,7 +958,7 @@ file sealed class WatcherJsonConverter : JsonConverter<Watchdog.Watcher> {
                     break;
 
                 case "retries":
-                    watcher.retries = reader.GetInt32();
+                    watcher.retries = Math.Max(reader.GetInt32(), 1);
                     break;
 
 
