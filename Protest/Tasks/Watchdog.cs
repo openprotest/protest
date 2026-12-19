@@ -99,6 +99,7 @@ internal static class Watchdog {
                 try {
                     string plain = File.ReadAllText(files[i].FullName);
                     Watcher watcher = JsonSerializer.Deserialize<Watcher>(plain, watcherSerializerOptions);
+                    watcher.baseline = LoadBaseline(watcher);
                     watchers.TryAdd(files[i].Name, watcher);
                 }
                 catch (Exception ex) {
@@ -213,41 +214,61 @@ internal static class Watchdog {
             _ => -9
         };
 
-        WriteResult(watcher, status);
-        watcher.lastStatus = status;
+        short previous;
+        lock (watcher.mutex) {
+            //an edit replaces the watcher and a delete removes it, while it is being checked
+            if (!watchers.TryGetValue(watcher.file, out Watcher current)) {
+                return;
+            }
 
-        //an unreachable host tells nothing about its certificate
-        if (watcher.type == WatcherType.tls && status == -1) {
+            watcher = current;
+            WriteResult(watcher, status);
+            watcher.lastStatus = status;
+
+            //an unreachable host tells nothing about its certificate
+            if (watcher.type == WatcherType.tls && status == -1) {
+                return;
+            }
+
+            previous = watcher.baseline;
+            watcher.baseline = status;
+        }
+
+        if (previous == status || previous == short.MinValue) {
             return;
         }
 
-        short previous = watcher.baseline;
-        watcher.baseline = status;
+        bool rise = previous < 0 && status >= 0;
+        //for a certificate, a move from one problem to another, like from expiring to expired, is a fall too
+        bool fall = status < 0 && (previous >= 0 || watcher.type == WatcherType.tls);
 
-        if (previous != status && previous != short.MinValue) {
-            bool rise = previous < 0 && status >= 0;
-            //for a certificate, a move from one problem to another, like from expiring to expired, is a fall too
-            bool fall = status < 0 && (previous >= 0 || watcher.type == WatcherType.tls);
+        if (!rise && !fall) {
+            return;
+        }
 
-            Notification[] gist = notifications.Where(n => n.watchers.Any(w => w.Equals(watcher.file))).ToArray();
-            for (int i = 0; i < gist.Length; i++) {
-                SmtpProfiles.Profile profile;
-                try {
-                    profile = smtpProfiles.First(o => o?.guid == gist[i]?.smtpProfile?.guid);
-                }
-                catch {
-                    continue;
-                }
+        //one email per recipient, even when more than one notification covers this watcher
+        HashSet<string> notified = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
-                if (profile is null) continue;
+        foreach (Notification notification in notifications) {
+            if (notification.watchers?.Contains(watcher.file) != true) continue;
 
-                if (rise && (gist[i].notify == NotifyWhen.rise || gist[i].notify == NotifyWhen.both)) {
-                    SendSmtpNotification(watcher, gist[i], profile, status);
-                }
-                else if (fall && (gist[i].notify == NotifyWhen.fall || gist[i].notify == NotifyWhen.both)) {
-                    SendSmtpNotification(watcher, gist[i], profile, status);
-                }
-            }
+            bool wanted = rise
+                ? notification.notify == NotifyWhen.rise || notification.notify == NotifyWhen.both
+                : notification.notify == NotifyWhen.fall || notification.notify == NotifyWhen.both;
+
+            if (!wanted) continue;
+
+            SmtpProfiles.Profile profile = smtpProfiles?.FirstOrDefault(o => o?.guid == notification.smtpProfile?.guid);
+            if (profile is null) continue;
+
+            string[] recipients = notification.recipients?
+                .Select(o => o?.Trim())
+                .Where(o => !String.IsNullOrEmpty(o) && notified.Add(o))
+                .ToArray() ?? [];
+
+            if (recipients.Length == 0) continue;
+
+            SendSmtpNotification(watcher, recipients, profile, status);
         }
     }
 
@@ -508,21 +529,46 @@ internal static class Watchdog {
         DateTime now = DateTime.UtcNow;
         string dir = Path.Join(Data.DIR_WATCHDOG, $"{watcher.file}_");
         string path = Path.Join(dir, now.ToString(Data.DATE_FORMAT_FILE));
-        lock (watcher.mutex) {
+        try {
+            if (!Directory.Exists(dir)) { Directory.CreateDirectory(dir); }
+            using FileStream stream = new FileStream(path, FileMode.Append);
+            using BinaryWriter writer = new BinaryWriter(stream, Encoding.UTF8, false);
+            writer.Write(((DateTimeOffset)now).ToUnixTimeMilliseconds()); //8 bytes
+            writer.Write(result); //2 bytes
+            stream.Close();
+            return true;
+        }
+        catch (Exception ex) {
+            Logger.Error(ex);
+            return false;
+        }
+    }
+
+    private static short LoadBaseline(Watcher watcher) {
+        if (!Data.IsValidFilename(watcher.file)) return short.MinValue;
+
+        DateTime today = DateTime.UtcNow.Date;
+        for (int day = 0; day < 7; day++) {
+            string path = Path.Join(Data.DIR_WATCHDOG, $"{watcher.file}_", today.AddDays(-day).ToString(Data.DATE_FORMAT_FILE));
+            if (!File.Exists(path)) continue;
+
+            byte[] bytes;
             try {
-                if (!Directory.Exists(dir)) { Directory.CreateDirectory(dir); }
-                using FileStream stream = new FileStream(path, FileMode.Append);
-                using BinaryWriter writer = new BinaryWriter(stream, Encoding.UTF8, false);
-                writer.Write(((DateTimeOffset)now).ToUnixTimeMilliseconds()); //8 bytes
-                writer.Write(result); //2 bytes
-                stream.Close();
-                return true;
+                bytes = File.ReadAllBytes(path);
             }
             catch (Exception ex) {
-                Logger.Error(ex);
-                return false;
+                Logger.Debug(ex);
+                continue;
+            }
+
+            for (int i = bytes.Length / 10 * 10 - 10; i >= 0; i -= 10) {
+                short status = BitConverter.ToInt16(bytes, i + 8);
+                if (watcher.type == WatcherType.tls && status == -1) continue;
+                return status;
             }
         }
+
+        return short.MinValue;
     }
 
     internal static Watcher[] Snapshot() => watchers.Values.ToArray();
@@ -621,7 +667,17 @@ internal static class Watchdog {
                 dirInfo.Create();
             }
 
-            watchers[file] = watcher;
+            if (watchers.TryGetValue(file, out Watcher existing)) {
+                //an edit keeps the last status, so a change across it is still notified, and only once
+                lock (existing.mutex) {
+                    watcher.mutex = existing.mutex;
+                    watcher.baseline = existing.baseline;
+                    watchers[file] = watcher;
+                }
+            }
+            else {
+                watchers[file] = watcher;
+            }
 
             if (exists) {
                 Logger.Action(origin, "Watchdog", $"Modify a watcher: {watcher.name}");
@@ -743,7 +799,7 @@ internal static class Watchdog {
         }
     }
 
-    public static void SendSmtpNotification(Watcher watcher, Notification notification, SmtpProfiles.Profile profile, short status) {
+    public static void SendSmtpNotification(Watcher watcher, string[] recipients, SmtpProfiles.Profile profile, short status) {
         const string greenDot  = "&#128994;"; //🟢
         const string blueDot   = "&#128309;"; //🔵
         const string yellowDot = "&#128993;"; //🟡
@@ -884,7 +940,7 @@ internal static class Watchdog {
 #endif
         {
             string subject = $"Watchdog notification - {target} - {DateTime.Now.ToString(Data.DATETIME_FORMAT_TIMEZONE)}";
-            SmtpProfiles.Send(profile, notification.recipients, subject, EmailTemplate.Render("Watchdog", 640, "center", body.ToString()));
+            SmtpProfiles.Send(profile, recipients, subject, EmailTemplate.Render("Watchdog", 640, "center", body.ToString()));
         }
 #if !DEBUG
         catch (Exception ex) { Logger.Error(ex); }
