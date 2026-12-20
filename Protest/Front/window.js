@@ -1348,6 +1348,20 @@ class Window {
 		};
 	}
 
+	//A certificate the gateway didn't trust, {fingerprint, nameMismatch, chainError}: what is wrong with it, and its SHA-256
+	//fingerprint for the user to check against the host's, in lines of eight pairs that no dialog splits. Empty with no certificate.
+	static DescribeCertificate(certificate) {
+		if (!certificate?.fingerprint) return "";
+
+		const problems = [];
+		if (certificate.nameMismatch) problems.push("The certificate name does not match the host.");
+		if (certificate.chainError)   problems.push("The certificate chain could not be verified.");
+		if (problems.length === 0)    problems.push("The certificate is not trusted.");
+
+		const lines = certificate.fingerprint.match(/.{2}/g).join(":").match(/.{1,24}/g).map(line=> line.replace(/:$/, ""));
+		return `${problems.join("\n")}\n\nSHA-256 fingerprint\n${lines.join("\n")}`;
+	}
+
 	//The vault's credentials, as options of a select.
 	static async ListCredentials(select) {
 		try {

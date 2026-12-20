@@ -570,7 +570,7 @@ class Rdp extends Window {
 			return;
 		}
 
-		const {okButton, cancelButton, innerBox} = dialog;
+		const {okButton, cancelButton, innerBox, FitHeight} = dialog;
 		const hasCertificate = Boolean(certificate.fingerprint);
 		const warning = hasCertificate ? "This RDP connection uses an unverified TLS certificate" : "This RDP connection has no TLS certificate";
 		okButton.value = "Connect anyway";
@@ -592,23 +592,16 @@ class Rdp extends Window {
 
 		const details = document.createElement("div");
 		details.style.whiteSpace = "pre-line";
+		details.style.userSelect = "text";
 		details.style.margin = "8px 0";
-		if (certificate.nameMismatch) details.textContent += "\nThe certificate name does not match the host.";
-		if (certificate.chainError) details.textContent += "\nThe certificate chain could not be verified.";
+		details.textContent = Window.DescribeCertificate(certificate);
 		innerBox.append(title, details);
-
-		if (hasCertificate) {
-			const fingerprint = document.createElement("div");
-			fingerprint.textContent = `SHA-256 fingerprint\n${certificate.fingerprint}`;
-			fingerprint.style.whiteSpace = "pre-line";
-			fingerprint.style.userSelect = "text";
-			innerBox.appendChild(fingerprint);
-		}
 
 		const instruction = document.createElement("div");
 		instruction.style.marginTop = "8px";
 		instruction.textContent = "Verify the host before sending credentials.";
 		innerBox.appendChild(instruction);
+		FitHeight();
 
 		const Finish = approve=> {
 			if (this.closeCertificatePrompt !== Dismiss) return;

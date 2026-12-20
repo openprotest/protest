@@ -565,13 +565,7 @@ class Vnc extends Window {
 			certificateRow.Show(offered !== null);
 			trustToggle.label.style.display = offered !== null ? "" : "none";
 			trustToggle.checkbox.checked = false;
-			if (offered === null) return;
-
-			const problems = [];
-			if (certificate.chainError) problems.push("is not from a trusted authority");
-			if (certificate.nameMismatch) problems.push("does not name the host");
-			const fingerprint = offered.match(/.{2}/g).join(":");
-			certificateBox.textContent = `The host's certificate ${problems.length ? problems.join(" and ") : "is not trusted"}.\nSHA-256 fingerprint\n${fingerprint}`;
+			certificateBox.textContent = Window.DescribeCertificate(certificate);
 		};
 
 		const ShowMessage = error=> {
