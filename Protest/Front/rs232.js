@@ -29,6 +29,17 @@ class Rs232 extends PtyHost {
 			Object.assign(this.serial, args.serial);
 		}
 
+		//a port of a console server, through the network
+		this.tcp = {
+			host: "",
+			port: "",
+			mode: "raw"
+		};
+
+		if (args && args.tcp) {
+			Object.assign(this.tcp, args.tcp);
+		}
+
 		this.ws = null;
 
 		//an A.R.E.S. session to take over, once: reconnecting asks for the settings
@@ -50,7 +61,7 @@ class Rs232 extends PtyHost {
 	}
 
 	ConnectDialog() { //overrides
-		const dialog = this.DialogBox("390px");
+		const dialog = this.DialogBox("465px");
 		if (dialog === null) return;
 
 		const {okButton, innerBox} = dialog;
@@ -58,7 +69,7 @@ class Rs232 extends PtyHost {
 		innerBox.parentElement.style.maxWidth = "400px";
 		dialog.okButton.value = "Connect";
 
-		const CreateSelect = (labelText, values, currentValue)=> {
+		const CreateRow = (labelText, input)=> {
 			const container = document.createElement("div");
 			container.style.padding = "4px";
 
@@ -67,8 +78,15 @@ class Rs232 extends PtyHost {
 			label.style.minWidth = "100px";
 			label.textContent = `${labelText}:`;
 
+			input.style.width = "calc(100% - 116px)";
+
+			container.append(label, input);
+			innerBox.append(container);
+			return input;
+		};
+
+		const CreateSelect = (labelText, values, currentValue)=> {
 			const select = document.createElement("select");
-			select.style.width = "calc(100% - 116px)";
 
 			for (const value of values) {
 				const option = document.createElement("option");
@@ -89,16 +107,23 @@ class Rs232 extends PtyHost {
 				select.appendChild(option);
 			}
 
-			container.append(label, select);
-			innerBox.append(container);
-			return select;
+			return CreateRow(labelText, select);
+		};
+
+		const CreateInput = (labelText, type, value, placeholder)=> {
+			const input = document.createElement("input");
+			input.type = type;
+			input.value = value ?? "";
+			input.placeholder = placeholder;
+			return CreateRow(labelText, input);
 		};
 
 		const connectionType = CreateSelect(
 			"Connection",
 			[
 				{value:"browser", text:"Web API (browser)"},
-				{value:"server",  text:"COM port (server)"}
+				{value:"server",  text:"COM port (server)"},
+				{value:"tcp",     text:"Network (TCP)"}
 			],
 			this.connectionType
 		);
@@ -109,40 +134,20 @@ class Rs232 extends PtyHost {
 		}
 
 		const comPort = CreateSelect("Port", [], null);
-		comPort.disabled = connectionType.value === "browser";
 
-		const UpdateOkState = ()=> {
-			okButton.disabled = connectionType.value === "server" && !comPort.value;
-		};
+		const host = CreateInput("Host", "text", this.tcp.host, "Console server");
+		const tcpPort = CreateInput("TCP port", "number", this.tcp.port, "e.g. 4001");
+		tcpPort.min = 1;
+		tcpPort.max = 65535;
 
-		const RefreshPorts = async ()=> {
-			comPort.textContent = "";
-
-			let ports = [];
-			try {
-				const response = await fetch("serial/ports");
-				ports = await response.json();
-			}
-			catch {}
-
-			if (ports.length === 0) {
-				const option = document.createElement("option");
-				option.value = "";
-				option.textContent = "No ports found";
-				comPort.appendChild(option);
-			}
-			else {
-				for (const p of ports) {
-					const option = document.createElement("option");
-					option.value = p;
-					option.textContent = p;
-					if (p === this.serial.port) option.selected = true;
-					comPort.appendChild(option);
-				}
-			}
-
-			UpdateOkState();
-		};
+		const mode = CreateSelect(
+			"Protocol",
+			[
+				{value:"raw",     text:"Raw TCP"},
+				{value:"rfc2217", text:"Telnet (RFC 2217)"}
+			],
+			this.tcp.mode
+		);
 
 		const baudRate = CreateSelect(
 			"Baud rate",
@@ -181,21 +186,94 @@ class Rs232 extends PtyHost {
 			this.serial.flowControl
 		);
 
-		connectionType.onchange = ()=> {
-			if (connectionType.value === "server") {
-				comPort.disabled = false;
-				RefreshPorts();
-			}
-			else {
-				comPort.disabled = true;
-				comPort.selectedIndex = -1;
-				UpdateOkState();
-			}
+		const UpdateOkState = ()=> {
+			const port = Number(tcpPort.value);
+			okButton.disabled =
+				connectionType.value === "server" && !comPort.value ||
+				connectionType.value === "tcp" && (host.value.trim().length === 0 || !Number.isInteger(port) || port < 1 || port > 65535);
 		};
 
+		//the dialog is as tall as the rows it shows, plus its buttons, and grows or shrinks as they change. Hidden, it keeps its height
+		const dialogBox = innerBox.parentElement;
+		const FitHeight = ()=> {
+			const buttons = innerBox.style.bottom;
+			innerBox.style.bottom = "auto";
+			const rows = innerBox.offsetHeight;
+			innerBox.style.bottom = buttons;
+
+			if (rows > 0) dialogBox.style.maxHeight = `${rows + Number.parseInt(buttons)}px`;
+		};
+
+		//the network's fields only for TCP, and the port's settings are the console server's own over raw TCP
+		const UpdateFields = ()=> {
+			const isTcp = connectionType.value === "tcp";
+			comPort.parentElement.style.display = isTcp ? "none" : "";
+			comPort.disabled = connectionType.value !== "server";
+
+			for (const input of [host, tcpPort, mode]) {
+				input.parentElement.style.display = isTcp ? "" : "none";
+			}
+
+			const serverSettings = isTcp && mode.value === "raw";
+			for (const select of [baudRate, dataBits, stopBits, parity, flowControl]) {
+				select.disabled = serverSettings;
+				select.title = serverSettings ? "Set on the console server" : "";
+			}
+
+			FitHeight();
+			UpdateOkState();
+		};
+
+		const RefreshPorts = async ()=> {
+			comPort.textContent = "";
+
+			let ports = [];
+			try {
+				const response = await fetch("serial/ports");
+				ports = await response.json();
+			}
+			catch {}
+
+			if (ports.length === 0) {
+				const option = document.createElement("option");
+				option.value = "";
+				option.textContent = "No ports found";
+				comPort.appendChild(option);
+			}
+			else {
+				for (const p of ports) {
+					const option = document.createElement("option");
+					option.value = p;
+					option.textContent = p;
+					if (p === this.serial.port) option.selected = true;
+					comPort.appendChild(option);
+				}
+			}
+
+			UpdateOkState();
+		};
+
+		connectionType.onchange = ()=> {
+			if (connectionType.value === "server") {
+				RefreshPorts();
+			}
+			else if (connectionType.value === "browser") {
+				comPort.selectedIndex = -1;
+			}
+			UpdateFields();
+		};
+
+		mode.onchange = UpdateFields;
 		comPort.onchange = UpdateOkState;
+		host.oninput = tcpPort.oninput = UpdateOkState;
+
+		host.onkeydown = tcpPort.onkeydown = event=> {
+			if (event.key === "Enter" && !okButton.disabled) okButton.click();
+		};
 
 		if (connectionType.value === "server") RefreshPorts();
+		UpdateFields();
+		dialogBox.style.transition = "transform .2s, max-height .2s"; //from its first height on, it grows and shrinks smoothly
 
 		okButton.onclick = async ()=> {
 			const settings = {
@@ -204,27 +282,49 @@ class Rs232 extends PtyHost {
 				stopBits: Number.parseInt(stopBits.value),
 				parity: parity.value,
 				flowControl: flowControl.value,
-				port: comPort.value
+				port: connectionType.value === "server" ? comPort.value : this.serial.port
 			};
 
 			this.connectionType = connectionType.value;
 			this.serial = settings;
 			this.args.connectionType = this.connectionType;
 			this.args.serial = {...settings};
+
+			if (this.connectionType === "tcp") {
+				this.tcp = {host:host.value.trim(), port:Number.parseInt(tcpPort.value), mode:mode.value};
+				this.args.tcp = {...this.tcp};
+			}
+
 			dialog.Close();
 			await this.Connect();
 		};
 
-		setTimeout(()=> connectionType.focus(), 200);
+		setTimeout(()=> (connectionType.value === "tcp" && host.value.length === 0 ? host : connectionType).focus(), 200);
 	}
 
 	async Connect() {
-		if (this.connectionType === "server") {
-			this.ConnectViaServer();
-		}
-		else {
+		if (this.connectionType === "browser") {
 			await this.ConnectViaBrowser();
 		}
+		else {
+			this.ConnectViaServer();
+		}
+	}
+
+	//What the server opens: a port of its own, or a console server's through the network
+	Handshake() {
+		if (this.connectionType !== "tcp") return this.serial;
+
+		const {baudRate, dataBits, stopBits, parity, flowControl} = this.serial;
+		return {baudRate, dataBits, stopBits, parity, flowControl, host:this.tcp.host, tcpPort:this.tcp.port, mode:this.tcp.mode};
+	}
+
+	//The connection's target, for A.R.E.S.: the port, or the console server's host and port
+	Target() {
+		if (this.connectionType !== "tcp") return this.serial.port;
+
+		const host = this.tcp.host.includes(":") ? `[${this.tcp.host}]` : this.tcp.host;
+		return `${host}:${this.tcp.port}`;
 	}
 
 	ConnectViaServer(attach = null) {
@@ -246,7 +346,7 @@ class Rs232 extends PtyHost {
 		catch {}
 
 		this.ws.onopen = ()=> {
-			this.ws.send(JSON.stringify(attach ? {attach} : this.serial));
+			this.ws.send(JSON.stringify(attach ? {attach} : this.Handshake()));
 		};
 
 		this.ws.onclose = ()=> {
@@ -260,7 +360,7 @@ class Rs232 extends PtyHost {
 			let json = JSON.parse(e.data);
 			if (json.connected) {
 				this.statusBox.style.display = "none";
-				this.AttachSession(this.ws, {tool:"serial_session", target:attach ? null : this.serial.port});
+				this.AttachSession(this.ws, {tool:"serial_session", target:attach ? null : this.Target()});
 				this.content.focus();
 				if (json.sessionRecording === true) this.ShowToast("This session is being recorded");
 			}
@@ -390,7 +490,7 @@ class Rs232 extends PtyHost {
 	}
 
 	async Disconnect() {
-		if (this.connectionType === "server") {
+		if (this.connectionType !== "browser") {
 			if (this.ws !== null) {
 				try {
 					this.ws.close();

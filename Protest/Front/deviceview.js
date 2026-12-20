@@ -794,6 +794,11 @@ class DeviceView extends View {
 			};
 		}
 
+		if (host && this.link.type?.v.toLowerCase() === "serial converter") { //a console server's serial ports, through the network
+			const serialButton = this.CreateSideButton("mono/serialconsole.svg", "Serial console");
+			serialButton.onclick = ()=> new Rs232({connectionType:"tcp", tcp:{host:host}});
+		}
+
 		if ("anydesk id" in this.link && this.link["anydesk id"].v.length > 0) { //anydesk
 			const actionButton = this.CreateSideButton("mono/anydesk.svg", "AnyDesk");
 			actionButton.onclick = ()=> {

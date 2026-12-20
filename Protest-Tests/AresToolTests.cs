@@ -715,6 +715,128 @@ public class AresToolTests {
         Assert.That(result, Does.Contain("\"error\""));
     }
 
+    [Test]
+    public async Task ConsoleServersNeedAPort() {
+        SignIn(Auth.PopulateAccessPath(["ares:write", "serial console:write"]));
+        string result = ToolResults((await ChatAsync(LOAD_TOOLS, ToolCall("serial_command", "{\"host\":\"127.0.0.1\",\"command\":\"show version\"}"), ANSWER))[^1]).Single();
+        Assert.That(result, Does.Contain("Give the console server's port"));
+    }
+
+    //A console server's raw TCP port with a device on it: the device echoes what is typed, and answers each line with its prompt.
+    private sealed class FakeConsoleServer : IDisposable {
+        private readonly TcpListener listener = new TcpListener(IPAddress.Loopback, 0);
+        public readonly List<byte> Received = new List<byte>();
+        public int Port => ((IPEndPoint)listener.LocalEndpoint).Port;
+
+        public FakeConsoleServer() {
+            listener.Start();
+            _ = Task.Run(async () => {
+                while (true) {
+                    TcpClient client;
+                    try { client = await listener.AcceptTcpClientAsync(); } catch { return; }
+                    _ = Task.Run(() => Serve(client));
+                }
+            });
+        }
+
+        private async Task Serve(TcpClient client) {
+            using (client) {
+                NetworkStream stream = client.GetStream();
+                byte[] buffer = new byte[1024];
+                StringBuilder line = new StringBuilder();
+
+                try {
+                    while (true) {
+                        int count = await stream.ReadAsync(buffer);
+                        if (count == 0) return;
+                        lock (Received) Received.AddRange(new ArraySegment<byte>(buffer, 0, count));
+
+                        for (int i = 0; i < count; i++) {
+                            if (buffer[i] == '\r') {
+                                await stream.WriteAsync(Encoding.ASCII.GetBytes($"\r\nreply to {line}\r\nswitch> "));
+                                line.Clear();
+                            }
+                            else {
+                                line.Append((char)buffer[i]);
+                                await stream.WriteAsync(new[] { buffer[i] });
+                            }
+                        }
+                    }
+                }
+                catch { }
+            }
+        }
+
+        public void Dispose() => listener.Stop();
+    }
+
+    //A console server's port, through the network, works like a port of the Pro-test server's own: what is typed reaches it as it is.
+    [Test]
+    public async Task SerialCommandsReachAConsoleServer() {
+        using FakeConsoleServer server = new FakeConsoleServer();
+        SignIn(Auth.PopulateAccessPath(["ares:write", "serial console:write"]));
+
+        string result = ToolResults((await ChatAsync(LOAD_TOOLS, ToolCall("serial_command", JsonSerializer.Serialize(new { host = $"127.0.0.1:{server.Port}", command = "show version", timeout = 3 })), ANSWER))[^1]).Single();
+        string received;
+        lock (server.Received) received = Encoding.ASCII.GetString(server.Received.ToArray());
+
+        Assert.Multiple(() => {
+            Assert.That(result, Does.Contain("reply to show version"));
+            Assert.That(received, Is.EqualTo("show version\r"));
+        });
+    }
+
+    //The RS-232 console window reaches a console server's port through its own route, as the user's session that A.R.E.S. can find.
+    [Test]
+    public async Task TheConsoleWindowReachesAConsoleServer() {
+        using FakeConsoleServer server = new FakeConsoleServer();
+        int appPort = FreePort();
+        Listener app = new Listener("127.0.0.1", (ushort)appPort, Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "../../../../Protest/Front")));
+        _ = app.StartAsync();
+        using ClientWebSocket window = new ClientWebSocket();
+
+        try {
+            SignIn(Auth.PopulateAccessPath(["ares:write", "serial console:write"]));
+            window.Options.SetRequestHeader("Cookie", $"{Auth.SESSION_COOKIE}={sessionId}");
+            window.Options.SetRequestHeader("Origin", $"http://127.0.0.1:{appPort}");
+            await window.ConnectAsync(new Uri($"ws://127.0.0.1:{appPort}/ws/serial"), CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(10));
+
+            string handshake = JsonSerializer.Serialize(new { host = "127.0.0.1", tcpPort = server.Port, mode = "raw", baudRate = 9600, dataBits = 8, stopBits = 1, parity = "none", flowControl = "none" });
+            await window.SendAsync(Encoding.UTF8.GetBytes(handshake), WebSocketMessageType.Text, true, CancellationToken.None);
+
+            StringBuilder shown = new StringBuilder();
+            byte[] buffer = new byte[8192];
+            async Task Until(Func<bool> done) {
+                using CancellationTokenSource timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+                while (!done()) {
+                    WebSocketReceiveResult result = await window.ReceiveAsync(buffer, timeout.Token);
+                    if (result.MessageType == WebSocketMessageType.Close) return;
+                    if (result.MessageType == WebSocketMessageType.Text) shown.Append(Encoding.UTF8.GetString(buffer, 0, result.Count));
+                }
+            }
+
+            await Until(() => shown.ToString().Contains("\"connected\":true"));
+            await window.SendAsync("show clock\r"u8.ToArray(), WebSocketMessageType.Text, true, CancellationToken.None);
+            await Until(() => shown.ToString().Contains("reply to show clock"));
+
+            RemoteSession.Session session = RemoteSession.List(sessionId, "serial").Single();
+            Assert.Multiple(() => {
+                Assert.That(session.Window, Is.True);
+                Assert.That(session.Target, Is.EqualTo($"serial over TCP 127.0.0.1:{server.Port} (raw)"));
+            });
+
+            await window.CloseAsync(WebSocketCloseStatus.NormalClosure, null, CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(10));
+            for (int i = 0; i < 50 && session.CurrentState != RemoteSession.State.Closed; i++) {
+                await Task.Delay(100);
+            }
+            Assert.That(session.CurrentState, Is.EqualTo(RemoteSession.State.Closed), "closing the window closes the session");
+        }
+        finally {
+            app.Stop();
+            foreach (RemoteSession.Session open in RemoteSession.List(sessionId, "serial")) RemoteSession.End(open);
+        }
+    }
+
     //A telnet server that negotiates options and asks for a login, then answers echo commands.
     private sealed class FakeTelnetServer : IDisposable {
         private readonly TcpListener listener = new TcpListener(IPAddress.Loopback, 0);

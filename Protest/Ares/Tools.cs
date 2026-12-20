@@ -155,7 +155,7 @@ internal static partial class Core {
         new ToolGroup("ssh",            "load_remote_access",  "remote access", For: "Linux, Unix and network devices", With: ["network"], Note: LOG_IN_NOTE),
         new ToolGroup("telnet",         "load_remote_access",  "remote access", For: "devices without SSH", With: ["network"], Note: LOG_IN_NOTE),
         new ToolGroup("desktop",        "load_remote_access",  "remote access", For: "a device's screen", Note: LOG_IN_NOTE),
-        new ToolGroup("serial",         "load_remote_access",  "remote access", For: "a device on the Pro-test server's serial port", With: ["network"]),
+        new ToolGroup("serial",         "load_remote_access",  "remote access", For: "a device on a serial port of the Pro-test server or of a console server", With: ["network"]),
         new ToolGroup("winrm",          "load_remote_access",  "remote access", For: "Windows hosts", With: ["network"], Note: LOG_IN_NOTE),
         new ToolGroup("monitoring",     "load_monitoring",     "monitoring history (ping, CPU, GPU, memory, disks), when devices were last seen, watchdog monitors, issues and change history"),
         new ToolGroup("infrastructure", "load_infrastructure", "network zones (subnets and VLANs) and DHCP ranges")
@@ -642,8 +642,8 @@ internal static partial class Core {
             Name        : "serial_command",
             Group       : "serial",
             Path        : "/ws/serial",
-            Description : "Send one command to the device on a serial port of the Pro-test server, through the RS-232 console. Returns what it printed until the output stopped, with no exit code. Use it only for a single command: to troubleshoot, or for more than one, use serial_session. A port can be open in one place at a time. Set the port's settings only when the user gives them.",
-            Parameters  : RemoteParameters(SerialProperties, CommandProperty(REPLY_WAIT), ["port", "command"]),
+            Description : "Send one command to the device on a serial port of the Pro-test server, or of a console server on the network, through the RS-232 console. Returns what it printed until the output stopped, with no exit code. Use it only for a single command: to troubleshoot, or for more than one, use serial_session. A port can be open in one place at a time. Give the port, or a console server's host, and the port's settings only when the user gives them.",
+            Parameters  : RemoteParameters(SerialProperties, CommandProperty(REPLY_WAIT), ["command"]),
             Defaults    : new Dictionary<string, string>(),
             Handler     : RunSerialCommand
         ),
@@ -652,7 +652,7 @@ internal static partial class Core {
             Name        : "serial_session",
             Group       : "serial",
             Path        : "/ws/serial",
-            Description : "A session with the device on a serial port of the Pro-test server, through the RS-232 console. It stays open between calls: use it to troubleshoot, or for more than one command. A port can be open in one place at a time. To open one, give the port, and its settings only when the user gives them.",
+            Description : "A session with the device on a serial port of the Pro-test server, or of a console server on the network, through the RS-232 console. It stays open between calls: use it to troubleshoot, or for more than one command. A port can be open in one place at a time. To open one, give the port, or a console server's host, and the port's settings only when the user gives them.",
             Parameters  : RemoteParameters(SerialProperties, SessionProperties),
             Defaults    : new Dictionary<string, string>(),
             Handler     : UseSerialSession,

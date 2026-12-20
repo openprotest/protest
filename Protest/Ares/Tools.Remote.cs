@@ -584,18 +584,27 @@ internal static partial class Core {
     private static byte[] UseTelnetSession(HttpListenerContext ctx, Dictionary<string, string> parameters) =>
         UseSession(ctx, parameters, "telnet", ["device", "host"], owner => OpenTelnet(ctx, parameters, owner));
 
-    //Serial console, with the settings of the RS-232 console window
+    //Serial console, with the settings of the RS-232 console window: a port of the Pro-test server, or of a console server on the network
     private static RemoteSession.Session OpenSerial(Dictionary<string, string> parameters, string owner) {
         string port = parameters.GetValueOrDefault("port")?.Trim();
-        if (String.IsNullOrEmpty(port)) throw new InvalidOperationException("Give the serial port, such as COM3 or /dev/ttyUSB0.");
+        string host = parameters.GetValueOrDefault("host")?.Trim();
+        if (String.IsNullOrEmpty(port) && String.IsNullOrEmpty(host)) throw new InvalidOperationException("Give the serial port, such as COM3 or /dev/ttyUSB0, or a console server's host with its port, such as 10.0.0.5:4001.");
 
-        return SerialCom.Open(port,
-            ReadNumber(parameters, "baudRate", 9600, 50, 4_000_000),
-            ReadNumber(parameters, "dataBits", 8, 5, 8),
-            parameters.GetValueOrDefault("parity"),
-            ReadNumber(parameters, "stopBits", 1, 1, 2),
-            parameters.GetValueOrDefault("flowControl"),
-            owner);
+        int baudRate  = ReadNumber(parameters, "baudRate", 9600, 50, 4_000_000);
+        int dataBits  = ReadNumber(parameters, "dataBits", 8, 5, 8);
+        string parity = parameters.GetValueOrDefault("parity");
+        int stopBits  = ReadNumber(parameters, "stopBits", 1, 1, 2);
+        string flow   = parameters.GetValueOrDefault("flowControl");
+
+        if (!String.IsNullOrEmpty(host)) {
+            (string address, int tcpPort) = Ssh.ParseTarget(host, 0);
+            if (tcpPort == 0) throw new InvalidOperationException("Give the console server's port with its host, such as 10.0.0.5:4001.");
+
+            SerialCom.LineSettings settings = new SerialCom.LineSettings(baudRate, dataBits, SerialCom.ParseParity(parity), SerialCom.ParseStopBits(stopBits), SerialCom.ParseFlowControl(flow));
+            return SerialCom.OpenTcpAsync(address, tcpPort, SerialCom.ParseTcpMode(parameters.GetValueOrDefault("mode")), settings, owner).GetAwaiter().GetResult();
+        }
+
+        return SerialCom.Open(port, baudRate, dataBits, parity, stopBits, flow, owner);
     }
 
     private static byte[] RunSerialCommand(HttpListenerContext ctx, Dictionary<string, string> parameters) => Connect(() => {
@@ -604,7 +613,7 @@ internal static partial class Core {
     });
 
     private static byte[] UseSerialSession(HttpListenerContext ctx, Dictionary<string, string> parameters) =>
-        UseSession(ctx, parameters, "serial", ["port"], owner => OpenSerial(parameters, owner));
+        UseSession(ctx, parameters, "serial", ["port", "host"], owner => OpenSerial(parameters, owner));
 
     //The parameters of the tools. Every session tool takes the same ones to use an open session.
     private static object SessionProperties => new {
@@ -647,7 +656,9 @@ internal static partial class Core {
     };
 
     private static object SerialProperties => new {
-        port        = new { type = "string", description = "The Pro-test server's serial port, such as COM3 or /dev/ttyUSB0. Needed to open it." },
+        port        = new { type = "string", description = "The Pro-test server's serial port, such as COM3 or /dev/ttyUSB0. Needed to open it, unless host is given." },
+        host        = new { type = "string", description = "Only for a serial port of a console server or serial device server on the network, in place of port: its hostname or IP address with the TCP port of the serial port, such as 10.0.0.5:4001." },
+        mode        = new { type = "string", @enum = new[] { "raw", "rfc2217" }, description = "Only with host, how the server serves the port: raw passes the bytes as they are, and the port's settings are the server's; rfc2217 is telnet that sets them from here. Defaults to raw. Set it only when the user gives it." },
         baudRate    = new { type = "integer", description = "Speed. Defaults to 9600." },
         dataBits    = new { type = "integer", description = "5 to 8. Defaults to 8." },
         parity      = new { type = "string", @enum = new[] { "none", "odd", "even", "mark", "space" }, description = "Defaults to none." },

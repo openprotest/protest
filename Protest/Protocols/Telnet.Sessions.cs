@@ -12,8 +12,8 @@ namespace Protest.Protocols;
 //Telnet for A.R.E.S.: a session, or one command in a short one. With a saved login the server answers the login prompts itself,
 //so the password never reaches the model or the log.
 internal static partial class Telnet {
-    private const byte IAC = 255, DONT = 254, DO = 253, WONT = 252, WILL = 251, SB = 250, SE = 240;
-    private const byte ECHO = 1, SUPPRESS_GO_AHEAD = 3, NAWS = 31;
+    internal const byte IAC = 255, DONT = 254, DO = 253, WONT = 252, WILL = 251, SB = 250, SE = 240;
+    internal const byte ECHO = 1, SUPPRESS_GO_AHEAD = 3, NAWS = 31;
 
     [GeneratedRegex(@"(?i)(login|user\s?name|password)\s*:\s*$")]
     private static partial Regex LoginPrompt();

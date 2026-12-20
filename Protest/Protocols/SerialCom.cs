@@ -84,6 +84,14 @@ internal static partial class SerialCom {
             StopBits stopBits = ParseStopBits(root.TryGetProperty("stopBits", out JsonElement stopBitsEl) && stopBitsEl.ValueKind == JsonValueKind.Number ? stopBitsEl.GetInt32() : 1);
             Handshake flowControl = ParseFlowControl(root.TryGetProperty("flowControl", out JsonElement flowEl) ? flowEl.GetString() : null);
 
+            //a port of a console server, through the network
+            if (root.TryGetProperty("host", out JsonElement hostEl) && hostEl.ValueKind == JsonValueKind.String) {
+                int tcpPort = root.TryGetProperty("tcpPort", out JsonElement tcpPortEl) && tcpPortEl.ValueKind == JsonValueKind.Number ? tcpPortEl.GetInt32() : 0;
+                TcpMode mode = ParseTcpMode(root.TryGetProperty("mode", out JsonElement modeEl) && modeEl.ValueKind == JsonValueKind.String ? modeEl.GetString() : null);
+                await RunTcpWindowAsync(ctx, ws, origin, hostEl.GetString(), tcpPort, mode, new LineSettings(baudRate, dataBits, parity, stopBits, flowControl));
+                return;
+            }
+
             if (String.IsNullOrWhiteSpace(portName)) {
                 await WebSocketHelper.WsWriteText(ws, "{\"error\":\"No serial port specified\"}"u8.ToArray());
                 await Tools.Terminal.CloseWebSocket(ws);
