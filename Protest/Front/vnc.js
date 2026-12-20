@@ -19,6 +19,7 @@ class Vnc extends Window {
 		if (this.args.password === null) delete this.args.password;
 
 		this.password = this.args.password ?? null;
+		this.username = this.args.username || null; //a Mac account's, for macOS Screen Sharing
 
 		const preload = document.createElement("link");
 		preload.rel = "preload";
@@ -140,10 +141,13 @@ class Vnc extends Window {
 		this.statusBox.textContent = "Connecting...";
 		this.content.appendChild(this.statusBox);
 
-		//vault credentials are resolved and authenticated by the server, only manual passwords are handled by noVNC
+		//vault credentials are resolved and authenticated by the server, only manual logins are handled by noVNC.
+		//A username is only asked for by Macs, for Apple's authentication: noVNC asks for what is missing.
 		const options = Object.create(null);
-		if (this.password && !this.args.credential) {
-			options.credentials = { password: this.password };
+		if (!this.args.credential && (this.password || this.username)) {
+			options.credentials = {};
+			if (this.username) options.credentials.username = this.username;
+			if (this.password) options.credentials.password = this.password;
 		}
 
 		const fileParam = this.args.file ? `&file=${encodeURIComponent(this.args.file)}` : "";
@@ -244,9 +248,9 @@ class Vnc extends Window {
 			this.PromptPasswordRetry(e.detail?.reason);
 		});
 
-		this.rfb.addEventListener("credentialsrequired", ()=> {
+		this.rfb.addEventListener("credentialsrequired", e=> {
 			if (this.rfb !== rfb) return;
-			this.ConnectDialog(this.args.host, false, true);
+			this.ConnectDialog(this.args.host, false, true, e.detail?.types?.includes("username") === true);
 		});
 
 		this.rfb.addEventListener("clipboard", e=> {
@@ -258,7 +262,7 @@ class Vnc extends Window {
 		});
 	}
 
-	ConnectDialog(target="", isNew=false, credentialsRequired=false) {
+	ConnectDialog(target="", isNew=false, credentialsRequired=false, usernameRequired=false) {
 		const dialog = this.DialogBox("240px");
 		if (dialog === null) return;
 
@@ -302,16 +306,27 @@ class Vnc extends Window {
 		portInput.value = this.args.port || 5900;
 		innerBox.append(portLabel, portInput);
 
+		const usernameLabel = document.createElement("div");
+		usernameLabel.style.gridArea = "5 / 1";
+		usernameLabel.textContent = "Username:";
+		const usernameInput = document.createElement("input");
+		usernameInput.style.gridArea = "5 / 2";
+		usernameInput.type = "text";
+		usernameInput.placeholder = "optional";
+		usernameInput.autocomplete = "off";
+		usernameInput.value = this.username ?? "";
+		innerBox.append(usernameLabel, usernameInput);
+
 		const passwordLabel = document.createElement("div");
-		passwordLabel.style.gridArea = "5 / 1";
+		passwordLabel.style.gridArea = "6 / 1";
 		passwordLabel.textContent = "Password:";
 		const passwordInput = document.createElement("input");
-		passwordInput.style.gridArea = "5 / 2";
+		passwordInput.style.gridArea = "6 / 2";
 		passwordInput.type = "password";
 		innerBox.append(passwordLabel, passwordInput);
 
 		const rememberPasswordToggle = this.CreateToggle("Remember password", false, innerBox);
-		rememberPasswordToggle.label.style.gridArea = "6 / 2 / 6 / 4";
+		rememberPasswordToggle.label.style.gridArea = "7 / 2 / 7 / 4";
 		rememberPasswordToggle.label.style.whiteSpace = "nowrap";
 		rememberPasswordToggle.label.style.overflow = "hidden";
 		rememberPasswordToggle.label.style.textOverflow = "ellipsis";
@@ -338,9 +353,11 @@ class Vnc extends Window {
 		const UpdateSelection = ()=> {
 			const manual = methodBox.index === 0;
 
-			innerBox.style.gridTemplateRows = manual ? "36px 8px repeat(4, 36px)" : "36px 8px repeat(3, 36px)";
-			dialogBox.style.maxHeight = manual ? "280px" : "240px";
+			innerBox.style.gridTemplateRows = manual ? "36px 8px repeat(5, 36px)" : "36px 8px repeat(3, 36px)";
+			dialogBox.style.maxHeight = manual ? "316px" : "240px";
 
+			usernameLabel.style.display    = manual ? "initial" : "none";
+			usernameInput.style.display    = manual ? "initial" : "none";
 			passwordLabel.style.display    = manual ? "initial" : "none";
 			passwordInput.style.display    = manual ? "initial" : "none";
 
@@ -399,7 +416,12 @@ class Vnc extends Window {
 			this.args.port = port;
 
 			if (methodBox.index === 0) {
+				this.username = usernameInput.value.trim() || null;
 				this.password = passwordInput.value.length > 0 ? passwordInput.value : null;
+
+				//not a secret: it stays for the window, like its host
+				if (this.username !== null) this.args.username = this.username;
+				else delete this.args.username;
 
 				if (rememberPasswordToggle.checkbox.checked && this.password !== null) {
 					this.args.password = this.password;
@@ -413,6 +435,7 @@ class Vnc extends Window {
 			else {
 				delete this.args.password;
 				this.password = null;
+				this.username = null; //the credential's own goes, on the server
 				this.args.credential = credentialsInput.value;
 			}
 
@@ -422,7 +445,8 @@ class Vnc extends Window {
 			dialog.Close();
 
 			if (credentialsRequired && sameTarget && this.rfb && !this.args.credential) {
-				this.rfb.sendCredentials({ password: this.password ?? "" });
+				//empty rather than missing, or noVNC asks again
+				this.rfb.sendCredentials({ username: this.username ?? "", password: this.password ?? "" });
 			}
 			else {
 				//the logs put the connections of the A.R.E.S. call that opened this window on A.R.E.S., until the user connects it again
@@ -445,7 +469,7 @@ class Vnc extends Window {
 			};
 		}
 
-		hostInput.onkeydown = portInput.onkeydown = passwordInput.onkeydown = event=> {
+		hostInput.onkeydown = portInput.onkeydown = usernameInput.onkeydown = passwordInput.onkeydown = event=> {
 			if (okButton.disabled) return;
 			if (event.key === "Enter") okButton.click();
 		};
@@ -455,11 +479,16 @@ class Vnc extends Window {
 		credentialsInput.onchange = UpdateOkState;
 
 		UpdateSelection();
-		setTimeout(()=> methodBox.container.focus(), 200);
+
+		//a server that asks for the login: what it lacks
+		const focus = !credentialsRequired ? methodBox.container
+			: usernameRequired && usernameInput.value.length === 0 ? usernameInput
+			: passwordInput;
+		setTimeout(()=> focus.focus(), 200);
 	}
 
 	PromptPasswordRetry(reason) {
-		const dialog = this.DialogBox("180px");
+		const dialog = this.DialogBox("216px");
 		if (dialog === null) return;
 
 		const {okButton, cancelButton, innerBox} = dialog;
@@ -474,23 +503,50 @@ class Vnc extends Window {
 		message.style.paddingBottom = "16px";
 		message.style.fontWeight = "600";
 
-		const passwordLabel = document.createElement("div");
-		passwordLabel.style.display = "inline-block";
-		passwordLabel.style.minWidth = "88px";
-		passwordLabel.textContent = "Password:";
-		const passwordInput = document.createElement("input");
-		passwordInput.type = "password";
-		passwordInput.style.width = "calc(100% - 120px)";
-		passwordInput.value = this.args.credential ? "" : this.password ?? "";
-		innerBox.append(message, passwordLabel, passwordInput);
+		const CreateRow = (labelText, type, value)=> {
+			const row = document.createElement("div");
+			row.style.paddingBottom = "8px";
 
-		passwordInput.onkeydown = event=> {
+			const label = document.createElement("div");
+			label.style.display = "inline-block";
+			label.style.minWidth = "88px";
+			label.textContent = labelText;
+
+			const input = document.createElement("input");
+			input.type = type;
+			input.style.width = "calc(100% - 120px)";
+			input.value = value;
+
+			row.append(label, input);
+			return input;
+		};
+
+		innerBox.append(message);
+
+		const usernameInput = CreateRow("Username:", "text", this.args.credential ? "" : this.username ?? "");
+		usernameInput.placeholder = "optional";
+		usernameInput.autocomplete = "off";
+		const passwordInput = CreateRow("Password:", "password", this.args.credential ? "" : this.password ?? "");
+		innerBox.append(usernameInput.parentElement, passwordInput.parentElement);
+
+		//as tall as the message, which the reason can wrap, and the rows
+		const buttons = innerBox.style.bottom;
+		innerBox.style.bottom = "auto";
+		const rows = innerBox.offsetHeight;
+		innerBox.style.bottom = buttons;
+		if (rows > 0) innerBox.parentElement.style.maxHeight = `${rows + Number.parseInt(buttons)}px`;
+
+		usernameInput.onkeydown = passwordInput.onkeydown = event=> {
 			if (event.key === "Enter") okButton.click();
 		};
 
 		okButton.onclick = ()=> {
+			this.username = usernameInput.value.trim() || null;
 			this.password = passwordInput.value.length > 0 ? passwordInput.value : null;
 			delete this.args.credential;
+
+			if (this.username !== null) this.args.username = this.username;
+			else delete this.args.username;
 
 			//a remembered password follows the one typed here
 			if ("password" in this.args) {
@@ -995,7 +1051,7 @@ class VncRecording extends Vnc {
 
 		rfb.addEventListener("credentialsrequired", ()=> {
 			if (this.rfb !== rfb) return;
-			try { rfb.sendCredentials({ password: "" }); } catch {}
+			try { rfb.sendCredentials({ username: "", password: "" }); } catch {} //a recorded Mac asks for a username too
 		});
 
 		controlSocket.onopen = ()=> {

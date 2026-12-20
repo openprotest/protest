@@ -640,6 +640,194 @@ public class AresDesktopTests {
         }
     }
 
+    //RFC 2409's 1024-bit MODP group, the size of Apple's key.
+    private static readonly byte[] ARD_PRIME = Convert.FromHexString(
+        "FFFFFFFFFFFFFFFFC90FDAA22168C234C4C6628B80DC1CD129024E088A67CC74020BBEA63B139B22514A08798E3404DD" +
+        "EF9519B3CD3A431B302B0A6DF25F14374FE1356D6D51C245E485B576625E7EC6F44C42E9A637ED6B0BFF5CB6F406B7ED" +
+        "EE386BFB5A899FA5AE9F24117C4B1FE649286651ECE65381FFFFFFFFFFFFFFFF");
+
+    //A Mac's half of Apple's authentication: its key, and what it reads from the client's answer.
+    private sealed class ArdServer {
+        private readonly System.Numerics.BigInteger privateKey = new System.Numerics.BigInteger(RandomNumberGenerator.GetBytes(64), isUnsigned: true, isBigEndian: true);
+        private readonly System.Numerics.BigInteger prime = new System.Numerics.BigInteger(ARD_PRIME, isUnsigned: true, isBigEndian: true);
+
+        public byte[] PublicKey => Pad(System.Numerics.BigInteger.ModPow(2, privateKey, prime));
+
+        //The generator, the key's length, the prime and the public key.
+        public byte[] KeyMessage => [0, 2, (byte)(ARD_PRIME.Length >> 8), (byte)ARD_PRIME.Length, ..ARD_PRIME, ..PublicKey];
+
+        private static byte[] Pad(System.Numerics.BigInteger value) {
+            byte[] bytes = value.ToByteArray(isUnsigned: true, isBigEndian: true);
+            return [..new byte[ARD_PRIME.Length - bytes.Length], ..bytes];
+        }
+
+        //The username and the password, each up to its NUL, and the client's public key.
+        public (string username, string password, byte[] login, byte[] clientKey) Read(byte[] response) {
+            byte[] clientKey = response[128..];
+            byte[] shared = Pad(System.Numerics.BigInteger.ModPow(new System.Numerics.BigInteger(clientKey, isUnsigned: true, isBigEndian: true), privateKey, prime));
+
+            using Aes aes = Aes.Create();
+            aes.Key = MD5.HashData(shared);
+            byte[] login = aes.DecryptEcb(response[..128], PaddingMode.None);
+
+            string Field(int offset) => Encoding.UTF8.GetString(login, offset, Array.IndexOf(login, (byte)0, offset) - offset);
+            return (Field(0), Field(64), login, clientKey);
+        }
+    }
+
+    //The login is encrypted for the server's key alone, and each field ends in a NUL within its 64 bytes.
+    [Test]
+    public void ArdLoginsAreEncryptedForTheServersKey() {
+        ArdServer server = new ArdServer();
+        byte[] response = Vnc.ArdResponse(2, ARD_PRIME, server.PublicKey, "alice", "s3cret é")!;
+        (string username, string password, _, byte[] clientKey) = server.Read(response);
+
+        string longName = new string('n', 80);
+        (string truncated, _, byte[] login, _) = server.Read(Vnc.ArdResponse(2, ARD_PRIME, server.PublicKey, longName, "")!);
+
+        Assert.Multiple(() => {
+            Assert.That(response, Has.Length.EqualTo(128 + ARD_PRIME.Length));
+            Assert.That(username, Is.EqualTo("alice"));
+            Assert.That(password, Is.EqualTo("s3cret é"));
+            Assert.That(clientKey, Is.Not.EqualTo(server.PublicKey));
+            Assert.That(truncated, Is.EqualTo(longName[..63]), "63 bytes and its NUL");
+            Assert.That(login[63], Is.EqualTo(0));
+            Assert.That(login[64], Is.EqualTo(0), "an empty password");
+        });
+    }
+
+    [Test]
+    public void ArdKeysThatCanNotBeAreRefused() {
+        Assert.Multiple(() => {
+            Assert.That(Vnc.ArdResponse(2, ARD_PRIME, new byte[ARD_PRIME.Length], "alice", "s3cret"), Is.Null, "a key of 0");
+            Assert.That(Vnc.ArdResponse(2, ARD_PRIME, ARD_PRIME, "alice", "s3cret"), Is.Null, "a key of the prime");
+            Assert.That(Vnc.ArdResponse(2, [0, 0, 2], [1], "alice", "s3cret"), Is.Null, "a prime too small");
+        });
+    }
+
+    //A login with a username is a Mac account's: Apple's authentication where the server offers it, the VNC password otherwise.
+    [Test]
+    public void TheGatewayChoosesApplesAuthenticationForAUsername() {
+        Assert.Multiple(() => {
+            Assert.That(Vnc.ChooseSecurityType([30, 33, 36, 35], true), Is.EqualTo(30));
+            Assert.That(Vnc.ChooseSecurityType([30, 2], true), Is.EqualTo(30));
+            Assert.That(Vnc.ChooseSecurityType([30, 2], false), Is.EqualTo(2));
+            Assert.That(Vnc.ChooseSecurityType([2, 1], true), Is.EqualTo(2));
+            Assert.That(Vnc.ChooseSecurityType([1], false), Is.EqualTo(1));
+            Assert.That(Vnc.ChooseSecurityType([30, 33], false), Is.EqualTo(0));
+            Assert.That(Vnc.ChooseSecurityType([16, 19], true), Is.EqualTo(0));
+        });
+    }
+
+    //Logs in to a server on a loopback port, as the gateway does, while serve plays the server's part.
+    private static async Task<string> AuthenticateAgainst(string? username, string password, Func<NetworkStream, Task> serve) {
+        using TcpListener server = new TcpListener(IPAddress.Loopback, 0);
+        server.Start();
+        Task serving = Task.Run(async () => {
+            using TcpClient client = await server.AcceptTcpClientAsync();
+            await serve(client.GetStream());
+        });
+
+        using TcpClient tcp = new TcpClient();
+        await tcp.ConnectAsync(IPAddress.Loopback, ((IPEndPoint)server.LocalEndpoint).Port);
+        using CancellationTokenSource timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        string error = await Vnc.AuthenticateUpstream(tcp.GetStream(), username!, password, timeout.Token);
+        tcp.Close();
+        await serving.WaitAsync(TimeSpan.FromSeconds(10));
+        return error;
+    }
+
+    [Test]
+    public async Task MacsTellWhyTheLoginFailed() {
+        ArdServer mac = new ArdServer();
+        string error = await AuthenticateAgainst("alice", "wrong", async stream => {
+            await stream.WriteAsync("RFB 003.889\n"u8.ToArray());
+            await stream.ReadExactlyAsync(new byte[12]);
+            await stream.WriteAsync(new byte[] { 4, 30, 33, 36, 35 });
+            await stream.ReadExactlyAsync(new byte[1]);
+            await stream.WriteAsync(mac.KeyMessage);
+            await stream.ReadExactlyAsync(new byte[128 + ARD_PRIME.Length]);
+            await stream.WriteAsync((byte[])[0, 0, 0, 1, 0, 0, 0, 21, .."Authentication failed"u8]);
+        });
+
+        Assert.That(error, Is.EqualTo("Authentication failed"));
+    }
+
+    [Test]
+    public async Task MacsThatOnlyTakeAnAccountNeedAUsername() {
+        string error = await AuthenticateAgainst(null, "s3cret", async stream => {
+            await stream.WriteAsync("RFB 003.889\n"u8.ToArray());
+            await stream.ReadExactlyAsync(new byte[12]);
+            await stream.WriteAsync(new byte[] { 2, 30, 33 });
+        });
+
+        Assert.That(error, Does.Contain("username"));
+    }
+
+    //Through the gateway's route: a vault credential with a username logs in to a Mac's account with Apple's authentication.
+    [Test]
+    public async Task TheVncGatewayLogsInToAMacWithAVaultCredential() {
+        using TcpListener server = new TcpListener(IPAddress.Loopback, 0);
+        server.Start();
+        int vncPort = ((IPEndPoint)server.LocalEndpoint).Port;
+
+        Vault.CredentialEntry login = new Vault.CredentialEntry { guid = Guid.NewGuid(), name = "Mac login", username = "alice", password = "s3cret" };
+        using SavedVault vault = new SavedVault(login);
+        SignIn(Auth.PopulateAccessPath(["vnc:write", "vault:read"]));
+
+        ArdServer mac = new ArdServer();
+        Task<(byte chosen, string username, string password)> answered = Task.Run(async () => {
+            using TcpClient client = await server.AcceptTcpClientAsync();
+            NetworkStream stream = client.GetStream();
+            await stream.WriteAsync("RFB 003.889\n"u8.ToArray());
+            await stream.ReadExactlyAsync(new byte[12]);
+            await stream.WriteAsync(new byte[] { 3, 30, 33, 2 });
+            byte[] chosen = new byte[1];
+            await stream.ReadExactlyAsync(chosen);
+            await stream.WriteAsync(mac.KeyMessage);
+            byte[] response = new byte[128 + ARD_PRIME.Length];
+            await stream.ReadExactlyAsync(response);
+            await stream.WriteAsync(new byte[4]);
+            (string username, string password, _, _) = mac.Read(response);
+            return (chosen[0], username, password);
+        });
+
+        int appPort = FreePort();
+        Listener app = new Listener("127.0.0.1", (ushort)appPort, Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "../../../../Protest/Front")));
+        _ = app.StartAsync();
+        try {
+            using ClientWebSocket window = new ClientWebSocket();
+            window.Options.SetRequestHeader("Cookie", $"{Auth.SESSION_COOKIE}={sessionId}");
+            window.Options.SetRequestHeader("Origin", $"http://127.0.0.1:{appPort}");
+            await window.ConnectAsync(new Uri($"ws://127.0.0.1:{appPort}/ws/vnc?target=127.0.0.1:{vncPort}&credential={login.guid}"), CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(10));
+
+            (byte chosen, string username, string password) = await answered.WaitAsync(TimeSpan.FromSeconds(10));
+            Assert.Multiple(() => {
+                Assert.That(chosen, Is.EqualTo(30));
+                Assert.That(username, Is.EqualTo("alice"));
+                Assert.That(password, Is.EqualTo("s3cret"));
+            });
+        }
+        finally {
+            app.Stop();
+        }
+    }
+
+    //The vault for a test, in place of the saved one.
+    private sealed class SavedVault : IDisposable {
+        private readonly byte[]? previous = File.Exists(Data.FILE_VAULT) ? File.ReadAllBytes(Data.FILE_VAULT) : null;
+
+        public SavedVault(params Vault.CredentialEntry[] entries) {
+            Directory.CreateDirectory(Path.GetDirectoryName(Data.FILE_VAULT)!);
+            Vault.PersistAll(entries.ToList());
+        }
+
+        public void Dispose() {
+            if (previous is null) File.Delete(Data.FILE_VAULT);
+            else File.WriteAllBytes(Data.FILE_VAULT, previous);
+        }
+    }
+
     //A devices database for a test, in place of the server's.
     private sealed class Devices : IDisposable {
         private readonly Database? previous = DatabaseInstances.devices;

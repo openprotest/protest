@@ -81,9 +81,10 @@ internal static partial class Vnc {
 
         string origin = RemoteDesktop.Origin(principal, ctx.Request.QueryString["ares"]);
 
-        //with a vault credential, or the device's saved password, the proxy authenticates on the client's behalf and the password never reaches the browser
+        //with a vault credential, or the device's saved password, the proxy authenticates on the client's behalf and the password never reaches the browser.
+        //A credential's username is a Mac account's, for Apple's authentication.
         bool serverSideAuth = !String.IsNullOrEmpty(credentialGuid) || !String.IsNullOrEmpty(passwordAttribute);
-        string password = null;
+        string username = null, password = null;
 
         if (serverSideAuth && !Vault.CanRead(ctx)) {
             Logger.Action(origin, "Remote-access", $"VNC connection to {host}:{port} failed: access denied for this credential");
@@ -98,6 +99,7 @@ internal static partial class Vnc {
                 return;
             }
 
+            username = credential.username;
             password = credential.password ?? String.Empty;
         }
         else if (serverSideAuth) {
@@ -125,7 +127,7 @@ internal static partial class Vnc {
 
                 string error;
                 try {
-                    error = await AuthenticateUpstream(stream, password, handshakeCts.Token);
+                    error = await AuthenticateUpstream(stream, username, password, handshakeCts.Token);
                 }
                 catch (OperationCanceledException) {
                     error = "The server did not respond in time";
@@ -210,7 +212,8 @@ internal static partial class Vnc {
         }
     }
 
-    private static async Task<string> AuthenticateUpstream(NetworkStream stream, string password, CancellationToken token) {
+    //Logs in to the VNC server, the gateway's part of the handshake. Returns why it could not, or null.
+    internal static async Task<string> AuthenticateUpstream(NetworkStream stream, string username, string password, CancellationToken token) {
         byte[] versionBytes = await ReadExactly(stream, 12, token);
         string version = Encoding.ASCII.GetString(versionBytes);
 
@@ -236,14 +239,11 @@ internal static partial class Vnc {
             if (count == 0) return await ReadReason(stream, token) ?? "The server refused the connection";
 
             byte[] types = await ReadExactly(stream, count, token);
-            if (Array.IndexOf(types, SECURITY_VNC_AUTH) > -1) {
-                securityType = SECURITY_VNC_AUTH;
-            }
-            else if (Array.IndexOf(types, SECURITY_NONE) > -1) {
-                securityType = SECURITY_NONE;
-            }
-            else {
-                return $"The server requires an authentication method that isn't supported with vault credentials (security types: {String.Join(", ", types)})";
+            securityType = ChooseSecurityType(types, !String.IsNullOrEmpty(username));
+            if (securityType == 0) {
+                return types.Contains(SECURITY_ARD)
+                    ? "The server asks for a username and password, such as a Mac's account: use credentials with a username"
+                    : $"The server requires an authentication method that isn't supported with saved credentials (security types: {String.Join(", ", types)})";
             }
 
             await stream.WriteAsync(new byte[] { securityType }, token);
@@ -253,13 +253,17 @@ internal static partial class Vnc {
             byte[] challenge = await ReadExactly(stream, 16, token);
             await stream.WriteAsync(EncryptChallenge(password, challenge), token);
         }
+        else if (securityType == SECURITY_ARD) {
+            string error = await AuthenticateArd(stream, username, password, token);
+            if (error is not null) return error;
+        }
 
         //3.3 and 3.7 skip the security result when there is no authentication
-        if (securityType == SECURITY_VNC_AUTH || protocol == 8) {
+        if (securityType != SECURITY_NONE || protocol == 8) {
             uint result = await ReadUInt32(stream, token);
             if (result != 0) {
                 string reason = protocol == 8 ? await ReadReason(stream, token) : null;
-                return String.IsNullOrEmpty(reason) ? "Invalid password" : reason;
+                return !String.IsNullOrEmpty(reason) ? reason : securityType == SECURITY_ARD ? "Invalid username or password" : "Invalid password";
             }
         }
 
