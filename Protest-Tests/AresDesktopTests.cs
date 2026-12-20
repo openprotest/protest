@@ -1,8 +1,11 @@
 using System.Collections.Concurrent;
+using System.Formats.Asn1;
 using System.Net;
+using System.Net.Security;
 using System.Net.Sockets;
 using System.Net.WebSockets;
 using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using System.Text.Json;
 using Protest.Http;
@@ -809,6 +812,154 @@ public class AresDesktopTests {
             });
         }
         finally {
+            app.Stop();
+        }
+    }
+
+    //IronRDP's Hyper-V console request: the VM's id in a preconnection blob, and no X.224 request.
+    private static byte[] VmConnectRequest(string destination, string blob) {
+        Asn1Tag Tag(int value) => new Asn1Tag(TagClass.ContextSpecific, value, true);
+        AsnWriter writer = new AsnWriter(AsnEncodingRules.DER);
+        using (writer.PushSequence()) {
+            using (writer.PushSequence(Tag(0))) writer.WriteInteger(3390);
+            using (writer.PushSequence(Tag(2))) writer.WriteCharacterString(UniversalTagNumber.UTF8String, destination);
+            using (writer.PushSequence(Tag(3))) writer.WriteCharacterString(UniversalTagNumber.UTF8String, "protest");
+            using (writer.PushSequence(Tag(5))) writer.WriteCharacterString(UniversalTagNumber.UTF8String, blob);
+        }
+        return writer.Encode();
+    }
+
+    private static async Task<(WebSocketMessageType type, byte[] data)> ReceiveWhole(WebSocket socket) {
+        using MemoryStream message = new MemoryStream();
+        byte[] buffer = new byte[8192];
+        WebSocketReceiveResult result;
+        do {
+            result = await socket.ReceiveAsync(buffer, CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(10));
+            message.Write(buffer, 0, result.Count);
+        } while (!result.EndOfMessage && result.MessageType != WebSocketMessageType.Close);
+        return (result.MessageType, message.ToArray());
+    }
+
+    private async Task<(ClientWebSocket window, Listener app)> OpenRdpWindow(string query = "") {
+        int appPort = FreePort();
+        Listener app = new Listener("127.0.0.1", (ushort)appPort, Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "../../../../Protest/Front")));
+        _ = app.StartAsync();
+
+        ClientWebSocket window = new ClientWebSocket();
+        window.Options.SetRequestHeader("Cookie", $"{Auth.SESSION_COOKIE}={sessionId}");
+        window.Options.SetRequestHeader("Origin", $"http://127.0.0.1:{appPort}");
+        await window.ConnectAsync(new Uri($"ws://127.0.0.1:{appPort}/ws/rdp{query}"), CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(10));
+        return (window, app);
+    }
+
+    //The VM's id goes to the host in a preconnection blob before TLS. The window approves the host's certificate, gets it
+    //with the host's address and no X.224 confirm, and the TLS connection then carries the client's CredSSP and the rest.
+    [Test]
+    public async Task TheRdpGatewayOpensAHyperVConsole() {
+        using X509Certificate2 certificate = MockCamera.CreateCertificate("CN=hyperv01");
+        using TcpListener server = new TcpListener(IPAddress.Loopback, 0);
+        server.Start();
+        int hostPort = ((IPEndPoint)server.LocalEndpoint).Port;
+        SignIn(Auth.PopulateAccessPath(["rdp:write"]));
+
+        Guid vm = Guid.NewGuid();
+        TaskCompletionSource<byte[]> blobReceived = new TaskCompletionSource<byte[]>(TaskCreationOptions.RunContinuationsAsynchronously);
+        Task hyperV = Task.Run(async () => {
+            using TcpClient client = await server.AcceptTcpClientAsync();
+            NetworkStream network = client.GetStream();
+
+            byte[] size = new byte[4];
+            await network.ReadExactlyAsync(size);
+            byte[] blob = new byte[BitConverter.ToUInt32(size)];
+            size.CopyTo(blob, 0);
+            await network.ReadExactlyAsync(blob.AsMemory(4));
+            blobReceived.SetResult(blob);
+
+            using SslStream tls = new SslStream(network, false);
+            await tls.AuthenticateAsServerAsync(certificate);
+
+            byte[] buffer = new byte[4096];
+            int read;
+            while ((read = await tls.ReadAsync(buffer)) > 0) { //the console answers in kind
+                await tls.WriteAsync(buffer.AsMemory(0, read));
+                await tls.FlushAsync();
+            }
+        });
+
+        (ClientWebSocket window, Listener app) = await OpenRdpWindow();
+        try {
+            await window.SendAsync(VmConnectRequest($"127.0.0.1:{hostPort}", $"{vm};EnhancedMode=1"), WebSocketMessageType.Binary, true, CancellationToken.None);
+
+            byte[] blob = await blobReceived.Task.WaitAsync(TimeSpan.FromSeconds(10));
+
+            //a self-signed certificate is the user's to approve
+            (WebSocketMessageType type, byte[] data) = await ReceiveWhole(window);
+            Assert.That(type, Is.EqualTo(WebSocketMessageType.Text));
+            using JsonDocument confirmation = JsonDocument.Parse(data);
+            JsonElement prompt = confirmation.RootElement.GetProperty("certificateConfirmation");
+            Assert.That(prompt.GetProperty("destination").GetString(), Is.EqualTo($"127.0.0.1:{hostPort}"));
+            await window.SendAsync(Encoding.ASCII.GetBytes(prompt.GetProperty("id").GetString()!), WebSocketMessageType.Text, true, CancellationToken.None);
+
+            do {
+                (type, data) = await ReceiveWhole(window);
+            } while (type == WebSocketMessageType.Text);
+
+            AsnReader response = new AsnReader(data, AsnEncodingRules.DER).ReadSequence();
+            List<int> tags = new List<int>();
+            byte[]? chainLeaf = null;
+            while (response.HasData) {
+                Asn1Tag tag = response.PeekTag();
+                tags.Add(tag.TagValue);
+                AsnReader field = response.ReadSequence(tag);
+                if (tag.TagValue == 7) chainLeaf = field.ReadSequence().ReadOctetString();
+            }
+
+            byte[] credSsp = { 0x30, 0x05, 0xa0, 0x03, 0x02, 0x01, 0x06 };
+            await window.SendAsync(credSsp, WebSocketMessageType.Binary, true, CancellationToken.None);
+            (WebSocketMessageType echoType, byte[] echo) = await ReceiveWhole(window);
+
+            string payload = Encoding.Unicode.GetString(blob, 18, blob.Length - 20);
+            Assert.Multiple(() => {
+                Assert.That(BitConverter.ToUInt32(blob, 8), Is.EqualTo(2), "a version 2 blob");
+                Assert.That(payload, Is.EqualTo($"{vm.ToString().ToUpperInvariant()};EnhancedMode=1"));
+                Assert.That(tags, Is.EqualTo(new[] { 0, 7, 9 }), "no X.224 confirm");
+                Assert.That(chainLeaf, Is.EqualTo(certificate.RawData));
+                Assert.That(echoType, Is.EqualTo(WebSocketMessageType.Binary));
+                Assert.That(echo, Is.EqualTo(credSsp));
+            });
+        }
+        finally {
+            window.Abort();
+            window.Dispose();
+            app.Stop();
+            server.Stop();
+            await Task.WhenAny(hyperV, Task.Delay(5_000));
+        }
+    }
+
+    //The console's CredSSP runs in the browser, a vault credential would have to go there: it is refused, as is a blob
+    //that isn't a VM's id, before anything reaches the host.
+    [TestCase("?credential=4f9d1c2e-0000-4000-8000-000000000001", "6c3b2a1d-2f4e-4a5b-8c7d-9e0f1a2b3c4d", "vault credentials")]
+    [TestCase("", "Cookie: mstshash=admin", "VM's id is not valid")]
+    public async Task TheRdpGatewayRefusesConsolesItCanNotOpen(string query, string blob, string reason) {
+        using TcpListener server = new TcpListener(IPAddress.Loopback, 0);
+        server.Start();
+        int hostPort = ((IPEndPoint)server.LocalEndpoint).Port;
+        SignIn(Auth.PopulateAccessPath(["rdp:write", "vault:read"]));
+
+        (ClientWebSocket window, Listener app) = await OpenRdpWindow(query);
+        try {
+            await window.SendAsync(VmConnectRequest($"127.0.0.1:{hostPort}", blob), WebSocketMessageType.Binary, true, CancellationToken.None);
+            (WebSocketMessageType type, _) = await ReceiveWhole(window);
+
+            Assert.Multiple(() => {
+                Assert.That(type, Is.EqualTo(WebSocketMessageType.Close));
+                Assert.That(window.CloseStatusDescription, Does.Contain(reason));
+                Assert.That(server.Pending(), Is.False, "nothing reached the host");
+            });
+        }
+        finally {
+            window.Dispose();
             app.Stop();
         }
     }

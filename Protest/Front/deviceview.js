@@ -794,6 +794,12 @@ class DeviceView extends View {
 			};
 		}
 
+		const operatingSystem = this.link["operating system"]?.v?.toLowerCase() ?? "";
+		if (host && this.link.type?.v.toLowerCase() === "hypervisor" && (operatingSystem.length === 0 || /windows|hyper-v/.test(operatingSystem))) { //the consoles of its VMs
+			const consoleButton = this.CreateSideButton("mono/hypervisor.svg", "Hyper-V console");
+			consoleButton.onclick = ()=> new Rdp({hyperv:true, host:host, file:this.args.file});
+		}
+
 		if (host && this.link.type?.v.toLowerCase() === "serial converter") { //a console server's serial ports, through the network
 			const serialButton = this.CreateSideButton("mono/serialconsole.svg", "Serial console");
 			serialButton.onclick = ()=> new Rs232({connectionType:"tcp", tcp:{host:host}});

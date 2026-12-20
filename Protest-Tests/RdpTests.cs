@@ -18,6 +18,18 @@ public class RdpTests {
         return writer.Encode();
     }
 
+    //IronRDP's Hyper-V console request: the VM's id in a preconnection blob, and no X.224 request
+    private static byte[] EncodeVmConnectRequest(string destination, string blob) {
+        AsnWriter writer = new AsnWriter(AsnEncodingRules.DER);
+        using (writer.PushSequence()) {
+            using (writer.PushSequence(ContextTag(0))) writer.WriteInteger(3390);
+            using (writer.PushSequence(ContextTag(2))) writer.WriteCharacterString(UniversalTagNumber.UTF8String, destination);
+            using (writer.PushSequence(ContextTag(3))) writer.WriteCharacterString(UniversalTagNumber.UTF8String, "token");
+            using (writer.PushSequence(ContextTag(5))) writer.WriteCharacterString(UniversalTagNumber.UTF8String, blob);
+        }
+        return writer.Encode();
+    }
+
     //TPKT + X.224 connection confirm + RDP_NEG_RSP
     private static byte[] ConnectionConfirm(uint selectedProtocol) {
         byte[] x224 = { 0x03, 0x00, 0x00, 0x13, 0x0e, 0xd0, 0x00, 0x00, 0x12, 0x34, 0x00, 0x02, 0x1f, 0x08, 0x00, 0, 0, 0, 0 };
@@ -736,5 +748,141 @@ public class RdpTests {
 
         byte[] expected = System.Security.Cryptography.SHA256.HashData(magic.Concat(nonce).Concat(key).ToArray());
         Assert.That(Rdp.ComputePublicKeyHash(magic, nonce, key), Is.EqualTo(expected));
+    }
+
+    private const string VM = "1bc5f8e3-7d2a-4c11-9f0e-2a6b3c4d5e6f";
+
+    [Test]
+    public void DecodeRequest_VmConnect_ReadsTheBlobWithoutAnX224Request() {
+        Rdp.RdCleanPathRequest request = Rdp.DecodeRequest(EncodeVmConnectRequest("hyperv01", $"{VM};EnhancedMode=1"));
+
+        Assert.That(request, Is.Not.Null);
+        Assert.Multiple(() => {
+            Assert.That(request!.IsVmConnect, Is.True);
+            Assert.That(request.destination, Is.EqualTo("hyperv01"));
+            Assert.That(request.preconnectionBlob, Is.EqualTo($"{VM};EnhancedMode=1"));
+            Assert.That(request.x224, Is.Null);
+        });
+    }
+
+    [Test]
+    public void DecodeRequest_NeitherX224NorBlob_ReturnsNull() {
+        Assert.That(Rdp.DecodeRequest(EncodeVmConnectRequest("hyperv01", "  ")), Is.Null);
+    }
+
+    //a generic blob beside an X.224 request stays an RDP connection
+    [Test]
+    public void DecodeRequest_BlobBesideX224_IsNotAConsole() {
+        AsnWriter writer = new AsnWriter(AsnEncodingRules.DER);
+        using (writer.PushSequence()) {
+            using (writer.PushSequence(ContextTag(0))) writer.WriteInteger(3390);
+            using (writer.PushSequence(ContextTag(2))) writer.WriteCharacterString(UniversalTagNumber.UTF8String, "host");
+            using (writer.PushSequence(ContextTag(5))) writer.WriteCharacterString(UniversalTagNumber.UTF8String, "routing");
+            using (writer.PushSequence(ContextTag(6))) writer.WriteOctetString(new byte[] { 0x03, 0x00, 0x00, 0x0b, 0x06, 0xe0, 0x00, 0x00, 0x00, 0x00, 0x00 });
+        }
+
+        Assert.That(Rdp.DecodeRequest(writer.Encode())!.IsVmConnect, Is.False);
+    }
+
+    [TestCase(VM, false)]
+    [TestCase(" " + VM + " ", false)]
+    [TestCase(VM + ";EnhancedMode=1", true)]
+    [TestCase("{" + VM + "};enhancedmode=1", true)]
+    public void TryParseVmConnect_TakesTheIdAndTheEnhancedSession(string blob, bool enhanced) {
+        Assert.That(Rdp.TryParseVmConnect(blob, out Guid vm, out bool isEnhanced), Is.True);
+        Assert.Multiple(() => {
+            Assert.That(vm, Is.EqualTo(Guid.Parse(VM)));
+            Assert.That(isEnhanced, Is.EqualTo(enhanced));
+        });
+    }
+
+    [TestCase("web01")]
+    [TestCase(VM + ";EnhancedMode=1;Other=1")]
+    [TestCase(VM + "\r\nTPKT")]
+    [TestCase("00000000-0000-0000-0000-000000000000")]
+    [TestCase(";EnhancedMode=1")]
+    [TestCase(null)]
+    public void TryParseVmConnect_RefusesAnythingElse(string? blob) {
+        Assert.That(Rdp.TryParseVmConnect(blob!, out _, out _), Is.False);
+    }
+
+    //RDP_PRECONNECTION_PDU_V2, its length counts the terminator, as Devolutions Gateway sends it
+    [TestCase(false, 92)]
+    [TestCase(true, 122)]
+    public void EncodePreconnectionBlob_IsAVersion2Pdu(bool enhanced, int size) {
+        string payload = Rdp.VmConnectPayload(Guid.Parse(VM), enhanced);
+        byte[] pdu = Rdp.EncodePreconnectionBlob(payload);
+
+        Assert.Multiple(() => {
+            Assert.That(payload, Is.EqualTo(VM.ToUpperInvariant() + (enhanced ? ";EnhancedMode=1" : "")));
+            Assert.That(pdu, Has.Length.EqualTo(size));
+            Assert.That(BitConverter.ToUInt32(pdu, 0), Is.EqualTo(size), "cbSize");
+            Assert.That(BitConverter.ToUInt32(pdu, 4), Is.Zero, "flags");
+            Assert.That(BitConverter.ToUInt32(pdu, 8), Is.EqualTo(2), "version");
+            Assert.That(BitConverter.ToUInt32(pdu, 12), Is.Zero, "id");
+            Assert.That(BitConverter.ToUInt16(pdu, 16), Is.EqualTo(payload.Length + 1), "cchPCB");
+            Assert.That(System.Text.Encoding.Unicode.GetString(pdu, 18, pdu.Length - 18), Is.EqualTo(payload + "\0"));
+        });
+    }
+
+    [Test]
+    public void TryParseDestination_ConsoleDefaultsToItsPort() {
+        Assert.That(Rdp.TryParseDestination("hyperv01", out string host, out int port, 2179), Is.True);
+        Assert.Multiple(() => {
+            Assert.That(host, Is.EqualTo("hyperv01"));
+            Assert.That(port, Is.EqualTo(2179));
+        });
+    }
+
+    //a console's response has the chain and the address, and no X.224 confirm: the client's X.224 exchange comes later
+    [Test]
+    public void EncodeResponse_WithoutX224_IsAConsolesResponse() {
+        List<byte[]> chain = new List<byte[]> { new byte[] { 1, 2, 3 } };
+        AsnReader sequence = new AsnReader(Rdp.EncodeResponse(null!, chain, "10.0.0.3:2179"), AsnEncodingRules.DER).ReadSequence();
+
+        List<int> tags = new List<int>();
+        while (sequence.HasData) {
+            Asn1Tag tag = sequence.PeekTag();
+            tags.Add(tag.TagValue);
+            sequence.ReadEncodedValue();
+        }
+
+        Assert.That(tags, Is.EqualTo(new[] { 0, 7, 9 }));
+    }
+
+    //The console runs CredSSP before its X.224 exchange: the recording starts with a handshake made from the server's
+    //X.224 confirm, which is left out, as is CredSSP, and then goes on as an RDP recording does.
+    [Test]
+    public void StreamRecorder_Console_MakesTheHandshakeFromTheConfirm() {
+        List<byte> recorded = new List<byte>();
+        byte[]? confirmed = null;
+        byte[] handshake = { 0x30, 0x03, 0xa0, 0x01, 0x00 };
+        Rdp.StreamRecorder recorder = new Rdp.StreamRecorder((buffer, count) => recorded.AddRange(buffer.AsSpan(0, count)), () => { }, confirm => {
+            confirmed = confirm;
+            return handshake;
+        });
+
+        //CredSSP, both ways
+        recorder.ObserveClient(new byte[] { 0x30, 0x05, 0xa0, 0x03, 0x02, 0x01, 0x06 });
+        byte[] tsRequest = { 0x30, 0x05, 0xa0, 0x03, 0x02, 0x01, 0x06 };
+        recorder.ObserveServer(tsRequest, tsRequest.Length);
+
+        //the client's X.224 request, then the server's confirm, in two reads
+        recorder.ObserveClient(X224ConnectionRequest(2, false));
+        byte[] confirm = ConnectionConfirm(2);
+        recorder.ObserveServer(confirm[..6], 6);
+        Assert.That(recorded, Is.Empty);
+        recorder.ObserveServer(confirm[6..], confirm.Length - 6);
+
+        recorder.ObserveClient(MCS_CONNECT_INITIAL);
+        byte[] demandActive = SendDataIndication(new byte[] { 0x80, 0x01, 0x11, 0x00, 0xea, 0x03, 0x01, 0x00 });
+        byte[] fastPath = { 0x00, 0x05, 0xaa, 0xbb, 0xcc };
+        byte[] stream = LicensePdu(0xff, 12).Concat(demandActive).Concat(fastPath).ToArray();
+        recorder.ObserveServer(stream, stream.Length);
+
+        Assert.Multiple(() => {
+            Assert.That(confirmed, Is.EqualTo(confirm));
+            Assert.That(recorded.ToArray(), Is.EqualTo(handshake.Concat(stream).ToArray()));
+        });
     }
 }

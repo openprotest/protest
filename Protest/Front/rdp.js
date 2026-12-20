@@ -2,6 +2,15 @@
 
 class Rdp extends Window {
 	static DEFAULT_PORT = 3389;
+	static HYPERV_PORT = 2179; //the Hyper-V host's console service
+
+	static GUID = /^[0-9a-f]{8}-([0-9a-f]{4}-){3}[0-9a-f]{12}$/i;
+
+	//Msvm_ComputerSystem's EnabledState
+	static VM_STATES = {
+		"2":"running", "3":"off", "6":"saved", "9":"paused", "32768":"paused", "32769":"saved",
+		"32770":"starting", "32773":"saving", "32774":"stopping", "32776":"pausing", "32777":"resuming"
+	};
 
 	static loadPromise = null;
 	static library = null;
@@ -82,8 +91,9 @@ class Rdp extends Window {
 		preload.as = "image";
 		this.win.appendChild(preload);
 
-		this.SetTitle("RDP");
-		this.SetIcon("mono/rdp.svg");
+		//a Hyper-V console is the screen of a VM, through its host
+		this.SetTitle(this.args.hyperv ? "Hyper-V console" : "RDP");
+		this.SetIcon(this.args.hyperv ? "mono/hypervisor.svg" : "mono/rdp.svg");
 
 		this.SetupToolbar();
 
@@ -153,9 +163,10 @@ class Rdp extends Window {
 		this._fullscreenHandler = ()=> this.ScheduleResize();
 		document.addEventListener("fullscreenchange", this._fullscreenHandler);
 
-		//without credentials the dialog asks for them first
-		if (this.args.host && !isRestored && (this.args.credential || this.password !== null)) {
-			this.SetTitle(`RDP - ${this.args.host}`);
+		//without credentials the dialog asks for them first, a console logs in only with the host's username and password
+		const canLogIn = this.args.hyperv ? Boolean(this.args.vm) && this.password !== null : this.args.credential || this.password !== null;
+		if (this.args.host && !isRestored && canLogIn) {
+			this.SetTitle(this.TitleText());
 			this.Connect();
 		}
 		else {
@@ -189,11 +200,21 @@ class Rdp extends Window {
 		return typeof library.legacyGraphics === "function" ? builder.withExtension(library.legacyGraphics(true)) : builder;
 	}
 
+	TitleText() {
+		return this.args.hyperv ? `Hyper-V - ${this.args.vmName || this.args.host}` : `RDP - ${this.args.host}`;
+	}
+
 	async Connect() {
 		const host = this.args.host;
 		if (!host) return;
 
-		const port = this.args.port || Rdp.DEFAULT_PORT;
+		const hyperV = this.args.hyperv === true;
+		if (hyperV && !Rdp.GUID.test(this.args.vm ?? "")) {
+			this.ConnectDialog(host);
+			return;
+		}
+
+		const port = this.args.port || (hyperV ? Rdp.HYPERV_PORT : Rdp.DEFAULT_PORT);
 		const connectionId = ++this.connectionId;
 
 		this.Disconnect();
@@ -213,7 +234,8 @@ class Rdp extends Window {
 			return;
 		}
 
-		const serverSideAuth = Boolean(this.args.credential);
+		//IronRDP runs a console's CredSSP itself, the gateway can't log in to it with a vault credential
+		const serverSideAuth = Boolean(this.args.credential) && !hyperV;
 
 		let username = this.args.username ?? "";
 		let password = this.password ?? "";
@@ -226,7 +248,7 @@ class Rdp extends Window {
 		if (username.length === 0) {
 			this.ShowStatus("mono/error.svg", "Credentials are required");
 			this.connectButton.disabled = false;
-			this.PromptCredentials("Enter credentials for this host.");
+			this.PromptCredentials(hyperV ? "Enter the credentials of the Hyper-V host." : "Enter credentials for this host.");
 			return;
 		}
 
@@ -268,6 +290,10 @@ class Rdp extends Window {
 			builder = builder.withExtension(library.enableCredssp(false));
 		}
 
+		if (hyperV) { //the VM's id goes to the host's console service, the enhanced session asks for the guest's own remote desktop
+			builder = builder.withExtension(library.vmConnect(this.args.vm, this.args.enhanced ? "enhanced" : "basic"));
+		}
+
 		const config = builder.build();
 
 		let session;
@@ -295,7 +321,7 @@ class Rdp extends Window {
 		this.connected = true;
 		if (this.args.ares) this.aresConnected = true;
 		this.HideStatus();
-		this.SetTitle(`RDP - ${host}`);
+		this.SetTitle(this.TitleText());
 
 		userInteraction.setVisibility(true);
 		this.UpdateScale();
@@ -806,6 +832,11 @@ class Rdp extends Window {
 	}
 
 	ConnectDialog(target="", isNew=false) {
+		if (this.args.hyperv) {
+			this.HyperVDialog(target, isNew);
+			return;
+		}
+
 		const dialog = this.DialogBox("280px");
 		if (dialog === null) return;
 
@@ -978,7 +1009,7 @@ class Rdp extends Window {
 			if (this.aresConnected) delete this.args.ares;
 
 			dialog.Close();
-			this.SetTitle(`RDP - ${this.args.host}`);
+			this.SetTitle(this.TitleText());
 			this.Connect();
 		};
 
@@ -1001,6 +1032,242 @@ class Rdp extends Window {
 
 		UpdateSelection();
 		setTimeout(()=> methodBox.container.focus(), 200);
+	}
+
+	//The Hyper-V console of a VM: the host shows the VM's screen, and logs in with the host's account, in the Hyper-V
+	//Administrators group. The VMs are listed from the host's WMI where the Pro-test server reaches it, otherwise the
+	//VM's id is typed, as Get-VM shows it.
+	HyperVDialog(target="", isNew=false) {
+		const dialog = this.DialogBox("400px");
+		if (dialog === null) return;
+
+		const {okButton, cancelButton, innerBox} = dialog;
+		okButton.value = "Connect";
+
+		const dialogBox = innerBox.parentElement;
+		dialogBox.style.maxWidth = "520px";
+		dialogBox.parentElement.onclick = event=> event.stopPropagation();
+
+		innerBox.style.display = "grid";
+		innerBox.style.gridTemplateColumns = "124px minmax(50px, 360px)";
+		innerBox.style.gridAutoRows = "36px";
+		innerBox.style.alignItems = "center";
+		innerBox.style.alignContent = "start";
+		innerBox.style.padding = "20px";
+
+		const CreateRow = (text, input)=> {
+			const label = document.createElement("div");
+			label.textContent = text;
+			innerBox.append(label, input);
+			return { label:label, Show:visible=> label.style.display = input.style.display = visible ? "" : "none" };
+		};
+
+		const hostInput = document.createElement("input");
+		hostInput.type = "text";
+		hostInput.value = target ?? "";
+		CreateRow("Host:", hostInput);
+
+		const BY_ID = "id";
+		const vmSelect = document.createElement("select");
+		CreateRow("Virtual machine:", vmSelect);
+
+		const idInput = document.createElement("input");
+		idInput.type = "text";
+		idInput.placeholder = "00000000-0000-0000-0000-000000000000";
+		idInput.spellcheck = false;
+		const idRow = CreateRow("VM ID:", idInput);
+		idRow.label.title = "As Get-VM shows it on the host";
+
+		const sessionBox = new FewBox(["Basic", "Enhanced"]);
+		sessionBox.Select(this.args.enhanced ? 1 : 0);
+		const sessionRow = CreateRow("Session:", sessionBox.container);
+		sessionRow.label.title = "Basic shows the VM's screen, as from boot, for any guest. Enhanced connects to the guest's own remote desktop, where the VM offers it.";
+
+		const usernameInput = document.createElement("input");
+		usernameInput.type = "text";
+		usernameInput.placeholder = "domain\\username";
+		usernameInput.value = this.args.username ?? "";
+		const usernameRow = CreateRow("Username:", usernameInput);
+		usernameRow.label.title = "An account of the Hyper-V host";
+
+		const passwordInput = document.createElement("input");
+		passwordInput.type = "password";
+		CreateRow("Password:", passwordInput);
+
+		const rememberPasswordToggle = this.CreateToggle("Remember password", false, innerBox);
+		rememberPasswordToggle.label.style.gridColumn = "2";
+		rememberPasswordToggle.label.style.whiteSpace = "nowrap";
+		rememberPasswordToggle.label.style.overflow = "hidden";
+		rememberPasswordToggle.label.style.textOverflow = "ellipsis";
+
+		if ("password" in this.args) {
+			rememberPasswordToggle.checkbox.checked = true;
+			passwordInput.value = this.args.password;
+		}
+
+		//as tall as the rows it shows
+		const FitHeight = ()=> {
+			const buttons = innerBox.style.bottom;
+			innerBox.style.bottom = "auto";
+			const rows = innerBox.offsetHeight;
+			innerBox.style.bottom = buttons;
+			if (rows > 0) dialogBox.style.maxHeight = `${rows + Number.parseInt(buttons)}px`;
+		};
+
+		const SelectedVm = ()=> vmSelect.value === BY_ID ? idInput.value.trim() : vmSelect.value;
+
+		const UpdateOkState = ()=> {
+			okButton.disabled = hostInput.value.trim().length === 0 || !Rdp.GUID.test(SelectedVm());
+		};
+
+		const UpdateFields = ()=> {
+			idRow.Show(vmSelect.value === BY_ID);
+			FitHeight();
+			UpdateOkState();
+		};
+
+		let listedHost = null;
+		let listing = 0;
+		const ListMachines = async ()=> {
+			const host = hostInput.value.trim();
+			if (host === listedHost) return;
+			listedHost = host;
+
+			const id = ++listing;
+			vmSelect.textContent = "";
+
+			let machines = [];
+			if (host.length > 0) {
+				vmSelect.append(new Option("Loading...", ""));
+				vmSelect.disabled = true;
+				UpdateFields();
+
+				machines = await Rdp.ListVirtualMachines(host);
+				if (id !== listing) return;
+
+				vmSelect.textContent = "";
+				vmSelect.disabled = false;
+			}
+
+			for (const machine of machines) {
+				const option = new Option(machine.state ? `${machine.name} (${machine.state})` : machine.name, machine.id);
+				option.dataset.name = machine.name;
+				vmSelect.append(option);
+			}
+			vmSelect.append(new Option(machines.length > 0 ? "Other, by ID" : "By ID", BY_ID));
+
+			const current = machines.find(machine=> machine.id.toLowerCase() === this.args.vm?.toLowerCase());
+			if (current) {
+				vmSelect.value = current.id;
+			}
+			else if (this.args.vm && host === this.args.host) {
+				vmSelect.value = BY_ID;
+				idInput.value = this.args.vm;
+			}
+			else {
+				vmSelect.value = machines.length > 0 ? machines[0].id : BY_ID;
+			}
+
+			UpdateFields();
+		};
+
+		vmSelect.onchange = UpdateFields;
+		hostInput.onchange = ListMachines;
+		hostInput.oninput = idInput.oninput = UpdateOkState;
+
+		okButton.onclick = ()=> {
+			this.args.host = hostInput.value.trim();
+			this.args.vm = SelectedVm();
+			this.args.enhanced = sessionBox.index === 1;
+
+			const option = vmSelect.value === BY_ID ? null : vmSelect.selectedOptions[0];
+			if (option?.dataset.name) this.args.vmName = option.dataset.name;
+			else delete this.args.vmName;
+
+			this.args.username = usernameInput.value.trim();
+			this.password = passwordInput.value.length > 0 ? passwordInput.value : null;
+
+			if (rememberPasswordToggle.checkbox.checked && this.password !== null) {
+				this.args.password = this.password;
+			}
+			else {
+				delete this.args.password;
+			}
+
+			delete this.args.credential;
+			delete this.args.port; //the host's console service
+
+			//the logs put the connections of the A.R.E.S. call that opened this window on A.R.E.S., until the user connects it again
+			if (this.aresConnected) delete this.args.ares;
+
+			dialog.Close();
+			this.SetTitle(this.TitleText());
+			this.Connect();
+		};
+
+		if (isNew) {
+			cancelButton.value = "Close";
+			cancelButton.onclick = ()=> {
+				dialog.Close();
+				this.Close();
+			};
+		}
+
+		hostInput.onkeydown = idInput.onkeydown = usernameInput.onkeydown = passwordInput.onkeydown = event=> {
+			if (event.key !== "Enter") return;
+			if (event.target === hostInput) ListMachines();
+			if (!okButton.disabled) okButton.click();
+		};
+
+		ListMachines();
+		dialogBox.style.transition = "transform .2s, max-height .2s";
+
+		setTimeout(()=> {
+			const input = hostInput.value.trim().length === 0 ? hostInput : usernameInput.value.length === 0 ? usernameInput : passwordInput;
+			input.focus();
+		}, 200);
+	}
+
+	//The VMs of a Hyper-V host, from its WMI, by name. None when the Pro-test server can't query it, such as off Windows.
+	static async ListVirtualMachines(host) {
+		const controller = new AbortController();
+		const timeout = setTimeout(()=> controller.abort(), 20_000);
+		try {
+			const response = await fetch(`wmi/query?target=${encodeURIComponent(host)}&namespace=${encodeURIComponent("virtualization\\v2")}`, {
+				method: "POST",
+				body: "SELECT Name, ElementName, EnabledState FROM Msvm_ComputerSystem",
+				signal: controller.signal
+			});
+			if (response.status !== 200) return [];
+			return Rdp.ParseVirtualMachines(await response.text());
+		}
+		catch {
+			return [];
+		}
+		finally {
+			clearTimeout(timeout);
+		}
+	}
+
+	//The WMI query's answer: the number of properties, their names, then each object's values, all ending in a DEL.
+	//The host is listed with the VMs, by its computer name, a VM by its id.
+	static ParseVirtualMachines(text) {
+		const values = text.split(String.fromCharCode(127));
+		const count = parseInt(values[0]);
+		if (!(count > 0)) return [];
+
+		const names = values.slice(1, count + 1);
+		const id = names.indexOf("Name"), name = names.indexOf("ElementName"), state = names.indexOf("EnabledState");
+		if (id < 0 || name < 0) return [];
+
+		const machines = [];
+		for (let i = count + 1; i + count <= values.length; i += count) {
+			const row = values.slice(i, i + count);
+			if (!Rdp.GUID.test(row[id])) continue;
+			machines.push({ id:row[id], name:row[name] || row[id], state:Rdp.VM_STATES[row[state]] ?? "" });
+		}
+
+		return machines.sort((a, b)=> a.name.localeCompare(b.name));
 	}
 
 	PromptCredentials(text) {
