@@ -137,6 +137,7 @@ internal static class Router {
 
         ["/wmi/query"]                           = new Route((ctx, username) => new(OperatingSystem.IsWindows() ? Protocols.Wmi.Query(ctx) : null)),
         ["/rdp/vms"]                             = new Route((ctx, username) => new(OperatingSystem.IsWindows() ? Protocols.Wmi.VirtualMachines(ctx) : "[]"u8.ToArray())),
+        ["/vnc/vms"]                             = new Route(async (ctx, username) => await Protocols.VmConsole.ListMachinesHandler(ctx), "POST"),
         ["/wmi/killprocess"]                     = new Route((ctx, username) => new(OperatingSystem.IsWindows() ? Protocols.Wmi.WmiKillProcess(ctx) : null), "POST"),
 
         ["/rproxy/list"]                         = new Route((ctx, username) => new(Proxy.ReverseProxy.List())),

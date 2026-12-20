@@ -4,6 +4,12 @@ class Vnc extends Window {
 	static loadPromise = null;
 	static RFB = null;
 
+	//the hypervisors whose APIs open their VMs' consoles, a VNC server for the gateway to log in to
+	static CONSOLES = {
+		proxmox: { name:"Proxmox", port:8006, username:"root@pam, or a token: user@pam!name", usernameTip:"An account of the Proxmox host, with its realm, or an API token with its secret for a password" },
+		xen    : { name:"XCP-ng",  port:443,  username:"root", usernameTip:"An account of the pool master of XCP-ng or XenServer" }
+	};
+
 	constructor(args) {
 		super();
 
@@ -27,8 +33,9 @@ class Vnc extends Window {
 		preload.as = "image";
 		this.win.appendChild(preload);
 
-		this.SetTitle("VNC");
-		this.SetIcon("mono/vnc.svg");
+		this.console = Vnc.CONSOLES[this.args.console] ?? null;
+		this.SetTitle(this.console ? `${this.console.name} console` : "VNC");
+		this.SetIcon(this.console ? "mono/hypervisor.svg" : "mono/vnc.svg");
 
 		this.SetupToolbar();
 
@@ -89,8 +96,8 @@ class Vnc extends Window {
 			window.addEventListener("focus", this._clipboardSyncHandler);
 			document.addEventListener("visibilitychange", this._clipboardSyncHandler);
 
-			if (this.args.host && !isRestored) {
-				this.SetTitle(`VNC - ${this.args.host}`);
+			if (this.CanConnect() && !isRestored) {
+				this.SetTitle(this.TitleText());
 				this.Connect(this.args.host);
 			}
 			else {
@@ -113,12 +120,20 @@ class Vnc extends Window {
 		return Vnc.loadPromise;
 	}
 
-	async Connect() {
-		const host = this.args.host;
-		if (!host) return;
+	//a host, and a console's VM
+	CanConnect() {
+		return Boolean(this.args.host) && (!this.console || Boolean(this.args.vm));
+	}
 
-		const port = this.args.port || 5900;
-		const target = `${host}:${port}`;
+	TitleText() {
+		return this.console ? `${this.console.name} - ${this.args.vmName || this.args.vm || this.args.host}` : `VNC - ${this.args.host}`;
+	}
+
+	async Connect() {
+		if (!this.CanConnect()) return;
+		const host = this.args.host;
+
+		const target = this.console ? host : `${host}:${this.args.port || 5900}`; //a console's host can carry the API's port
 
 		let RFB;
 		try {
@@ -143,8 +158,9 @@ class Vnc extends Window {
 
 		//vault credentials are resolved and authenticated by the server, only manual logins are handled by noVNC.
 		//A username is only asked for by Macs, for Apple's authentication: noVNC asks for what is missing.
+		//A console's VNC login is the server's, with the password the hypervisor gives it.
 		const options = Object.create(null);
-		if (!this.args.credential && (this.password || this.username)) {
+		if (!this.console && !this.args.credential && (this.password || this.username)) {
 			options.credentials = {};
 			if (this.username) options.credentials.username = this.username;
 			if (this.password) options.credentials.password = this.password;
@@ -156,7 +172,13 @@ class Vnc extends Window {
 		const passwordAttributeParam = !this.args.credential && !this.password && this.args.file && this.args.passwordAttribute
 			? `&passwordattribute=${encodeURIComponent(this.args.passwordAttribute)}` : "";
 		const aresParam = this.args.ares ? `&ares=${encodeURIComponent(this.args.ares)}` : ""; //the A.R.E.S. call that opened this window
-		const url = `${KEEP.isSecure ? "wss" : "ws"}://${window.location.host}/ws/vnc?target=${encodeURIComponent(target)}${fileParam}${credentialParam}${passwordAttributeParam}${aresParam}`;
+		//the VM, and the certificate the user approved for the hypervisor
+		const consoleParam = this.console
+			? `&console=${this.args.console}&vm=${encodeURIComponent(this.args.vm)}${this.args.thumbprint ? `&thumbprint=${this.args.thumbprint}` : ""}` : "";
+		const url = `${KEEP.isSecure ? "wss" : "ws"}://${window.location.host}/ws/vnc?target=${encodeURIComponent(target)}${consoleParam}${fileParam}${credentialParam}${passwordAttributeParam}${aresParam}`;
+
+		//a console's typed account goes first, for the server to log in to the hypervisor's API
+		const login = this.console && !this.args.credential ? JSON.stringify({ username:this.args.username ?? "", password:this.password ?? "" }) : null;
 
 		const NativeWebSocket = window.WebSocket;
 		let sessionRecording = false;
@@ -167,6 +189,7 @@ class Vnc extends Window {
 			const socket = protocols === undefined ? new NativeWebSocket(address) : new NativeWebSocket(address, protocols);
 			if (String(address) === url) {
 				win.gatewaySocket = socket;
+				if (login) socket.addEventListener("open", ()=> socket.send(login), { once:true });
 				socket.addEventListener("message", event=> {
 					if (typeof event.data !== "string") return;
 					event.stopImmediatePropagation();
@@ -217,7 +240,7 @@ class Vnc extends Window {
 		this.rfb.addEventListener("connect", ()=> {
 			if (this.rfb !== rfb) return;
 			if (this.args.ares) this.aresConnected = true;
-			this.SetTitle(`VNC - ${host}`);
+			this.SetTitle(this.TitleText());
 			this.statusBox.style.display = "none";
 			this.connectButton.disabled = true;
 			if (sessionRecording) this.ShowToast("This session is being recorded");
@@ -243,9 +266,10 @@ class Vnc extends Window {
 			this._securityFailed = true;
 			this.statusBox.style.display = "initial";
 			this.statusBox.style.backgroundImage = "url(mono/error.svg)";
-			this.statusBox.textContent = "Security failure";
+			this.statusBox.textContent = this.console && e.detail?.reason ? e.detail.reason : "Security failure";
 			this.connectButton.disabled = false;
-			this.PromptPasswordRetry(e.detail?.reason);
+			if (this.console) this.ConsoleDialog(false, e.detail?.reason);
+			else this.PromptPasswordRetry(e.detail?.reason);
 		});
 
 		this.rfb.addEventListener("credentialsrequired", e=> {
@@ -263,6 +287,11 @@ class Vnc extends Window {
 	}
 
 	ConnectDialog(target="", isNew=false, credentialsRequired=false, usernameRequired=false) {
+		if (this.console) {
+			this.ConsoleDialog(isNew);
+			return;
+		}
+
 		const dialog = this.DialogBox("240px");
 		if (dialog === null) return;
 
@@ -325,16 +354,8 @@ class Vnc extends Window {
 		passwordInput.type = "password";
 		innerBox.append(passwordLabel, passwordInput);
 
-		const rememberPasswordToggle = this.CreateToggle("Remember password", false, innerBox);
+		const rememberPasswordToggle = this.CreateRememberToggle(innerBox, passwordInput);
 		rememberPasswordToggle.label.style.gridArea = "7 / 2 / 7 / 4";
-		rememberPasswordToggle.label.style.whiteSpace = "nowrap";
-		rememberPasswordToggle.label.style.overflow = "hidden";
-		rememberPasswordToggle.label.style.textOverflow = "ellipsis";
-
-		if ("password" in this.args) {
-			rememberPasswordToggle.checkbox.checked = true;
-			passwordInput.value = this.args.password ?? "";
-		}
 
 		const credentialsLabel = document.createElement("div");
 		credentialsLabel.style.gridArea = "5 / 1";
@@ -378,24 +399,13 @@ class Vnc extends Window {
 			UpdateOkState();
 		};
 
-		const listLoaded = (async ()=> {
-			try {
-				const response = await fetch("vault/credential/list");
-				if (response.status === 200) {
-					const json = await response.json();
-					for (const item of json) {
-						credentialsInput.append(new Option(item.name || item.username || item.guid, item.guid));
-					}
-				}
-			}
-			catch {}
-
+		const listLoaded = Window.ListCredentials(credentialsInput).then(()=> {
 			if (this.args.credential) {
 				SelectVaultEntry(this.args.credential);
 			}
 
 			UpdateOkState();
-		})();
+		});
 
 		this.AddDropTarget(dialogBox, {
 			accept     : [Window.DRAG_CREDENTIALS],
@@ -456,11 +466,7 @@ class Vnc extends Window {
 		};
 
 		if (isNew) {
-			cancelButton.value = "Close";
-			cancelButton.onclick = ()=> {
-				dialog.Close();
-				this.Close();
-			};
+			this.CloseWithDialog(dialog);
 		}
 		else if (credentialsRequired) {
 			cancelButton.onclick = ()=> {
@@ -485,6 +491,245 @@ class Vnc extends Window {
 			: usernameRequired && usernameInput.value.length === 0 ? usernameInput
 			: passwordInput;
 		setTimeout(()=> focus.focus(), 200);
+	}
+
+	//A VM's console: the hypervisor's API lists its VMs, with the account typed here or a vault credential. A certificate
+	//this server doesn't trust is the user's to approve, by its fingerprint, which then goes with the connection.
+	ConsoleDialog(isNew=false, reason=null) {
+		const dialog = this.DialogBox("400px");
+		if (dialog === null) return;
+
+		const {okButton, innerBox, buttonBox, FitHeight} = dialog;
+		okButton.value = "Connect";
+
+		const dialogBox = innerBox.parentElement;
+		const CreateRow = this.DialogRows(dialog);
+
+		//why the listing failed, or else the last connection
+		const message = document.createElement("div");
+		message.style.gridColumn = "1 / 3";
+		message.style.padding = "4px 0 8px 0";
+		message.style.fontWeight = "600";
+		message.style.overflowWrap = "anywhere";
+		innerBox.appendChild(message);
+
+		const methodBox = new FewBox(["Manual", "Credentials"]);
+		methodBox.Select(this.args.credential ? 1 : 0);
+		CreateRow("Method:", methodBox.container);
+
+		const hostInput = document.createElement("input");
+		hostInput.type = "text";
+		hostInput.placeholder = `host, or host:${this.console.port}`;
+		hostInput.value = this.args.host ?? "";
+		CreateRow("Host:", hostInput);
+
+		const usernameInput = document.createElement("input");
+		usernameInput.type = "text";
+		usernameInput.placeholder = this.console.username;
+		usernameInput.autocomplete = "off";
+		usernameInput.value = this.args.username ?? "";
+		const usernameRow = CreateRow("Username:", usernameInput);
+		usernameRow.label.title = this.console.usernameTip;
+
+		const passwordInput = document.createElement("input");
+		passwordInput.type = "password";
+		const passwordRow = CreateRow("Password:", passwordInput);
+
+		const rememberPasswordToggle = this.CreateRememberToggle(innerBox, passwordInput);
+		rememberPasswordToggle.label.style.gridColumn = "2";
+		if (!("password" in this.args) && this.password) passwordInput.value = this.password; //typed for this window, until it closes
+
+		const credentialsInput = document.createElement("select");
+		const credentialsRow = CreateRow("Credentials:", credentialsInput);
+
+		const vmSelect = document.createElement("select");
+		CreateRow("Virtual machine:", vmSelect);
+
+		const certificateBox = document.createElement("div");
+		certificateBox.style.whiteSpace = "pre-line";
+		certificateBox.style.userSelect = "text";
+		certificateBox.style.overflowWrap = "anywhere";
+		certificateBox.style.padding = "8px 0";
+		const certificateRow = CreateRow("Certificate:", certificateBox);
+		certificateRow.label.style.alignSelf = "start";
+		certificateRow.label.style.paddingTop = "8px";
+
+		const trustToggle = this.CreateToggle("Trust this certificate", false, innerBox);
+		trustToggle.label.style.gridColumn = "2";
+
+		let thumbprint = this.args.thumbprint ?? null; //approved
+		let offered = null; //presented, not trusted
+
+		const ShowCertificate = certificate=> {
+			offered = certificate?.fingerprint ?? null;
+			certificateRow.Show(offered !== null);
+			trustToggle.label.style.display = offered !== null ? "" : "none";
+			trustToggle.checkbox.checked = false;
+			if (offered === null) return;
+
+			const problems = [];
+			if (certificate.chainError) problems.push("is not from a trusted authority");
+			if (certificate.nameMismatch) problems.push("does not name the host");
+			const fingerprint = offered.match(/.{2}/g).join(":");
+			certificateBox.textContent = `The host's certificate ${problems.length ? problems.join(" and ") : "is not trusted"}.\nSHA-256 fingerprint\n${fingerprint}`;
+		};
+
+		const ShowMessage = error=> {
+			message.textContent = error ?? reason ?? "";
+			message.style.display = message.textContent ? "" : "none";
+		};
+
+		const Login = ()=> methodBox.index === 0
+			? { username:usernameInput.value.trim(), password:passwordInput.value }
+			: { credential:credentialsInput.value };
+
+		const HasLogin = ()=> hostInput.value.trim().length > 0
+			&& (methodBox.index === 0 ? usernameInput.value.trim().length > 0 && passwordInput.value.length > 0 : credentialsInput.value.length > 0);
+
+		const UpdateOkState = ()=> {
+			okButton.disabled = !HasLogin() || !vmSelect.value;
+		};
+
+		const UpdateFields = ()=> {
+			const manual = methodBox.index === 0;
+			usernameRow.Show(manual);
+			passwordRow.Show(manual);
+			rememberPasswordToggle.label.style.display = manual ? "" : "none";
+			credentialsRow.Show(!manual);
+			FitHeight();
+			UpdateOkState();
+		};
+
+		let listedKey = null;
+		let listing = 0;
+		const ListMachines = async ()=> {
+			const host = hostInput.value.trim();
+			const login = Login();
+			const key = JSON.stringify([host, login, thumbprint]);
+			if (key === listedKey) return;
+			listedKey = key;
+
+			const id = ++listing;
+			vmSelect.textContent = "";
+			vmSelect.disabled = true;
+			ShowMessage(null);
+			ShowCertificate(null);
+
+			if (!HasLogin()) {
+				vmSelect.append(new Option("Enter the host and the login", ""));
+				UpdateFields();
+				return;
+			}
+
+			vmSelect.append(new Option("Loading...", ""));
+			UpdateFields();
+
+			let result;
+			try {
+				const response = await fetch("vnc/vms", {
+					method: "POST",
+					body  : JSON.stringify({ platform:this.args.console, host:host, thumbprint:thumbprint, ...login }),
+					signal: AbortSignal.timeout(30_000)
+				});
+				result = response.status === 200 ? await response.json() : { error:`The server answered ${response.status}` };
+			}
+			catch (ex) {
+				result = { error:ex.message };
+			}
+			if (id !== listing) return;
+
+			const machines = Array.isArray(result.machines) ? result.machines : [];
+			vmSelect.textContent = "";
+			for (const machine of machines) {
+				const option = new Option(machine.state ? `${machine.name} (${machine.state})` : machine.name, machine.id);
+				option.dataset.name = machine.name;
+				vmSelect.append(option);
+			}
+			if (machines.length === 0) vmSelect.append(new Option(result.machines ? "No virtual machines" : "", ""));
+			vmSelect.disabled = machines.length === 0;
+			vmSelect.value = machines.find(machine=> machine.id === this.args.vm)?.id ?? machines[0]?.id ?? "";
+
+			ShowCertificate(result.certificate);
+			ShowMessage(result.error);
+			UpdateFields();
+		};
+
+		const listLoaded = Window.ListCredentials(credentialsInput).then(()=> {
+			if (this.args.credential) credentialsInput.value = this.args.credential;
+		});
+
+		this.AddDropTarget(dialogBox, {
+			accept     : [Window.DRAG_CREDENTIALS],
+			text       : "Drop credentials here...",
+			labelParent: buttonBox,
+			tip        : "Drop key to auto-fill",
+			onDrop     : async (format, guid)=> {
+				await listLoaded;
+				methodBox.Select(1);
+				credentialsInput.value = guid;
+				UpdateFields();
+				ListMachines();
+			}
+		});
+
+		methodBox.container.onchange = ()=> {
+			UpdateFields();
+			ListMachines();
+		};
+		hostInput.onchange = usernameInput.onchange = passwordInput.onchange = credentialsInput.onchange = ListMachines;
+		hostInput.oninput = usernameInput.oninput = passwordInput.oninput = UpdateOkState;
+		vmSelect.onchange = UpdateOkState;
+
+		trustToggle.checkbox.onchange = ()=> {
+			if (!trustToggle.checkbox.checked || offered === null) return;
+			thumbprint = offered;
+			ListMachines();
+		};
+
+		okButton.onclick = ()=> {
+			this.args.host = hostInput.value.trim();
+			this.args.vm = vmSelect.value;
+
+			const name = vmSelect.selectedOptions[0]?.dataset.name;
+			if (name) this.args.vmName = name;
+			else delete this.args.vmName;
+
+			if (thumbprint) this.args.thumbprint = thumbprint;
+			else delete this.args.thumbprint;
+
+			if (methodBox.index === 0) {
+				this.KeepTypedCredentials(usernameInput.value, passwordInput.value, rememberPasswordToggle.checkbox.checked);
+			}
+			else {
+				this.password = null;
+				delete this.args.password;
+				this.args.credential = credentialsInput.value;
+			}
+
+			this.ConnectFromDialog(dialog);
+		};
+
+		if (isNew) this.CloseWithDialog(dialog);
+
+		hostInput.onkeydown = usernameInput.onkeydown = passwordInput.onkeydown = event=> {
+			if (event.key !== "Enter") return;
+			if (!okButton.disabled) okButton.click();
+			else ListMachines();
+		};
+
+		ShowMessage(null);
+		ShowCertificate(null);
+		UpdateFields();
+		listLoaded.then(ListMachines);
+		dialogBox.style.transition = "transform .2s, max-height .2s";
+
+		setTimeout(()=> {
+			const input = hostInput.value.trim().length === 0 ? hostInput
+				: methodBox.index === 1 ? vmSelect
+				: usernameInput.value.length === 0 ? usernameInput
+				: passwordInput;
+			input.focus();
+		}, 200);
 	}
 
 	PromptPasswordRetry(reason) {
@@ -797,7 +1042,8 @@ class Vnc extends Window {
 	//What the window is connected to, for the user to attach it to an A.R.E.S. message: the tool that works in it, its protocol and its host.
 	//Null while it is not connected. A recording is not a connection.
 	AresConnection() {
-		return this.rfb?._rfbConnectionState === "connected" && !this.args.isRecording ? {tool:"remote_desktop", kind:"vnc", target:this.args.host} : null;
+		if (this.rfb?._rfbConnectionState !== "connected" || this.args.isRecording) return null;
+		return {tool:"remote_desktop", kind:"vnc", target:this.console ? `${this.args.host}, VM ${this.args.vmName || this.args.vm}` : this.args.host};
 	}
 
 	//the selected screen, as it is shown, like a saved screenshot

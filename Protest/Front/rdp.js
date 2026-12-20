@@ -1007,22 +1007,7 @@ class Rdp extends Window {
 		okButton.value = "Connect";
 
 		const dialogBox = innerBox.parentElement;
-		dialogBox.style.maxWidth = "520px";
-		dialogBox.parentElement.onclick = event=> event.stopPropagation();
-
-		innerBox.style.display = "grid";
-		innerBox.style.gridTemplateColumns = "124px minmax(50px, 360px)";
-		innerBox.style.gridAutoRows = "36px";
-		innerBox.style.alignItems = "center";
-		innerBox.style.alignContent = "start";
-		innerBox.style.padding = "20px";
-
-		const CreateRow = (text, input)=> {
-			const label = document.createElement("div");
-			label.textContent = text;
-			innerBox.append(label, input);
-			return { label:label, Show:visible=> label.style.display = input.style.display = visible ? "" : "none" };
-		};
+		const CreateRow = this.DialogRows(dialog);
 
 		const hostInput = document.createElement("input");
 		hostInput.type = "text";
@@ -1166,51 +1151,6 @@ class Rdp extends Window {
 
 		Rdp.vmListings.set(key, { time:Date.now(), machines:machines });
 		return machines;
-	}
-
-	//Remember password, with the remembered one filled in.
-	CreateRememberToggle(innerBox, passwordInput) {
-		const toggle = this.CreateToggle("Remember password", false, innerBox);
-		toggle.label.style.whiteSpace = "nowrap";
-		toggle.label.style.overflow = "hidden";
-		toggle.label.style.textOverflow = "ellipsis";
-
-		if ("password" in this.args) {
-			toggle.checkbox.checked = true;
-			passwordInput.value = this.args.password;
-		}
-
-		return toggle;
-	}
-
-	//The username and password typed in a dialog, the password goes with the window's state only when remembered.
-	KeepTypedCredentials(username, password, remember) {
-		this.args.username = username.trim();
-		this.password = password.length > 0 ? password : null;
-
-		if (remember && this.password !== null) this.args.password = this.password;
-		else delete this.args.password;
-
-		delete this.args.credential;
-	}
-
-	//A connect dialog's OK, once the window's arguments are set.
-	ConnectFromDialog(dialog) {
-		//the logs put the connections of the A.R.E.S. call that opened this window on A.R.E.S., until the user connects it again
-		if (this.aresConnected) delete this.args.ares;
-
-		dialog.Close();
-		this.SetTitle(this.TitleText());
-		this.Connect();
-	}
-
-	//A new window's dialog closes the window with it.
-	CloseWithDialog(dialog) {
-		dialog.cancelButton.value = "Close";
-		dialog.cancelButton.onclick = ()=> {
-			dialog.Close();
-			this.Close();
-		};
 	}
 
 	PromptCredentials(text) {

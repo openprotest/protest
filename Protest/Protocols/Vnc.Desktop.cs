@@ -1,5 +1,5 @@
 using System.Collections.Generic;
-using System.Net.Sockets;
+using System.IO;
 using System.Net.WebSockets;
 using System.Threading;
 using System.Threading.Tasks;
@@ -60,7 +60,7 @@ internal static partial class Vnc {
     };
 
     internal sealed class DesktopSession : RemoteDesktop.Session {
-        private readonly NetworkStream stream;
+        private readonly Stream stream;
         private readonly SessionRecording recording;
 
         //Writes to the server, the window's and the calls', one message at a time.
@@ -69,7 +69,7 @@ internal static partial class Vnc {
         //The handshake is over once the window sends its encodings.
         internal volatile bool Ready;
 
-        internal DesktopSession(WebSocket ws, NetworkStream stream, string owner, string target, SessionRecording recording) : base("vnc", owner, target, ws) {
+        internal DesktopSession(WebSocket ws, Stream stream, string owner, string target, SessionRecording recording) : base("vnc", owner, target, ws) {
             this.stream = stream;
             this.recording = recording;
         }

@@ -4,6 +4,7 @@ using System.Net;
 using System.Net.Sockets;
 using System.Net.WebSockets;
 using System.Text;
+using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
 using Org.BouncyCastle.Crypto.Engines;
@@ -46,19 +47,26 @@ internal static partial class Vnc {
         }
 
         string target = ctx.Request.QueryString["target"];
-        if (string.IsNullOrEmpty(target)) {
+        string console = ctx.Request.QueryString["console"]; //a VM's console, which a hypervisor's API opens
+        VmConsole.Platform platform = VmConsole.FindPlatform(console);
+        bool isConsole = platform is not null;
+
+        if (string.IsNullOrEmpty(target) || (console is not null && !isConsole)) {
             ctx.Response.StatusCode = 400;
             ctx.Response.Close();
             return;
         }
 
-        string[] split = target.Split(':');
-        string host = split[0];
-        int port = split.Length > 1 && int.TryParse(split[1], out int p) ? p : DEFAULT_PORT;
+        (string host, int port) = Ssh.ParseTarget(target, platform?.Port ?? DEFAULT_PORT);
 
+        string vm = ctx.Request.QueryString["vm"];
         string deviceFile = ctx.Request.QueryString["file"];
         string credentialGuid = ctx.Request.QueryString["credential"];
-        string passwordAttribute = ctx.Request.QueryString["passwordattribute"];
+        string passwordAttribute = isConsole ? null : ctx.Request.QueryString["passwordattribute"];
+
+        //how the logs and A.R.E.S. name it
+        string endpoint = isConsole ? $"{host}:{port}, VM {vm}" : $"{host}:{port}";
+        string connection = $"{(isConsole ? $"{platform.Name} console" : "VNC")} connection to {endpoint}";
 
         WebSocket ws;
         try {
@@ -82,19 +90,20 @@ internal static partial class Vnc {
         string origin = RemoteDesktop.Origin(principal, ctx.Request.QueryString["ares"]);
 
         //with a vault credential, or the device's saved password, the proxy authenticates on the client's behalf and the password never reaches the browser.
-        //A credential's username is a Mac account's, for Apple's authentication.
-        bool serverSideAuth = !String.IsNullOrEmpty(credentialGuid) || !String.IsNullOrEmpty(passwordAttribute);
+        //A credential's username is a Mac account's, for Apple's authentication, or the hypervisor's for a console.
+        bool vaultAuth = !String.IsNullOrEmpty(credentialGuid) || !String.IsNullOrEmpty(passwordAttribute);
+        bool serverSideAuth = vaultAuth || isConsole; //a console's VNC password is the gateway's, from the API
         string username = null, password = null;
 
-        if (serverSideAuth && !Vault.CanRead(ctx)) {
-            Logger.Action(origin, "Remote-access", $"VNC connection to {host}:{port} failed: access denied for this credential");
+        if (vaultAuth && !Vault.CanRead(ctx)) {
+            Logger.Action(origin, "Remote-access", $"{connection} failed: access denied for this credential");
             await RejectClient(ws, "Access denied for this credential");
             return;
         }
 
         if (!String.IsNullOrEmpty(credentialGuid)) {
             if (!Guid.TryParse(credentialGuid, out Guid guid) || !Vault.FromGuid(guid, out Vault.CredentialEntry credential)) {
-                Logger.Action(origin, "Remote-access", $"VNC connection to {host}:{port} failed: credentials don't exist");
+                Logger.Action(origin, "Remote-access", $"{connection} failed: credentials don't exist");
                 await RejectClient(ws, "Credentials don't exist");
                 return;
             }
@@ -102,24 +111,45 @@ internal static partial class Vnc {
             username = credential.username;
             password = credential.password ?? String.Empty;
         }
-        else if (serverSideAuth) {
+        else if (vaultAuth) {
             password = DevicePassword(deviceFile, passwordAttribute, host, port);
             if (password is null) {
-                Logger.Action(origin, "Remote-access", $"VNC connection to {host}:{port} failed: the device has no saved VNC password for this address");
+                Logger.Action(origin, "Remote-access", $"{connection} failed: the device has no saved VNC password for this address");
                 await RejectClient(ws, "The device has no saved VNC password for this address");
                 return;
             }
         }
 
-        TcpClient tcp = new TcpClient();
+        TcpClient tcp = null;
+        VmConsole.Session api = null;
+        Stream stream = null;
         SessionRecording recording = null;
         DesktopSession desktop = null;
         bool established = false;
 
         try {
-            await tcp.ConnectAsync(host, port);
+            if (isConsole) {
+                using CancellationTokenSource consoleCts = new CancellationTokenSource(HANDSHAKE_TIMEOUT);
+                try {
+                    //the window sends the account it was given, first
+                    if (String.IsNullOrEmpty(credentialGuid)) (username, password) = await ReceiveLogin(ws, consoleCts.Token);
 
-            NetworkStream stream = tcp.GetStream();
+                    api = await VmConsole.Login(platform, host, port, username, password, ctx.Request.QueryString["thumbprint"], consoleCts.Token);
+                    (stream, password) = await api.OpenConsole(vm, consoleCts.Token);
+                    username = null; //the console's VNC authentication has a password only
+                }
+                catch (VmConsole.ConsoleException ex) {
+                    Logger.Action(origin, "Remote-access", $"{connection} failed: {ex.Message}");
+                    await RejectClient(ws, ex.Message);
+                    return;
+                }
+            }
+            else {
+                tcp = new TcpClient();
+                await tcp.ConnectAsync(host, port);
+                stream = tcp.GetStream();
+            }
+
             byte[] clientLeftover = null;
 
             if (serverSideAuth) {
@@ -127,7 +157,7 @@ internal static partial class Vnc {
 
                 string error;
                 try {
-                    error = await AuthenticateUpstream(stream, username, password, handshakeCts.Token);
+                    error = await AuthenticateUpstream(stream, username, password ?? String.Empty, handshakeCts.Token);
                 }
                 catch (OperationCanceledException) {
                     error = "The server did not respond in time";
@@ -135,12 +165,12 @@ internal static partial class Vnc {
                 catch (EndOfStreamException) {
                     error = "The server closed the connection";
                 }
-                catch (IOException) {
+                catch (Exception ex) when (ex is IOException or WebSocketException) {
                     error = "The connection to the server was lost";
                 }
 
                 if (error is not null) {
-                    Logger.Action(origin, "Remote-access", $"VNC authentication to {host}:{port} failed: {error}");
+                    Logger.Action(origin, "Remote-access", $"{connection} failed: {error}");
                     await RejectClient(ws, error);
                     return;
                 }
@@ -150,7 +180,8 @@ internal static partial class Vnc {
                 if (clientLeftover is null) return;
             }
 
-            Logger.Action(origin, "Remote-access", $"Establish VNC connection to {host}:{port}{(!serverSideAuth ? "" : String.IsNullOrEmpty(credentialGuid) ? " with the device's saved password" : " with vault credentials")}");
+            string with = !String.IsNullOrEmpty(credentialGuid) ? " with vault credentials" : vaultAuth ? " with the device's saved password" : "";
+            Logger.Action(origin, "Remote-access", $"Establish {connection}{with}");
             established = true;
 
             recording = SessionRecording.Start("vnc", host, port, deviceFile, origin);
@@ -169,20 +200,20 @@ internal static partial class Vnc {
                 await stream.FlushAsync();
             }
 
-            //A.R.E.S. can see and use the session from here on
-            desktop = new DesktopSession(ws, stream, principal, $"{host}:{port}", recording) { Device = deviceFile, Request = ctx.Request.QueryString["ares"] };
+            //A.R.E.S. can see and use the session from here on, a console isn't the device's own desktop
+            desktop = new DesktopSession(ws, stream, principal, endpoint, recording) { Device = isConsole ? null : deviceFile, Request = ctx.Request.QueryString["ares"] };
             RemoteDesktop.Open(desktop);
 
             using CancellationTokenSource cts = new CancellationTokenSource();
 
-            Task upstream   = PumpToTcp(ctx, ws, desktop, stream, cts, recording);
+            Task upstream   = PumpToServer(ctx, ws, desktop, stream, cts, recording);
             Task downstream = PumpToWs(ws, desktop, stream, cts, recording);
 
             await Task.WhenAny(upstream, downstream);
             cts.Cancel();
         }
         catch (SocketException ex) {
-            if (!established) Logger.Action(origin, "Remote-access", $"VNC connection to {host}:{port} failed: {ex.Message}");
+            if (!established) Logger.Action(origin, "Remote-access", $"{connection} failed: {ex.Message}");
             Logger.Debug(ex);
         }
         catch (OperationCanceledException) { } //timed out
@@ -195,12 +226,15 @@ internal static partial class Vnc {
             RemoteDesktop.Close(desktop);
 
             if (established) {
-                Logger.Action(origin, "Remote-access", $"Close VNC connection to {host}:{port}");
+                Logger.Action(origin, "Remote-access", $"Close {connection}");
             }
 
             recording?.Stop();
 
-            tcp.Close();
+            stream?.Dispose();
+            tcp?.Close();
+            if (api is not null) await api.DisposeAsync(); //an XAPI session ends with its console
+
             if (ws.State == WebSocketState.Open) {
                 try {
                     await ws.CloseAsync(WebSocketCloseStatus.NormalClosure, string.Empty, CancellationToken.None);
@@ -212,8 +246,23 @@ internal static partial class Vnc {
         }
     }
 
+    //A console window's first message: the hypervisor account it was given, {username, password}.
+    private static async Task<(string username, string password)> ReceiveLogin(WebSocket ws, CancellationToken token) {
+        (byte[] message, bool isText)? received = await ReceiveMessage(ws, new byte[1024], token);
+        if (received is not { isText: true }) throw new VmConsole.ConsoleException("The window did not send the login");
+
+        try {
+            using JsonDocument document = JsonDocument.Parse(received.Value.message);
+            JsonElement root = document.RootElement;
+            return (root.GetProperty("username").GetString(), root.GetProperty("password").GetString());
+        }
+        catch (Exception ex) when (ex is JsonException or KeyNotFoundException or InvalidOperationException) {
+            throw new VmConsole.ConsoleException("The window did not send the login");
+        }
+    }
+
     //Logs in to the VNC server, the gateway's part of the handshake. Returns why it could not, or null.
-    internal static async Task<string> AuthenticateUpstream(NetworkStream stream, string username, string password, CancellationToken token) {
+    internal static async Task<string> AuthenticateUpstream(Stream stream, string username, string password, CancellationToken token) {
         byte[] versionBytes = await ReadExactly(stream, 12, token);
         string version = Encoding.ASCII.GetString(versionBytes);
 
@@ -331,18 +380,18 @@ internal static partial class Vnc {
         return (byte)result;
     }
 
-    private static async Task<byte[]> ReadExactly(NetworkStream stream, int count, CancellationToken token) {
+    private static async Task<byte[]> ReadExactly(Stream stream, int count, CancellationToken token) {
         byte[] buffer = new byte[count];
         await stream.ReadExactlyAsync(buffer, token);
         return buffer;
     }
 
-    private static async Task<uint> ReadUInt32(NetworkStream stream, CancellationToken token) {
+    private static async Task<uint> ReadUInt32(Stream stream, CancellationToken token) {
         byte[] bytes = await ReadExactly(stream, 4, token);
         return (uint)(bytes[0] << 24 | bytes[1] << 16 | bytes[2] << 8 | bytes[3]);
     }
 
-    private static async Task<string> ReadReason(NetworkStream stream, CancellationToken token) {
+    private static async Task<string> ReadReason(Stream stream, CancellationToken token) {
         uint length = await ReadUInt32(stream, token);
         if (length == 0 || length > 4096) return null;
         return Encoding.UTF8.GetString(await ReadExactly(stream, (int)length, token));
@@ -367,7 +416,7 @@ internal static partial class Vnc {
         return true;
     }
 
-    private static async Task PumpToTcp(HttpListenerContext ctx, WebSocket ws, DesktopSession desktop, NetworkStream stream, CancellationTokenSource cts, SessionRecording recording) {
+    private static async Task PumpToServer(HttpListenerContext ctx, WebSocket ws, DesktopSession desktop, Stream stream, CancellationTokenSource cts, SessionRecording recording) {
         byte[] buffer = new byte[8192];
 
         try {
@@ -475,7 +524,7 @@ internal static partial class Vnc {
         return i == message.Length;
     }
 
-    private static async Task PumpToWs(WebSocket ws, DesktopSession desktop, NetworkStream stream, CancellationTokenSource cts, SessionRecording recording) {
+    private static async Task PumpToWs(WebSocket ws, DesktopSession desktop, Stream stream, CancellationTokenSource cts, SessionRecording recording) {
         byte[] buffer = new byte[8192];
 
         try {

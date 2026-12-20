@@ -1282,6 +1282,84 @@ class Window {
 		return {checkbox: checkbox, label: label};
 	}
 
+	//A connect dialog of rows, each a label and its field, which a row's Show hides together.
+	DialogRows(dialog) {
+		const {innerBox} = dialog;
+		innerBox.parentElement.style.maxWidth = "520px";
+		innerBox.parentElement.parentElement.onclick = event=> event.stopPropagation();
+
+		innerBox.style.display = "grid";
+		innerBox.style.gridTemplateColumns = "124px minmax(50px, 360px)";
+		innerBox.style.gridAutoRows = "minmax(36px, auto)";
+		innerBox.style.alignItems = "center";
+		innerBox.style.alignContent = "start";
+		innerBox.style.padding = "20px";
+
+		return (text, input)=> {
+			const label = document.createElement("div");
+			label.textContent = text;
+			innerBox.append(label, input);
+			return { label:label, Show:visible=> label.style.display = input.style.display = visible ? "" : "none" };
+		};
+	}
+
+	//Remember password, with the remembered one filled in.
+	CreateRememberToggle(innerBox, passwordInput) {
+		const toggle = this.CreateToggle("Remember password", false, innerBox);
+		toggle.label.style.whiteSpace = "nowrap";
+		toggle.label.style.overflow = "hidden";
+		toggle.label.style.textOverflow = "ellipsis";
+
+		if ("password" in this.args) {
+			toggle.checkbox.checked = true;
+			passwordInput.value = this.args.password;
+		}
+
+		return toggle;
+	}
+
+	//The username and password typed in a dialog, the password goes with the window's state only when remembered.
+	KeepTypedCredentials(username, password, remember) {
+		this.args.username = username.trim();
+		this.password = password.length > 0 ? password : null;
+
+		if (remember && this.password !== null) this.args.password = this.password;
+		else delete this.args.password;
+
+		delete this.args.credential;
+	}
+
+	//A connect dialog's OK, once the window's arguments are set: for a window with TitleText() and Connect().
+	ConnectFromDialog(dialog) {
+		//the logs put the connections of the A.R.E.S. call that opened this window on A.R.E.S., until the user connects it again
+		if (this.aresConnected) delete this.args.ares;
+
+		dialog.Close();
+		this.SetTitle(this.TitleText());
+		this.Connect();
+	}
+
+	//A new window's dialog closes the window with it.
+	CloseWithDialog(dialog) {
+		dialog.cancelButton.value = "Close";
+		dialog.cancelButton.onclick = ()=> {
+			dialog.Close();
+			this.Close();
+		};
+	}
+
+	//The vault's credentials, as options of a select.
+	static async ListCredentials(select) {
+		try {
+			const response = await fetch("vault/credential/list");
+			if (response.status !== 200) return;
+			for (const item of await response.json()) {
+				select.append(new Option(item.name || item.username || item.guid, item.guid));
+			}
+		}
+		catch {}
+	}
+
 	AddCheckBoxLabel(parent, checkbox, label) {
 		let id = Date.now() + Math.random() * 1000;
 		checkbox.id = `id${id}`;

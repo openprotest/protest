@@ -827,8 +827,8 @@ public class AresDesktopTests {
         return (result.MessageType, message.ToArray());
     }
 
-    //An RDP window's socket to a Pro-test of its own, which stops with it.
-    private sealed class RdpWindow(ClientWebSocket socket, Listener app) : IDisposable {
+    //A remote desktop window's socket to a gateway of a Pro-test of its own, which stops with it.
+    private sealed class GatewayWindow(ClientWebSocket socket, Listener app) : IDisposable {
         public ClientWebSocket Socket => socket;
 
         public void Dispose() {
@@ -837,16 +837,22 @@ public class AresDesktopTests {
         }
     }
 
-    private async Task<RdpWindow> OpenRdpWindow(string query = "") {
+    //A Pro-test of its own, for a test's browser.
+    private static (Listener app, int port) StartApp() {
         int appPort = FreePort();
         Listener app = new Listener("127.0.0.1", (ushort)appPort, Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "../../../../Protest/Front")));
         _ = app.StartAsync();
+        return (app, appPort);
+    }
+
+    private async Task<GatewayWindow> OpenWindow(string protocol, string query = "") {
+        (Listener app, int appPort) = StartApp();
 
         ClientWebSocket socket = new ClientWebSocket();
-        RdpWindow window = new RdpWindow(socket, app);
+        GatewayWindow window = new GatewayWindow(socket, app);
         socket.Options.SetRequestHeader("Cookie", $"{Auth.SESSION_COOKIE}={sessionId}");
         socket.Options.SetRequestHeader("Origin", $"http://127.0.0.1:{appPort}");
-        await socket.ConnectAsync(new Uri($"ws://127.0.0.1:{appPort}/ws/rdp{query}"), CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(10));
+        await socket.ConnectAsync(new Uri($"ws://127.0.0.1:{appPort}/ws/{protocol}{query}"), CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(10));
         return window;
     }
 
@@ -884,7 +890,7 @@ public class AresDesktopTests {
             }
         });
 
-        RdpWindow window = await OpenRdpWindow();
+        GatewayWindow window = await OpenWindow("rdp");
         ClientWebSocket socket = window.Socket;
         try {
             await socket.SendAsync(RdpTests.EncodeRequest(3390, $"127.0.0.1:{hostPort}", blob: $"{vm};EnhancedMode=1"), WebSocketMessageType.Binary, true, CancellationToken.None);
@@ -944,7 +950,7 @@ public class AresDesktopTests {
         int hostPort = ((IPEndPoint)server.LocalEndpoint).Port;
         SignIn(Auth.PopulateAccessPath(["rdp:write", "vault:read"]));
 
-        using RdpWindow window = await OpenRdpWindow(query);
+        using GatewayWindow window = await OpenWindow("rdp", query);
         await window.Socket.SendAsync(RdpTests.EncodeRequest(3390, $"127.0.0.1:{hostPort}", blob: blob), WebSocketMessageType.Binary, true, CancellationToken.None);
         (WebSocketMessageType type, _) = await ReceiveWhole(window.Socket);
 
@@ -952,6 +958,261 @@ public class AresDesktopTests {
             Assert.That(type, Is.EqualTo(WebSocketMessageType.Close));
             Assert.That(window.Socket.CloseStatusDescription, Does.Contain(reason));
             Assert.That(server.Pending(), Is.False, "nothing reached the host");
+        });
+    }
+
+    private const string PROXMOX_COOKIE = "PVEAuthCookie=PVE:root@pam:65F00000::c2lnbmF0dXJl";
+    private static readonly byte[] PROXMOX_LOGIN = """{"username":"root","password":"pve-pass"}"""u8.ToArray();
+
+    //Proxmox VE: an account's ticket, the cluster's resources, a VNC proxy on the VM's node, and its websocket, for the VM's
+    //VNC server.
+    private static FakeHttpsHost FakeProxmox(Func<WebSocket, Task> console) => new FakeHttpsHost("CN=pve01", async request => {
+        switch (request.Method, request.Path) {
+        case ("POST", "/api2/json/access/ticket"):
+            return request.Text == "username=root%40pam&password=pve-pass"
+                ? new FakeHttpsHost.Response(200, """{"data":{"ticket":"PVE:root@pam:65F00000::c2lnbmF0dXJl","CSRFPreventionToken":"65F00000:csrf","username":"root@pam"}}""")
+                : new FakeHttpsHost.Response(401, """{"data":null}""", "authentication failure");
+
+        case ("GET", "/api2/json/cluster/resources") when request.Header("Cookie") == PROXMOX_COOKIE:
+            return new FakeHttpsHost.Response(200, """{"data":[{"id":"node/pve1","type":"node","node":"pve1"},{"id":"qemu/100","vmid":100,"name":"web01","node":"pve2","type":"qemu","status":"running","template":0}]}""");
+
+        case ("POST", "/api2/json/nodes/pve2/qemu/100/vncproxy") when request.Header("Cookie") == PROXMOX_COOKIE && request.Header("CSRFPreventionToken") == "65F00000:csrf" && request.Text == "websocket=1":
+            return new FakeHttpsHost.Response(200, """{"data":{"port":"5901","ticket":"PVEVNC:65F00000::dGlja2V0","password":"x7Kp2QmZ","user":"root@pam","upid":"UPID:pve2"}}""");
+
+        case ("GET", "/api2/json/nodes/pve2/qemu/100/vncwebsocket") when request.Header("Cookie") == PROXMOX_COOKIE && request.Target.EndsWith("?port=5901&vncticket=PVEVNC%3A65F00000%3A%3AdGlja2V0"):
+            using (WebSocket socket = await FakeHttpsHost.AcceptWebSocket(request)) {
+                await console(socket);
+            }
+            return null;
+
+        default:
+            return new FakeHttpsHost.Response(403, """{"data":null}""", "Permission check failed");
+        }
+    });
+
+    //The VM's VNC server behind Proxmox's websocket, which takes whole messages only: VNC authentication, then ClientInit.
+    private static async Task<(bool authenticated, bool fragmented, byte[] clientInit)> ServeVncOverWebSocket(WebSocket socket, string password) {
+        bool fragmented = false;
+        List<byte> pending = new List<byte>();
+        byte[] buffer = new byte[65536];
+
+        async Task<byte[]> Receive(int count) {
+            while (pending.Count < count) {
+                ValueWebSocketReceiveResult result = await socket.ReceiveAsync(buffer.AsMemory(), CancellationToken.None).AsTask().WaitAsync(TimeSpan.FromSeconds(10));
+                if (result.MessageType == WebSocketMessageType.Close) throw new EndOfStreamException();
+                if (!result.EndOfMessage) fragmented = true;
+                pending.AddRange(buffer.AsSpan(0, result.Count).ToArray());
+            }
+            byte[] taken = pending.GetRange(0, count).ToArray();
+            pending.RemoveRange(0, count);
+            return taken;
+        }
+
+        Task Send(byte[] data) => socket.SendAsync(data, WebSocketMessageType.Binary, true, CancellationToken.None);
+
+        await Send("RFB 003.008\n"u8.ToArray());
+        await Receive(12);
+        await Send([1, 2]);
+        await Receive(1);
+        byte[] challenge = RandomNumberGenerator.GetBytes(16);
+        await Send(challenge);
+        bool authenticated = (await Receive(16)).SequenceEqual(Vnc.EncryptChallenge(password, challenge));
+        await Send([0, 0, 0, (byte)(authenticated ? 0 : 1)]);
+        byte[] clientInit = await Receive(1);
+        await Send("hello"u8.ToArray());
+        return (authenticated, fragmented, clientInit);
+    }
+
+    //The window's side of RFB: the gateway's binary messages, its text is the window's own.
+    private static async Task<byte[]> ReceiveRfb(WebSocket socket, int count) {
+        List<byte> received = new List<byte>();
+        while (received.Count < count) {
+            (WebSocketMessageType type, byte[] data) = await ReceiveWhole(socket);
+            if (type == WebSocketMessageType.Close) break;
+            if (type == WebSocketMessageType.Binary) received.AddRange(data);
+        }
+        return received.ToArray();
+    }
+
+    //noVNC's handshake, with a gateway that logged in for it: version, security type and result.
+    private static async Task<byte[]> HandshakeAsNoVnc(WebSocket socket) {
+        byte[] version = await ReceiveRfb(socket, 12);
+        await socket.SendAsync("RFB 003.008\n"u8.ToArray(), WebSocketMessageType.Binary, true, CancellationToken.None);
+        byte[] types = await ReceiveRfb(socket, 2);
+        await socket.SendAsync(new byte[] { 1 }, WebSocketMessageType.Binary, true, CancellationToken.None);
+        byte[] result = await ReceiveRfb(socket, 4);
+        return [.. version, .. types, .. result];
+    }
+
+    private static readonly byte[] NO_AUTHENTICATION = [.. "RFB 003.008\n"u8, 1, 1, 0, 0, 0, 0];
+
+    //Proxmox VE: the gateway logs in with the account the window sends first, opens a VNC proxy on the VM's node and its
+    //websocket, and logs in to the VM's VNC server with the proxy's password. The window sees a server without one.
+    [Test]
+    public async Task TheVncGatewayOpensAProxmoxConsole() {
+        SignIn(Auth.PopulateAccessPath(["vnc:write"]));
+
+        TaskCompletionSource<(bool authenticated, bool fragmented, byte[] clientInit)> served = new TaskCompletionSource<(bool, bool, byte[])>(TaskCreationOptions.RunContinuationsAsynchronously);
+        using FakeHttpsHost proxmox = FakeProxmox(async socket => {
+            served.SetResult(await ServeVncOverWebSocket(socket, "x7Kp2QmZ"));
+            try {
+                await socket.ReceiveAsync(new byte[1], CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(10)); //until the console closes
+            }
+            catch { }
+        });
+
+        using GatewayWindow window = await OpenWindow("vnc", $"?console=proxmox&target=127.0.0.1:{proxmox.Port}&vm=qemu/100&thumbprint={proxmox.Thumbprint}");
+        await window.Socket.SendAsync(PROXMOX_LOGIN, WebSocketMessageType.Text, true, CancellationToken.None);
+
+        byte[] handshake = await HandshakeAsNoVnc(window.Socket);
+        await window.Socket.SendAsync(new byte[] { 1 }, WebSocketMessageType.Binary, true, CancellationToken.None); //ClientInit
+        byte[] serverInit = await ReceiveRfb(window.Socket, 5);
+        (bool authenticated, bool fragmented, byte[] clientInit) = await served.Task.WaitAsync(TimeSpan.FromSeconds(10));
+
+        Assert.Multiple(() => {
+            Assert.That(handshake, Is.EqualTo(NO_AUTHENTICATION));
+            Assert.That(authenticated, Is.True, "with the proxy's password");
+            Assert.That(fragmented, Is.False, "whole messages");
+            Assert.That(clientInit, Is.EqualTo(new byte[] { 1 }));
+            Assert.That(serverInit, Is.EqualTo("hello"u8.ToArray()));
+        });
+    }
+
+    //XCP-ng: the gateway logs in to the pool master with a vault credential, finds the VM's RFB console, and opens it on the
+    //host the VM runs on with an HTTP CONNECT. It trusts that host's certificate as the pool gives it, and logs out with the console.
+    [Test]
+    public async Task TheVncGatewayOpensAnXcpNgConsole() {
+        const string VM = "6c3b2a1d-2f4e-4a5b-8c7d-9e0f1a2b3c4d";
+        Vault.CredentialEntry login = new Vault.CredentialEntry { guid = Guid.NewGuid(), name = "XCP-ng", username = "root", password = "xcp-pass" };
+        using SavedVault vault = new SavedVault(login);
+        SignIn(Auth.PopulateAccessPath(["vnc:write", "vault:read"]));
+
+        TaskCompletionSource<(string cookie, byte[] clientInit)> served = new TaskCompletionSource<(string, byte[])>(TaskCreationOptions.RunContinuationsAsynchronously);
+        using FakeHttpsHost member = new FakeHttpsHost("CN=xcp2", async request => {
+            if (request.Method != "CONNECT" || request.Target != "/console?ref=OpaqueRef:rfb") return new FakeHttpsHost.Response(404, "", "Not Found");
+
+            await request.Stream.WriteAsync("HTTP/1.1 200 OK\r\n\r\n"u8.ToArray());
+            await request.Stream.WriteAsync("RFB 003.003\n"u8.ToArray());
+            await request.Stream.ReadExactlyAsync(new byte[12]);
+            await request.Stream.WriteAsync(new byte[] { 0, 0, 0, 1 }); //no authentication
+            byte[] clientInit = new byte[1];
+            await request.Stream.ReadExactlyAsync(clientInit);
+            await request.Stream.WriteAsync("hello"u8.ToArray());
+            served.SetResult((request.Header("Cookie"), clientInit));
+            try {
+                await request.Stream.ReadAsync(new byte[1]).AsTask().WaitAsync(TimeSpan.FromSeconds(10)); //until the console closes
+            }
+            catch { }
+            return null;
+        });
+
+        ConcurrentQueue<string> calls = new ConcurrentQueue<string>();
+        using FakeHttpsHost master = new FakeHttpsHost("CN=xcp1", request => {
+            using JsonDocument call = JsonDocument.Parse(request.Body);
+            string method = call.RootElement.GetProperty("method").GetString()!;
+            string[] parameters = call.RootElement.GetProperty("params").EnumerateArray().Select(parameter => parameter.GetString()!).ToArray();
+            calls.Enqueue(method);
+
+            object? result = (method, parameters) switch {
+                ("session.login_with_password", ["root", "xcp-pass"])                   => "OpaqueRef:session",
+                ("VM.get_by_uuid", ["OpaqueRef:session", VM])                           => "OpaqueRef:vm",
+                ("VM.get_consoles", ["OpaqueRef:session", "OpaqueRef:vm"])              => new[] { "OpaqueRef:vt100", "OpaqueRef:rfb" },
+                ("console.get_record", ["OpaqueRef:session", "OpaqueRef:vt100"])        => new { protocol = "vt100", location = $"https://127.0.0.1:{member.Port}/console?ref=OpaqueRef:vt100" },
+                ("console.get_record", ["OpaqueRef:session", "OpaqueRef:rfb"])          => new { protocol = "rfb", location = $"https://127.0.0.1:{member.Port}/console?ref=OpaqueRef:rfb" },
+                ("VM.get_resident_on", ["OpaqueRef:session", "OpaqueRef:vm"])           => "OpaqueRef:xcp2",
+                ("host.get_server_certificate", ["OpaqueRef:session", "OpaqueRef:xcp2"]) => member.Certificate.ExportCertificatePem(),
+                ("session.logout", ["OpaqueRef:session"])                               => "",
+                _ => null
+            };
+
+            string body = result is null
+                ? JsonSerializer.Serialize(new { jsonrpc = "2.0", error = new { code = 1, message = "SESSION_INVALID", data = parameters }, id = 1 })
+                : JsonSerializer.Serialize(new { jsonrpc = "2.0", result, id = 1 });
+            return Task.FromResult<FakeHttpsHost.Response?>(new FakeHttpsHost.Response(200, body));
+        });
+
+        GatewayWindow window = await OpenWindow("vnc", $"?console=xen&target=127.0.0.1:{master.Port}&vm={VM}&thumbprint={master.Thumbprint}&credential={login.guid}");
+        byte[] handshake, serverInit;
+        string cookie;
+        byte[] clientInit;
+        try {
+            handshake = await HandshakeAsNoVnc(window.Socket);
+            await window.Socket.SendAsync(new byte[] { 1 }, WebSocketMessageType.Binary, true, CancellationToken.None);
+            serverInit = await ReceiveRfb(window.Socket, 5);
+            (cookie, clientInit) = await served.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        }
+        finally {
+            window.Dispose();
+        }
+
+        for (int i = 0; i < 50 && !calls.Contains("session.logout"); i++) await Task.Delay(100);
+
+        Assert.Multiple(() => {
+            Assert.That(handshake, Is.EqualTo(NO_AUTHENTICATION));
+            Assert.That(cookie, Is.EqualTo("session_id=OpaqueRef:session"));
+            Assert.That(clientInit, Is.EqualTo(new byte[] { 1 }));
+            Assert.That(serverInit, Is.EqualTo("hello"u8.ToArray()));
+            Assert.That(calls, Has.Member("session.logout"), "the session ends with the console");
+        });
+    }
+
+    //The console dialog's list: a certificate this server doesn't trust comes back for the user to approve, before the
+    //account goes to the host, then the host's VMs, or its reason.
+    [Test]
+    public async Task TheVncVmListAsksToApproveTheCertificate() {
+        SignIn(Auth.PopulateAccessPath(["vnc:write"]));
+        using FakeHttpsHost proxmox = FakeProxmox(_ => Task.CompletedTask);
+
+        (Listener app, int appPort) = StartApp();
+        try {
+            using HttpClient browser = new HttpClient();
+            browser.DefaultRequestHeaders.Add("Cookie", $"{Auth.SESSION_COOKIE}={sessionId}");
+            browser.DefaultRequestHeaders.Add("Origin", $"http://127.0.0.1:{appPort}");
+
+            async Task<JsonElement> List(string password, string? thumbprint) {
+                using StringContent body = new StringContent(JsonSerializer.Serialize(new { platform = "proxmox", host = $"127.0.0.1:{proxmox.Port}", username = "root", password, thumbprint }));
+                using HttpResponseMessage response = await browser.PostAsync($"http://127.0.0.1:{appPort}/vnc/vms", body);
+                using JsonDocument document = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+                return document.RootElement.Clone();
+            }
+
+            JsonElement untrusted = await List("pve-pass", null);
+            int requestsBeforeApproval = proxmox.Requests.Count;
+            JsonElement wrong = await List("nope", proxmox.Thumbprint);
+            JsonElement listed = await List("pve-pass", proxmox.Thumbprint);
+
+            Assert.Multiple(() => {
+                Assert.That(untrusted.GetProperty("certificate").GetProperty("fingerprint").GetString(), Is.EqualTo(proxmox.Thumbprint));
+                Assert.That(untrusted.GetProperty("certificate").GetProperty("chainError").GetBoolean(), Is.True);
+                Assert.That(requestsBeforeApproval, Is.Zero, "nothing went to the host");
+                Assert.That(wrong.GetProperty("error").GetString(), Is.EqualTo("Invalid username or password"));
+                Assert.That(listed.GetProperty("machines").GetRawText(), Is.EqualTo("""[{"id":"qemu/100","name":"100 web01","state":"running"}]"""));
+            });
+        }
+        finally {
+            app.Stop();
+        }
+    }
+
+    //Without the approved certificate, the gateway sends nothing to the host, and tells the window why, which noVNC
+    //reports as a security failure.
+    [Test]
+    public async Task TheVncGatewayRefusesAConsoleOnAnUntrustedHost() {
+        SignIn(Auth.PopulateAccessPath(["vnc:write"]));
+        using FakeHttpsHost proxmox = FakeProxmox(_ => Task.CompletedTask);
+
+        using GatewayWindow window = await OpenWindow("vnc", $"?console=proxmox&target=127.0.0.1:{proxmox.Port}&vm=qemu/100");
+        await window.Socket.SendAsync(PROXMOX_LOGIN, WebSocketMessageType.Text, true, CancellationToken.None);
+
+        byte[] version = await ReceiveRfb(window.Socket, 12);
+        await window.Socket.SendAsync("RFB 003.008\n"u8.ToArray(), WebSocketMessageType.Binary, true, CancellationToken.None);
+        (_, byte[] failure) = await ReceiveWhole(window.Socket);
+
+        Assert.Multiple(() => {
+            Assert.That(version, Is.EqualTo("RFB 003.008\n"u8.ToArray()));
+            Assert.That(failure[0], Is.Zero, "no security types");
+            Assert.That(Encoding.UTF8.GetString(failure, 5, failure.Length - 5), Does.Contain("not the one approved"));
+            Assert.That(proxmox.Requests, Is.Empty);
         });
     }
 

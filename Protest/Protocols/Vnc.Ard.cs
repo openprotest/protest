@@ -1,4 +1,4 @@
-using System.Net.Sockets;
+using System.IO;
 using System.Numerics;
 using System.Security.Cryptography;
 using System.Text;
@@ -25,7 +25,7 @@ internal static partial class Vnc {
         : (byte)0;
 
     //Reads the server's key, and answers with the login. Returns why it could not, or null.
-    private static async Task<string> AuthenticateArd(NetworkStream stream, string username, string password, CancellationToken token) {
+    private static async Task<string> AuthenticateArd(Stream stream, string username, string password, CancellationToken token) {
         byte[] header = await ReadExactly(stream, 4, token);
         ushort generator = (ushort)(header[0] << 8 | header[1]);
         int keyLength = header[2] << 8 | header[3];

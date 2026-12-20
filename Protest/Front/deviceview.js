@@ -800,6 +800,16 @@ class DeviceView extends View {
 			consoleButton.onclick = ()=> new Rdp({hyperv:true, host:host, file:this.args.file});
 		}
 
+		const platform = /proxmox/.test(operatingSystem) ? "proxmox" : /xcp|xen/.test(operatingSystem) ? "xen" : null;
+		if (host && this.link.type?.v.toLowerCase() === "hypervisor" && platform) { //the consoles of its VMs, through its API
+			const consoleButton = this.CreateSideButton("mono/hypervisor.svg", platform === "proxmox" ? "Proxmox console" : "XCP-ng console");
+			consoleButton.onclick = async ()=> {
+				const credential = await this.ResolveCredentialGuid(["credentials"]);
+				if (credential === null) return; //picker cancelled
+				new Vnc({console:platform, host:host, file:this.args.file, credential:credential});
+			};
+		}
+
 		if (host && this.link.type?.v.toLowerCase() === "serial converter") { //a console server's serial ports, through the network
 			const serialButton = this.CreateSideButton("mono/serialconsole.svg", "Serial console");
 			serialButton.onclick = ()=> new Rs232({connectionType:"tcp", tcp:{host:host}});

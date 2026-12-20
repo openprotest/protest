@@ -674,6 +674,7 @@ internal static class Auth {
 
             case "vnc:write":
                 path.Add("/ws/vnc");
+                path.Add("/vnc/vms");
                 break;
 
             case "rdp:write":
