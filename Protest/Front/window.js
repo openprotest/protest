@@ -1131,12 +1131,23 @@ class Window {
 		cancelButton.onclick = ()=> Close();
 		okButton.onclick = event=> cancelButton.onclick(event);
 
+		//as tall as what the inner box shows, plus the buttons, called as rows are shown or hidden or text wraps
+		const FitHeight = ()=> {
+			const buttons = innerBox.style.bottom;
+			innerBox.style.bottom = "auto";
+			const rows = innerBox.offsetHeight;
+			innerBox.style.bottom = buttons;
+
+			if (rows > 0) dialogBox.style.maxHeight = `${rows + Number.parseInt(buttons)}px`; //hidden, it keeps its height
+		};
+
 		return {
 			okButton    : okButton,
 			cancelButton: cancelButton,
 			innerBox    : innerBox,
 			buttonBox   : buttonBox,
-			Close       : Close
+			Close       : Close,
+			FitHeight   : FitHeight
 		};
 	}
 

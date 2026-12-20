@@ -444,6 +444,52 @@ internal static class Wmi {
         return Query(host, @namespace, query);
     }
 
+    //The VMs of a Hyper-V host, for its consoles: their ids, names and states, as JSON. The host is listed with them, by
+    //its computer name, a VM by its id.
+    internal static byte[] VirtualMachines(HttpListenerContext ctx) {
+        string host = ctx.Request.QueryString["host"]?.Trim();
+        if (String.IsNullOrEmpty(host)) return Data.CODE_INVALID_ARGUMENT.Array;
+
+        ManagementScope scope = Scope(host, "virtualization\\v2", 15_000);
+        if (scope is null) return "[]"u8.ToArray();
+
+        try {
+            using ManagementObjectSearcher searcher = new ManagementObjectSearcher(scope, new ObjectQuery("SELECT Name, ElementName, EnabledState FROM Msvm_ComputerSystem"));
+            using ManagementObjectCollection moc = searcher.Get();
+
+            List<(string id, string name, string state)> machines = new List<(string, string, string)>();
+            foreach (ManagementObject o in moc.Cast<ManagementObject>()) {
+                using (o) {
+                    if (!Guid.TryParse(o["Name"]?.ToString(), out Guid id)) continue;
+                    string vm = id.ToString("D").ToUpperInvariant();
+                    string name = o["ElementName"]?.ToString();
+                    machines.Add((vm, String.IsNullOrEmpty(name) ? vm : name, VirtualMachineState(o["EnabledState"])));
+                }
+            }
+
+            return JsonSerializer.SerializeToUtf8Bytes(machines
+                .OrderBy(machine => machine.name, StringComparer.CurrentCultureIgnoreCase)
+                .Select(machine => new { id = machine.id, name = machine.name, state = machine.state }));
+        }
+        catch {
+            return "[]"u8.ToArray();
+        }
+    }
+
+    //Msvm_ComputerSystem's EnabledState
+    private static string VirtualMachineState(object value) => value is ushort state ? state switch {
+        2 => "running",
+        3 => "off",
+        6 or 32769 => "saved",
+        9 or 32768 => "paused",
+        32770 => "starting",
+        32773 => "saving",
+        32774 => "stopping",
+        32776 => "pausing",
+        32777 => "resuming",
+        _ => String.Empty
+    } : String.Empty;
+
     public static byte[] Query(string host, string @namespace, string query) {
         ManagementScope scope = Scope(host, @namespace);
         if (scope is null) return null;

@@ -136,6 +136,7 @@ internal static class Router {
         ["/ssh/hostkey/accept"]                  = new Route((ctx, username) => new(Protocols.SshHostKeys.AcceptHandler(ctx, username)), "POST"),
 
         ["/wmi/query"]                           = new Route((ctx, username) => new(OperatingSystem.IsWindows() ? Protocols.Wmi.Query(ctx) : null)),
+        ["/rdp/vms"]                             = new Route((ctx, username) => new(OperatingSystem.IsWindows() ? Protocols.Wmi.VirtualMachines(ctx) : "[]"u8.ToArray())),
         ["/wmi/killprocess"]                     = new Route((ctx, username) => new(OperatingSystem.IsWindows() ? Protocols.Wmi.WmiKillProcess(ctx) : null), "POST"),
 
         ["/rproxy/list"]                         = new Route((ctx, username) => new(Proxy.ReverseProxy.List())),

@@ -678,6 +678,7 @@ internal static class Auth {
 
             case "rdp:write":
                 path.Add("/ws/rdp");
+                path.Add("/rdp/vms");
                 break;
 
             case "rustdesk:write":

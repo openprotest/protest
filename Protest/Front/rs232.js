@@ -193,16 +193,8 @@ class Rs232 extends PtyHost {
 				connectionType.value === "tcp" && (host.value.trim().length === 0 || !Number.isInteger(port) || port < 1 || port > 65535);
 		};
 
-		//the dialog is as tall as the rows it shows, plus its buttons, and grows or shrinks as they change. Hidden, it keeps its height
+		//the dialog is as tall as the rows it shows, and grows or shrinks as they change
 		const dialogBox = innerBox.parentElement;
-		const FitHeight = ()=> {
-			const buttons = innerBox.style.bottom;
-			innerBox.style.bottom = "auto";
-			const rows = innerBox.offsetHeight;
-			innerBox.style.bottom = buttons;
-
-			if (rows > 0) dialogBox.style.maxHeight = `${rows + Number.parseInt(buttons)}px`;
-		};
 
 		//the network's fields only for TCP, and the port's settings are the console server's own over raw TCP
 		const UpdateFields = ()=> {
@@ -220,7 +212,7 @@ class Rs232 extends PtyHost {
 				select.title = serverSettings ? "Set on the console server" : "";
 			}
 
-			FitHeight();
+			dialog.FitHeight();
 			UpdateOkState();
 		};
 

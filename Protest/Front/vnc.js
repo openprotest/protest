@@ -529,12 +529,7 @@ class Vnc extends Window {
 		const passwordInput = CreateRow("Password:", "password", this.args.credential ? "" : this.password ?? "");
 		innerBox.append(usernameInput.parentElement, passwordInput.parentElement);
 
-		//as tall as the message, which the reason can wrap, and the rows
-		const buttons = innerBox.style.bottom;
-		innerBox.style.bottom = "auto";
-		const rows = innerBox.offsetHeight;
-		innerBox.style.bottom = buttons;
-		if (rows > 0) innerBox.parentElement.style.maxHeight = `${rows + Number.parseInt(buttons)}px`;
+		dialog.FitHeight(); //as tall as the message, which the reason can wrap, and the rows
 
 		usernameInput.onkeydown = passwordInput.onkeydown = event=> {
 			if (event.key === "Enter") okButton.click();

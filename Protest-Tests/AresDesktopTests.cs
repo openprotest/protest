@@ -816,19 +816,6 @@ public class AresDesktopTests {
         }
     }
 
-    //IronRDP's Hyper-V console request: the VM's id in a preconnection blob, and no X.224 request.
-    private static byte[] VmConnectRequest(string destination, string blob) {
-        Asn1Tag Tag(int value) => new Asn1Tag(TagClass.ContextSpecific, value, true);
-        AsnWriter writer = new AsnWriter(AsnEncodingRules.DER);
-        using (writer.PushSequence()) {
-            using (writer.PushSequence(Tag(0))) writer.WriteInteger(3390);
-            using (writer.PushSequence(Tag(2))) writer.WriteCharacterString(UniversalTagNumber.UTF8String, destination);
-            using (writer.PushSequence(Tag(3))) writer.WriteCharacterString(UniversalTagNumber.UTF8String, "protest");
-            using (writer.PushSequence(Tag(5))) writer.WriteCharacterString(UniversalTagNumber.UTF8String, blob);
-        }
-        return writer.Encode();
-    }
-
     private static async Task<(WebSocketMessageType type, byte[] data)> ReceiveWhole(WebSocket socket) {
         using MemoryStream message = new MemoryStream();
         byte[] buffer = new byte[8192];
@@ -840,16 +827,27 @@ public class AresDesktopTests {
         return (result.MessageType, message.ToArray());
     }
 
-    private async Task<(ClientWebSocket window, Listener app)> OpenRdpWindow(string query = "") {
+    //An RDP window's socket to a Pro-test of its own, which stops with it.
+    private sealed class RdpWindow(ClientWebSocket socket, Listener app) : IDisposable {
+        public ClientWebSocket Socket => socket;
+
+        public void Dispose() {
+            socket.Dispose();
+            app.Stop();
+        }
+    }
+
+    private async Task<RdpWindow> OpenRdpWindow(string query = "") {
         int appPort = FreePort();
         Listener app = new Listener("127.0.0.1", (ushort)appPort, Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "../../../../Protest/Front")));
         _ = app.StartAsync();
 
-        ClientWebSocket window = new ClientWebSocket();
-        window.Options.SetRequestHeader("Cookie", $"{Auth.SESSION_COOKIE}={sessionId}");
-        window.Options.SetRequestHeader("Origin", $"http://127.0.0.1:{appPort}");
-        await window.ConnectAsync(new Uri($"ws://127.0.0.1:{appPort}/ws/rdp{query}"), CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(10));
-        return (window, app);
+        ClientWebSocket socket = new ClientWebSocket();
+        RdpWindow window = new RdpWindow(socket, app);
+        socket.Options.SetRequestHeader("Cookie", $"{Auth.SESSION_COOKIE}={sessionId}");
+        socket.Options.SetRequestHeader("Origin", $"http://127.0.0.1:{appPort}");
+        await socket.ConnectAsync(new Uri($"ws://127.0.0.1:{appPort}/ws/rdp{query}"), CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(10));
+        return window;
     }
 
     //The VM's id goes to the host in a preconnection blob before TLS. The window approves the host's certificate, gets it
@@ -886,22 +884,23 @@ public class AresDesktopTests {
             }
         });
 
-        (ClientWebSocket window, Listener app) = await OpenRdpWindow();
+        RdpWindow window = await OpenRdpWindow();
+        ClientWebSocket socket = window.Socket;
         try {
-            await window.SendAsync(VmConnectRequest($"127.0.0.1:{hostPort}", $"{vm};EnhancedMode=1"), WebSocketMessageType.Binary, true, CancellationToken.None);
+            await socket.SendAsync(RdpTests.EncodeRequest(3390, $"127.0.0.1:{hostPort}", blob: $"{vm};EnhancedMode=1"), WebSocketMessageType.Binary, true, CancellationToken.None);
 
             byte[] blob = await blobReceived.Task.WaitAsync(TimeSpan.FromSeconds(10));
 
             //a self-signed certificate is the user's to approve
-            (WebSocketMessageType type, byte[] data) = await ReceiveWhole(window);
+            (WebSocketMessageType type, byte[] data) = await ReceiveWhole(socket);
             Assert.That(type, Is.EqualTo(WebSocketMessageType.Text));
             using JsonDocument confirmation = JsonDocument.Parse(data);
             JsonElement prompt = confirmation.RootElement.GetProperty("certificateConfirmation");
             Assert.That(prompt.GetProperty("destination").GetString(), Is.EqualTo($"127.0.0.1:{hostPort}"));
-            await window.SendAsync(Encoding.ASCII.GetBytes(prompt.GetProperty("id").GetString()!), WebSocketMessageType.Text, true, CancellationToken.None);
+            await socket.SendAsync(Encoding.ASCII.GetBytes(prompt.GetProperty("id").GetString()!), WebSocketMessageType.Text, true, CancellationToken.None);
 
             do {
-                (type, data) = await ReceiveWhole(window);
+                (type, data) = await ReceiveWhole(socket);
             } while (type == WebSocketMessageType.Text);
 
             AsnReader response = new AsnReader(data, AsnEncodingRules.DER).ReadSequence();
@@ -915,8 +914,8 @@ public class AresDesktopTests {
             }
 
             byte[] credSsp = { 0x30, 0x05, 0xa0, 0x03, 0x02, 0x01, 0x06 };
-            await window.SendAsync(credSsp, WebSocketMessageType.Binary, true, CancellationToken.None);
-            (WebSocketMessageType echoType, byte[] echo) = await ReceiveWhole(window);
+            await socket.SendAsync(credSsp, WebSocketMessageType.Binary, true, CancellationToken.None);
+            (WebSocketMessageType echoType, byte[] echo) = await ReceiveWhole(socket);
 
             string payload = Encoding.Unicode.GetString(blob, 18, blob.Length - 20);
             Assert.Multiple(() => {
@@ -929,9 +928,7 @@ public class AresDesktopTests {
             });
         }
         finally {
-            window.Abort();
-            window.Dispose();
-            app.Stop();
+            window.Dispose(); //the gateway then closes the console's connection
             server.Stop();
             await Task.WhenAny(hyperV, Task.Delay(5_000));
         }
@@ -947,21 +944,15 @@ public class AresDesktopTests {
         int hostPort = ((IPEndPoint)server.LocalEndpoint).Port;
         SignIn(Auth.PopulateAccessPath(["rdp:write", "vault:read"]));
 
-        (ClientWebSocket window, Listener app) = await OpenRdpWindow(query);
-        try {
-            await window.SendAsync(VmConnectRequest($"127.0.0.1:{hostPort}", blob), WebSocketMessageType.Binary, true, CancellationToken.None);
-            (WebSocketMessageType type, _) = await ReceiveWhole(window);
+        using RdpWindow window = await OpenRdpWindow(query);
+        await window.Socket.SendAsync(RdpTests.EncodeRequest(3390, $"127.0.0.1:{hostPort}", blob: blob), WebSocketMessageType.Binary, true, CancellationToken.None);
+        (WebSocketMessageType type, _) = await ReceiveWhole(window.Socket);
 
-            Assert.Multiple(() => {
-                Assert.That(type, Is.EqualTo(WebSocketMessageType.Close));
-                Assert.That(window.CloseStatusDescription, Does.Contain(reason));
-                Assert.That(server.Pending(), Is.False, "nothing reached the host");
-            });
-        }
-        finally {
-            window.Dispose();
-            app.Stop();
-        }
+        Assert.Multiple(() => {
+            Assert.That(type, Is.EqualTo(WebSocketMessageType.Close));
+            Assert.That(window.Socket.CloseStatusDescription, Does.Contain(reason));
+            Assert.That(server.Pending(), Is.False, "nothing reached the host");
+        });
     }
 
     //The vault for a test, in place of the saved one.

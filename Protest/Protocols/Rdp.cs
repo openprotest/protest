@@ -107,8 +107,7 @@ internal static partial class Rdp {
         Stream stream = null;
         string host = null;
         int port = DEFAULT_PORT;
-        bool vmConnect = false;
-        string connection = "RDP connection to"; //what the log calls it
+        string connection = null; //what the log calls it, with its host
         bool established = false;
         SessionRecording recording = null;
         DesktopSession desktop = null;
@@ -125,27 +124,32 @@ internal static partial class Rdp {
             if (requestBytes is null) return;
 
             RdCleanPathRequest request = DecodeRequest(requestBytes);
-            if (request is null || !TryParseDestination(request.destination, out host, out port, request?.IsVmConnect == true ? HYPERV_PORT : DEFAULT_PORT)) {
+            if (request is null || !TryParseDestination(request.destination, out host, out port, request.IsVmConnect ? HYPERV_PORT : DEFAULT_PORT)) {
                 await SendPdu(ws, EncodeGeneralError());
                 return;
             }
 
-            vmConnect = request.IsVmConnect;
-            Guid vm = Guid.Empty;
-            bool enhanced = false;
+            bool vmConnect = request.IsVmConnect;
+            string kind = vmConnect ? "Hyper-V" : "RDP";
+            string target = $"{host}:{port}"; //a console's names its VM, so A.R.E.S. doesn't take it for the host's desktop
+            string payload = null;
 
             if (vmConnect) {
-                if (!TryParseVmConnect(request.preconnectionBlob, out vm, out enhanced)) {
-                    Logger.Action(origin, "Remote-access", $"Hyper-V console connection to {host}:{port} failed: the VM's id is not valid");
+                if (!TryParseVmConnect(request.preconnectionBlob, out Guid vm, out payload)) {
+                    Logger.Action(origin, "Remote-access", $"Hyper-V console connection to {target} failed: the VM's id is not valid");
                     await SendClose(ws, "The VM's id is not valid");
                     return;
                 }
 
-                connection = $"Hyper-V console connection to VM {vm} on";
+                target += $", VM {vm}";
+            }
 
+            connection = $"{(vmConnect ? "Hyper-V console" : "RDP")} connection to {target}";
+
+            if (vmConnect) {
                 //the client runs CredSSP itself, after the gateway's TLS, a vault password would have to reach the browser
                 if (serverSideAuth) {
-                    Logger.Action(origin, "Remote-access", $"{connection} {host}:{port} failed: vault credentials can't log in to a console");
+                    Logger.Action(origin, "Remote-access", $"{connection} failed: vault credentials can't log in to a console");
                     await SendClose(ws, "A Hyper-V console logs in with the host's username and password, vault credentials can't be used");
                     return;
                 }
@@ -160,13 +164,13 @@ internal static partial class Rdp {
 
             if (serverSideAuth) {
                 if (!Vault.CanRead(ctx)) {
-                    Logger.Action(origin, "Remote-access", $"RDP connection to {host}:{port} failed: access denied for this credential");
+                    Logger.Action(origin, "Remote-access", $"{connection} failed: access denied for this credential");
                     await SendClose(ws, "Access denied for this credential");
                     return;
                 }
 
                 if (!Guid.TryParse(credentialGuid, out credentialId) || !Vault.FromGuid(credentialId, out credential)) {
-                    Logger.Action(origin, "Remote-access", $"RDP connection to {host}:{port} failed: credentials don't exist");
+                    Logger.Action(origin, "Remote-access", $"{connection} failed: credentials don't exist");
                     await SendClose(ws, "Credentials don't exist");
                     return;
                 }
@@ -179,12 +183,12 @@ internal static partial class Rdp {
                 await tcp.ConnectAsync(host, port, handshakeCts.Token);
             }
             catch (SocketException ex) {
-                Logger.Action(origin, "Remote-access", $"{connection} {host}:{port} failed: {ex.Message}");
+                Logger.Action(origin, "Remote-access", $"{connection} failed: {ex.Message}");
                 await SendPdu(ws, EncodeWsaError((ushort)ex.SocketErrorCode));
                 return;
             }
             catch (OperationCanceledException) {
-                Logger.Action(origin, "Remote-access", $"{connection} {host}:{port} timed out");
+                Logger.Action(origin, "Remote-access", $"{connection} timed out");
                 await SendPdu(ws, EncodeWsaError((ushort)SocketError.TimedOut));
                 return;
             }
@@ -197,7 +201,7 @@ internal static partial class Rdp {
 
             if (vmConnect) {
                 //the blob comes before TLS, the console takes CredSSP and then the client's X.224 request, which asks for HYBRID
-                await network.WriteAsync(EncodePreconnectionBlob(VmConnectPayload(vm, enhanced)), handshakeCts.Token);
+                await network.WriteAsync(EncodePreconnectionBlob(payload), handshakeCts.Token);
                 selectedProtocol = PROTOCOL_HYBRID;
             }
             else {
@@ -210,7 +214,7 @@ internal static partial class Rdp {
                 }
 
                 if (IsNegotiationFailure(x224Response)) {
-                    Logger.Action(origin, "Remote-access", $"RDP connection to {host}:{port} failed: protocol negotiation was refused");
+                    Logger.Action(origin, "Remote-access", $"{connection} failed: protocol negotiation was refused");
                     await SendPdu(ws, EncodeNegotiationError(x224Response));
                     return;
                 }
@@ -250,20 +254,20 @@ internal static partial class Rdp {
                     await ssl.AuthenticateAsClientAsync(options, handshakeCts.Token);
                 }
                 catch (AuthenticationException ex) {
-                    Logger.Action(origin, "Remote-access", $"{connection} {host}:{port} failed: {ex.Message}");
+                    Logger.Action(origin, "Remote-access", $"{connection} failed: {ex.Message}");
                     await SendPdu(ws, EncodeTlsError(TLS_ALERT_HANDSHAKE_FAILURE));
                     return;
                 }
                 catch (IOException) when (vmConnect) {
                     //the console service ends the connection when it does not take the blob
-                    Logger.Action(origin, "Remote-access", $"{connection} {host}:{port} failed: the host closed the connection");
+                    Logger.Action(origin, "Remote-access", $"{connection} failed: the host closed the connection");
                     await SendClose(ws, "The host closed the connection: check that it runs Hyper-V and the VM's id");
                     return;
                 }
 
                 if (certificateChain.Count > 0) {
                     using X509Certificate2 leaf = X509CertificateLoader.LoadCertificate(certificateChain[0]);
-                    Logger.Action(origin, "Remote-access", $"{(vmConnect ? "Hyper-V" : "RDP")} host {host}:{port} presented certificate {leaf.Subject} ({leaf.Thumbprint})");
+                    Logger.Action(origin, "Remote-access", $"{kind} host {host}:{port} presented certificate {leaf.Subject} ({leaf.Thumbprint})");
                 }
             }
 
@@ -276,8 +280,8 @@ internal static partial class Rdp {
                 string destination = host.Contains(':') ? $"[{host}]:{port}" : $"{host}:{port}";
                 byte[] certificate = certificateChain.Count > 0 ? certificateChain[0] : null;
                 if (!await ConfirmCertificate(ws, destination, certificate, certificateErrors)) {
-                    Logger.Action(origin, "Remote-access", $"{connection} {destination} canceled: certificate confirmation was not received");
-                    await SendClose(ws, vmConnect ? "The Hyper-V host certificate was not approved" : "The RDP host certificate was not approved");
+                    Logger.Action(origin, "Remote-access", $"{connection} canceled: certificate confirmation was not received");
+                    await SendClose(ws, $"The {kind} host certificate was not approved");
                     return;
                 }
                 handshakeCts.CancelAfter(HANDSHAKE_TIMEOUT);
@@ -333,7 +337,7 @@ internal static partial class Rdp {
             await SendPdu(ws, response);
             flow.Consume(response.Length); //the window counts every message, this one included
 
-            Logger.Action(origin, "Remote-access", $"Establish {connection} {host}:{port}");
+            Logger.Action(origin, "Remote-access", $"Establish {connection}");
             established = true;
 
             recording = SessionRecording.Start("rdp", host, port, deviceFile, origin);
@@ -343,17 +347,11 @@ internal static partial class Rdp {
             StreamRecorder recorder = null;
 
             if (recording is not null) {
-                //the first chunk is the handshake a playback client receives, it selects TLS so the player skips CredSSP
-                List<byte[]> leaf = certificateChain.Count > 0 ? new List<byte[]> { certificateChain[0] } : new List<byte[]>();
+                List<byte[]> leaf = certificateChain.Count > 0 ? [certificateChain[0]] : [];
+                recorder = new StreamRecorder(recording.WriteVideo, recording.MarkInteracted, leaf, serverAddress);
 
-                if (vmConnect) { //the console's X.224 confirm comes after CredSSP, the recorder makes the handshake from it
-                    recorder = new StreamRecorder(recording.WriteVideo, recording.MarkInteracted, confirm => EncodeResponse(ToTlsConfirm(confirm), leaf, serverAddress));
-                }
-                else {
-                    byte[] playbackResponse = EncodeResponse(ToTlsConfirm(x224Response), leaf, serverAddress);
-                    recording.WriteVideo(playbackResponse, playbackResponse.Length);
-                    recorder = new StreamRecorder(recording.WriteVideo, recording.MarkInteracted);
-                }
+                //a console's X.224 exchange is still to come, the recorder takes its confirm from the stream
+                if (!vmConnect) recorder.WriteHandshake(x224Response);
             }
 
             PointerTracker pointer = new PointerTracker();
@@ -370,9 +368,7 @@ internal static partial class Rdp {
                 await stream.FlushAsync();
             }
 
-            //A.R.E.S. can see and use the session from here on
-            //a console is the VM's screen, not the device's desktop, so A.R.E.S. doesn't take it for the device's
-            string target = vmConnect ? $"{host}:{port}, VM {vm}" : $"{host}:{port}";
+            //A.R.E.S. can see and use the session from here on, a console is the VM's screen, not the device's desktop
             desktop = new DesktopSession(ws, stream, principal, target, pointer, flow, recording, selectedProtocol == PROTOCOL_RDP) { Device = vmConnect ? null : deviceFile, Request = ctx.Request.QueryString["ares"] };
             RemoteDesktop.Open(desktop);
 
@@ -401,7 +397,7 @@ internal static partial class Rdp {
             RemoteDesktop.Close(desktop);
 
             if (established) {
-                Logger.Action(origin, "Remote-access", $"Close {connection} {host}:{port}");
+                Logger.Action(origin, "Remote-access", $"Close {connection}");
             }
 
             recording?.Stop();
@@ -531,17 +527,19 @@ internal static partial class Rdp {
         return host.Length > 0 && port > 0 && port <= 65535;
     }
 
-    //A console's blob is the VM's id, and the enhanced session's suffix when asked for. Nothing else is sent to the host.
-    internal static bool TryParseVmConnect(string blob, out Guid vm, out bool enhanced) {
+    //A console's blob is the VM's id, and the enhanced session's suffix when asked for. The payload sent to the host is
+    //made again from them, so nothing else reaches it.
+    internal static bool TryParseVmConnect(string blob, out Guid vm, out string payload) {
         string text = blob?.Trim() ?? String.Empty;
-        enhanced = text.EndsWith(ENHANCED_MODE, StringComparison.OrdinalIgnoreCase);
+        bool enhanced = text.EndsWith(ENHANCED_MODE, StringComparison.OrdinalIgnoreCase);
         if (enhanced) text = text[..^ENHANCED_MODE.Length];
 
-        return Guid.TryParse(text, out vm) && vm != Guid.Empty;
-    }
+        payload = null;
+        if (!Guid.TryParse(text, out vm) || vm == Guid.Empty) return false;
 
-    internal static string VmConnectPayload(Guid vm, bool enhanced) =>
-        vm.ToString("D").ToUpperInvariant() + (enhanced ? ENHANCED_MODE : String.Empty);
+        payload = vm.ToString("D").ToUpperInvariant() + (enhanced ? ENHANCED_MODE : String.Empty);
+        return true;
+    }
 
     //RDP_PRECONNECTION_PDU_V2 [MS-RDPEPS]: cbSize, flags, version and id, then the payload's length in UTF-16 code units
     //with its terminator, and the payload, little-endian.
@@ -1237,11 +1235,10 @@ internal static partial class Rdp {
     }
 
     //The client's first slow-path PDU is the MCS connect initial, it is sent once CredSSP is over.
-    //A Hyper-V console's is its X.224 connection request, sent after CredSSP too.
     private static bool IsSlowPath(byte[] message) =>
         message.Length >= 2 && message[0] == 0x03 && message[1] == 0x00;
 
-    //TPKT + X.224 connection request (CR, 0xe0)
+    //TPKT + X.224 connection request (CR, 0xe0), a Hyper-V console's comes before its MCS connect initial, after CredSSP
     private static bool IsConnectionRequest(byte[] message) =>
         message.Length >= 11 && IsSlowPath(message) && (message[5] & 0xf0) == 0xe0;
 
@@ -1313,8 +1310,9 @@ internal static partial class Rdp {
     //Records the server's output for playback. Everything before the MCS connection (CredSSP and the early user
     //authorization result) is left out, as the player connects without CredSSP, and a licensing exchange is replaced
     //with a "valid client" status, as its messages are bound to the original client's randoms and can't be replayed.
-    //Once licensing is over the stream is recorded as is. A Hyper-V console's X.224 exchange comes after CredSSP: given
-    //a handshake, the server's X.224 confirm is left out, and the handshake made from it is the recording's first chunk.
+    //Once licensing is over the stream is recorded as is. The recording starts with the handshake a playback client
+    //receives, made from the server's X.224 confirm: the gateway's for RDP, and for a Hyper-V console, whose X.224
+    //exchange comes after CredSSP, the one in the stream, which is left out.
     internal sealed class StreamRecorder {
         private const ushort SEC_LICENSE_PKT = 0x0080;
 
@@ -1332,7 +1330,8 @@ internal static partial class Rdp {
 
         private readonly Action<byte[], int> write;
         private readonly Action interacted;
-        private readonly Func<byte[], byte[]> handshake;
+        private readonly List<byte[]> certificate; //the leaf, the player is shown no more
+        private readonly string serverAddress;
         private readonly List<byte> pending = new List<byte>();
 
         private volatile bool started;
@@ -1340,14 +1339,22 @@ internal static partial class Rdp {
         private bool dropping; //a license request was replaced, the rest of the exchange is left out
         private bool passthrough;
 
-        public StreamRecorder(Action<byte[], int> write, Action interacted, Func<byte[], byte[]> handshake = null) {
+        public StreamRecorder(Action<byte[], int> write, Action interacted, List<byte[]> certificate, string serverAddress) {
             this.write = write;
             this.interacted = interacted;
-            this.handshake = handshake;
+            this.certificate = certificate;
+            this.serverAddress = serverAddress;
+        }
+
+        //It selects TLS, so the player skips CredSSP.
+        public void WriteHandshake(byte[] confirm) {
+            byte[] response = EncodeResponse(ToTlsConfirm(confirm), certificate, serverAddress);
+            write(response, response.Length);
         }
 
         public void ObserveClient(byte[] message) {
-            if (!started && handshake is not null && !confirming && IsConnectionRequest(message)) {
+            //only a console's X.224 request comes through, the gateway makes an RDP connection's itself
+            if (!started && !confirming && IsConnectionRequest(message)) {
                 confirming = true; //set before the request goes out, so before the confirm can arrive
                 return;
             }
@@ -1375,8 +1382,7 @@ internal static partial class Rdp {
 
                 if (pending.Count < length) return;
 
-                byte[] chunk = handshake(pending.GetRange(0, length).ToArray());
-                write(chunk, chunk.Length);
+                WriteHandshake(pending.GetRange(0, length).ToArray());
 
                 pending.Clear(); //the server waits for the client's MCS connect initial
                 confirming = false;

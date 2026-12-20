@@ -6,26 +6,16 @@ namespace Protest.Tests;
 public class RdpTests {
     private static Asn1Tag ContextTag(int value) => new Asn1Tag(TagClass.ContextSpecific, value, true);
 
-    //an RDCleanPath request as the IronRDP web client encodes it
-    private static byte[] EncodeRequest(ulong version, string destination, byte[] x224) {
+    //An RDCleanPath request as the IronRDP web client encodes it: an X.224 request for RDP, a preconnection blob with the
+    //VM's id and no X.224 request for a Hyper-V console.
+    internal static byte[] EncodeRequest(ulong version, string destination, byte[]? x224 = null, string? blob = null) {
         AsnWriter writer = new AsnWriter(AsnEncodingRules.DER);
         using (writer.PushSequence()) {
             using (writer.PushSequence(ContextTag(0))) writer.WriteInteger(version);
             using (writer.PushSequence(ContextTag(2))) writer.WriteCharacterString(UniversalTagNumber.UTF8String, destination);
             using (writer.PushSequence(ContextTag(3))) writer.WriteCharacterString(UniversalTagNumber.UTF8String, "token");
-            using (writer.PushSequence(ContextTag(6))) writer.WriteOctetString(x224);
-        }
-        return writer.Encode();
-    }
-
-    //IronRDP's Hyper-V console request: the VM's id in a preconnection blob, and no X.224 request
-    private static byte[] EncodeVmConnectRequest(string destination, string blob) {
-        AsnWriter writer = new AsnWriter(AsnEncodingRules.DER);
-        using (writer.PushSequence()) {
-            using (writer.PushSequence(ContextTag(0))) writer.WriteInteger(3390);
-            using (writer.PushSequence(ContextTag(2))) writer.WriteCharacterString(UniversalTagNumber.UTF8String, destination);
-            using (writer.PushSequence(ContextTag(3))) writer.WriteCharacterString(UniversalTagNumber.UTF8String, "token");
-            using (writer.PushSequence(ContextTag(5))) writer.WriteCharacterString(UniversalTagNumber.UTF8String, blob);
+            if (blob is not null) using (writer.PushSequence(ContextTag(5))) writer.WriteCharacterString(UniversalTagNumber.UTF8String, blob);
+            if (x224 is not null) using (writer.PushSequence(ContextTag(6))) writer.WriteOctetString(x224);
         }
         return writer.Encode();
     }
@@ -146,7 +136,7 @@ public class RdpTests {
     public void StreamRecorder_SkipsCredSspAndReplacesLicensing() {
         List<byte> recorded = new List<byte>();
         bool interacted = false;
-        Rdp.StreamRecorder recorder = new Rdp.StreamRecorder((buffer, count) => recorded.AddRange(buffer.AsSpan(0, count)), () => interacted = true);
+        Rdp.StreamRecorder recorder = new Rdp.StreamRecorder((buffer, count) => recorded.AddRange(buffer.AsSpan(0, count)), () => interacted = true, [], "10.0.0.1:3389");
 
         //CredSSP from the server, before the client's MCS connect initial
         byte[] tsRequest = { 0x30, 0x05, 0xa0, 0x03, 0x02, 0x01, 0x06 };
@@ -378,7 +368,7 @@ public class RdpTests {
     [Test]
     public void StreamRecorder_KeepsValidClientAlert() {
         List<byte> recorded = new List<byte>();
-        Rdp.StreamRecorder recorder = new Rdp.StreamRecorder((buffer, count) => recorded.AddRange(buffer.AsSpan(0, count)), () => { });
+        Rdp.StreamRecorder recorder = new Rdp.StreamRecorder((buffer, count) => recorded.AddRange(buffer.AsSpan(0, count)), () => { }, [], "10.0.0.1:3389");
 
         recorder.ObserveClient(new byte[] { 0x03, 0x00, 0x01, 0x00 });
 
@@ -754,7 +744,7 @@ public class RdpTests {
 
     [Test]
     public void DecodeRequest_VmConnect_ReadsTheBlobWithoutAnX224Request() {
-        Rdp.RdCleanPathRequest request = Rdp.DecodeRequest(EncodeVmConnectRequest("hyperv01", $"{VM};EnhancedMode=1"));
+        Rdp.RdCleanPathRequest request = Rdp.DecodeRequest(EncodeRequest(3390, "hyperv01", blob: $"{VM};EnhancedMode=1"));
 
         Assert.That(request, Is.Not.Null);
         Assert.Multiple(() => {
@@ -767,21 +757,14 @@ public class RdpTests {
 
     [Test]
     public void DecodeRequest_NeitherX224NorBlob_ReturnsNull() {
-        Assert.That(Rdp.DecodeRequest(EncodeVmConnectRequest("hyperv01", "  ")), Is.Null);
+        Assert.That(Rdp.DecodeRequest(EncodeRequest(3390, "hyperv01", blob: "  ")), Is.Null);
     }
 
     //a generic blob beside an X.224 request stays an RDP connection
     [Test]
     public void DecodeRequest_BlobBesideX224_IsNotAConsole() {
-        AsnWriter writer = new AsnWriter(AsnEncodingRules.DER);
-        using (writer.PushSequence()) {
-            using (writer.PushSequence(ContextTag(0))) writer.WriteInteger(3390);
-            using (writer.PushSequence(ContextTag(2))) writer.WriteCharacterString(UniversalTagNumber.UTF8String, "host");
-            using (writer.PushSequence(ContextTag(5))) writer.WriteCharacterString(UniversalTagNumber.UTF8String, "routing");
-            using (writer.PushSequence(ContextTag(6))) writer.WriteOctetString(new byte[] { 0x03, 0x00, 0x00, 0x0b, 0x06, 0xe0, 0x00, 0x00, 0x00, 0x00, 0x00 });
-        }
-
-        Assert.That(Rdp.DecodeRequest(writer.Encode())!.IsVmConnect, Is.False);
+        byte[] x224 = { 0x03, 0x00, 0x00, 0x0b, 0x06, 0xe0, 0x00, 0x00, 0x00, 0x00, 0x00 };
+        Assert.That(Rdp.DecodeRequest(EncodeRequest(3390, "host", x224, "routing"))!.IsVmConnect, Is.False);
     }
 
     [TestCase(VM, false)]
@@ -789,10 +772,10 @@ public class RdpTests {
     [TestCase(VM + ";EnhancedMode=1", true)]
     [TestCase("{" + VM + "};enhancedmode=1", true)]
     public void TryParseVmConnect_TakesTheIdAndTheEnhancedSession(string blob, bool enhanced) {
-        Assert.That(Rdp.TryParseVmConnect(blob, out Guid vm, out bool isEnhanced), Is.True);
+        Assert.That(Rdp.TryParseVmConnect(blob, out Guid vm, out string payload), Is.True);
         Assert.Multiple(() => {
             Assert.That(vm, Is.EqualTo(Guid.Parse(VM)));
-            Assert.That(isEnhanced, Is.EqualTo(enhanced));
+            Assert.That(payload, Is.EqualTo(VM.ToUpperInvariant() + (enhanced ? ";EnhancedMode=1" : "")), "made again from the id");
         });
     }
 
@@ -807,14 +790,12 @@ public class RdpTests {
     }
 
     //RDP_PRECONNECTION_PDU_V2, its length counts the terminator, as Devolutions Gateway sends it
-    [TestCase(false, 92)]
-    [TestCase(true, 122)]
-    public void EncodePreconnectionBlob_IsAVersion2Pdu(bool enhanced, int size) {
-        string payload = Rdp.VmConnectPayload(Guid.Parse(VM), enhanced);
+    [TestCase(VM, 92)]
+    [TestCase(VM + ";EnhancedMode=1", 122)]
+    public void EncodePreconnectionBlob_IsAVersion2Pdu(string payload, int size) {
         byte[] pdu = Rdp.EncodePreconnectionBlob(payload);
 
         Assert.Multiple(() => {
-            Assert.That(payload, Is.EqualTo(VM.ToUpperInvariant() + (enhanced ? ";EnhancedMode=1" : "")));
             Assert.That(pdu, Has.Length.EqualTo(size));
             Assert.That(BitConverter.ToUInt32(pdu, 0), Is.EqualTo(size), "cbSize");
             Assert.That(BitConverter.ToUInt32(pdu, 4), Is.Zero, "flags");
@@ -855,12 +836,8 @@ public class RdpTests {
     [Test]
     public void StreamRecorder_Console_MakesTheHandshakeFromTheConfirm() {
         List<byte> recorded = new List<byte>();
-        byte[]? confirmed = null;
-        byte[] handshake = { 0x30, 0x03, 0xa0, 0x01, 0x00 };
-        Rdp.StreamRecorder recorder = new Rdp.StreamRecorder((buffer, count) => recorded.AddRange(buffer.AsSpan(0, count)), () => { }, confirm => {
-            confirmed = confirm;
-            return handshake;
-        });
+        List<byte[]> leaf = new List<byte[]> { new byte[] { 1, 2, 3 } };
+        Rdp.StreamRecorder recorder = new Rdp.StreamRecorder((buffer, count) => recorded.AddRange(buffer.AsSpan(0, count)), () => { }, leaf, "10.0.0.3:2179");
 
         //CredSSP, both ways
         recorder.ObserveClient(new byte[] { 0x30, 0x05, 0xa0, 0x03, 0x02, 0x01, 0x06 });
@@ -880,9 +857,7 @@ public class RdpTests {
         byte[] stream = LicensePdu(0xff, 12).Concat(demandActive).Concat(fastPath).ToArray();
         recorder.ObserveServer(stream, stream.Length);
 
-        Assert.Multiple(() => {
-            Assert.That(confirmed, Is.EqualTo(confirm));
-            Assert.That(recorded.ToArray(), Is.EqualTo(handshake.Concat(stream).ToArray()));
-        });
+        byte[] handshake = Rdp.EncodeResponse(Rdp.ToTlsConfirm(confirm), leaf, "10.0.0.3:2179");
+        Assert.That(recorded.ToArray(), Is.EqualTo(handshake.Concat(stream).ToArray()));
     }
 }

@@ -6,11 +6,7 @@ class Rdp extends Window {
 
 	static GUID = /^[0-9a-f]{8}-([0-9a-f]{4}-){3}[0-9a-f]{12}$/i;
 
-	//Msvm_ComputerSystem's EnabledState
-	static VM_STATES = {
-		"2":"running", "3":"off", "6":"saved", "9":"paused", "32768":"paused", "32769":"saved",
-		"32770":"starting", "32773":"saving", "32774":"stopping", "32776":"pausing", "32777":"resuming"
-	};
+	static vmListings = new Map(); //each host's VMs for a minute, the windows' dialogs share them
 
 	static loadPromise = null;
 	static library = null;
@@ -164,7 +160,7 @@ class Rdp extends Window {
 		document.addEventListener("fullscreenchange", this._fullscreenHandler);
 
 		//without credentials the dialog asks for them first, a console logs in only with the host's username and password
-		const canLogIn = this.args.hyperv ? Boolean(this.args.vm) && this.password !== null : this.args.credential || this.password !== null;
+		const canLogIn = this.args.hyperv ? Rdp.GUID.test(this.args.vm ?? "") && this.password !== null : this.args.credential || this.password !== null;
 		if (this.args.host && !isRestored && canLogIn) {
 			this.SetTitle(this.TitleText());
 			this.Connect();
@@ -209,11 +205,6 @@ class Rdp extends Window {
 		if (!host) return;
 
 		const hyperV = this.args.hyperv === true;
-		if (hyperV && !Rdp.GUID.test(this.args.vm ?? "")) {
-			this.ConnectDialog(host);
-			return;
-		}
-
 		const port = this.args.port || (hyperV ? Rdp.HYPERV_PORT : Rdp.DEFAULT_PORT);
 		const connectionId = ++this.connectionId;
 
@@ -840,7 +831,7 @@ class Rdp extends Window {
 		const dialog = this.DialogBox("280px");
 		if (dialog === null) return;
 
-		const {okButton, cancelButton, innerBox, buttonBox} = dialog;
+		const {okButton, innerBox, buttonBox} = dialog;
 		okButton.value = "Connect";
 
 		const dialogBox = innerBox.parentElement;
@@ -898,16 +889,8 @@ class Rdp extends Window {
 		passwordInput.type = "password";
 		innerBox.append(passwordLabel, passwordInput);
 
-		const rememberPasswordToggle = this.CreateToggle("Remember password", false, innerBox);
+		const rememberPasswordToggle = this.CreateRememberToggle(innerBox, passwordInput);
 		rememberPasswordToggle.label.style.gridArea = "7 / 2 / 7 / 4";
-		rememberPasswordToggle.label.style.whiteSpace = "nowrap";
-		rememberPasswordToggle.label.style.overflow = "hidden";
-		rememberPasswordToggle.label.style.textOverflow = "ellipsis";
-
-		if ("password" in this.args) {
-			rememberPasswordToggle.checkbox.checked = true;
-			passwordInput.value = this.args.password;
-		}
 
 		const credentialsLabel = document.createElement("div");
 		credentialsLabel.style.gridArea = "5 / 1";
@@ -986,17 +969,7 @@ class Rdp extends Window {
 			this.args.port = parseInt(portInput.value) || Rdp.DEFAULT_PORT;
 
 			if (methodBox.index === 0) {
-				this.args.username = usernameInput.value.trim();
-				this.password = passwordInput.value.length > 0 ? passwordInput.value : null;
-
-				if (rememberPasswordToggle.checkbox.checked && this.password !== null) {
-					this.args.password = this.password;
-				}
-				else {
-					delete this.args.password;
-				}
-
-				delete this.args.credential;
+				this.KeepTypedCredentials(usernameInput.value, passwordInput.value, rememberPasswordToggle.checkbox.checked);
 			}
 			else {
 				delete this.args.username;
@@ -1005,21 +978,10 @@ class Rdp extends Window {
 				this.args.credential = credentialsInput.value;
 			}
 
-			//the logs put the connections of the A.R.E.S. call that opened this window on A.R.E.S., until the user connects it again
-			if (this.aresConnected) delete this.args.ares;
-
-			dialog.Close();
-			this.SetTitle(this.TitleText());
-			this.Connect();
+			this.ConnectFromDialog(dialog);
 		};
 
-		if (isNew) {
-			cancelButton.value = "Close";
-			cancelButton.onclick = ()=> {
-				dialog.Close();
-				this.Close();
-			};
-		}
+		if (isNew) this.CloseWithDialog(dialog);
 
 		hostInput.onkeydown = portInput.onkeydown = usernameInput.onkeydown = passwordInput.onkeydown = event=> {
 			if (okButton.disabled) return;
@@ -1041,7 +1003,7 @@ class Rdp extends Window {
 		const dialog = this.DialogBox("400px");
 		if (dialog === null) return;
 
-		const {okButton, cancelButton, innerBox} = dialog;
+		const {okButton, innerBox, FitHeight} = dialog;
 		okButton.value = "Connect";
 
 		const dialogBox = innerBox.parentElement;
@@ -1094,25 +1056,8 @@ class Rdp extends Window {
 		passwordInput.type = "password";
 		CreateRow("Password:", passwordInput);
 
-		const rememberPasswordToggle = this.CreateToggle("Remember password", false, innerBox);
+		const rememberPasswordToggle = this.CreateRememberToggle(innerBox, passwordInput);
 		rememberPasswordToggle.label.style.gridColumn = "2";
-		rememberPasswordToggle.label.style.whiteSpace = "nowrap";
-		rememberPasswordToggle.label.style.overflow = "hidden";
-		rememberPasswordToggle.label.style.textOverflow = "ellipsis";
-
-		if ("password" in this.args) {
-			rememberPasswordToggle.checkbox.checked = true;
-			passwordInput.value = this.args.password;
-		}
-
-		//as tall as the rows it shows
-		const FitHeight = ()=> {
-			const buttons = innerBox.style.bottom;
-			innerBox.style.bottom = "auto";
-			const rows = innerBox.offsetHeight;
-			innerBox.style.bottom = buttons;
-			if (rows > 0) dialogBox.style.maxHeight = `${rows + Number.parseInt(buttons)}px`;
-		};
 
 		const SelectedVm = ()=> vmSelect.value === BY_ID ? idInput.value.trim() : vmSelect.value;
 
@@ -1180,38 +1125,17 @@ class Rdp extends Window {
 			this.args.vm = SelectedVm();
 			this.args.enhanced = sessionBox.index === 1;
 
-			const option = vmSelect.value === BY_ID ? null : vmSelect.selectedOptions[0];
-			if (option?.dataset.name) this.args.vmName = option.dataset.name;
+			const name = vmSelect.selectedOptions[0]?.dataset.name; //only a listed VM's option has one
+			if (name) this.args.vmName = name;
 			else delete this.args.vmName;
 
-			this.args.username = usernameInput.value.trim();
-			this.password = passwordInput.value.length > 0 ? passwordInput.value : null;
-
-			if (rememberPasswordToggle.checkbox.checked && this.password !== null) {
-				this.args.password = this.password;
-			}
-			else {
-				delete this.args.password;
-			}
-
-			delete this.args.credential;
+			this.KeepTypedCredentials(usernameInput.value, passwordInput.value, rememberPasswordToggle.checkbox.checked);
 			delete this.args.port; //the host's console service
 
-			//the logs put the connections of the A.R.E.S. call that opened this window on A.R.E.S., until the user connects it again
-			if (this.aresConnected) delete this.args.ares;
-
-			dialog.Close();
-			this.SetTitle(this.TitleText());
-			this.Connect();
+			this.ConnectFromDialog(dialog);
 		};
 
-		if (isNew) {
-			cancelButton.value = "Close";
-			cancelButton.onclick = ()=> {
-				dialog.Close();
-				this.Close();
-			};
-		}
+		if (isNew) this.CloseWithDialog(dialog);
 
 		hostInput.onkeydown = idInput.onkeydown = usernameInput.onkeydown = passwordInput.onkeydown = event=> {
 			if (event.key !== "Enter") return;
@@ -1228,46 +1152,65 @@ class Rdp extends Window {
 		}, 200);
 	}
 
-	//The VMs of a Hyper-V host, from its WMI, by name. None when the Pro-test server can't query it, such as off Windows.
-	static async ListVirtualMachines(host) {
-		const controller = new AbortController();
-		const timeout = setTimeout(()=> controller.abort(), 20_000);
-		try {
-			const response = await fetch(`wmi/query?target=${encodeURIComponent(host)}&namespace=${encodeURIComponent("virtualization\\v2")}`, {
-				method: "POST",
-				body: "SELECT Name, ElementName, EnabledState FROM Msvm_ComputerSystem",
-				signal: controller.signal
-			});
-			if (response.status !== 200) return [];
-			return Rdp.ParseVirtualMachines(await response.text());
-		}
-		catch {
-			return [];
-		}
-		finally {
-			clearTimeout(timeout);
-		}
+	//The VMs of a Hyper-V host, {id, name, state} by name, from its WMI. None when the Pro-test server can't query it,
+	//such as off Windows. A listing takes the server a while, so the windows share each host's for a minute.
+	static ListVirtualMachines(host) {
+		const key = host.toLowerCase();
+		const listing = Rdp.vmListings.get(key);
+		if (listing && Date.now() - listing.time < 60_000) return listing.machines;
+
+		const machines = fetch(`rdp/vms?host=${encodeURIComponent(host)}`, { signal:AbortSignal.timeout(20_000) })
+			.then(response=> response.status === 200 ? response.json() : [])
+			.then(list=> Array.isArray(list) ? list : [])
+			.catch(()=> []);
+
+		Rdp.vmListings.set(key, { time:Date.now(), machines:machines });
+		return machines;
 	}
 
-	//The WMI query's answer: the number of properties, their names, then each object's values, all ending in a DEL.
-	//The host is listed with the VMs, by its computer name, a VM by its id.
-	static ParseVirtualMachines(text) {
-		const values = text.split(String.fromCharCode(127));
-		const count = parseInt(values[0]);
-		if (!(count > 0)) return [];
+	//Remember password, with the remembered one filled in.
+	CreateRememberToggle(innerBox, passwordInput) {
+		const toggle = this.CreateToggle("Remember password", false, innerBox);
+		toggle.label.style.whiteSpace = "nowrap";
+		toggle.label.style.overflow = "hidden";
+		toggle.label.style.textOverflow = "ellipsis";
 
-		const names = values.slice(1, count + 1);
-		const id = names.indexOf("Name"), name = names.indexOf("ElementName"), state = names.indexOf("EnabledState");
-		if (id < 0 || name < 0) return [];
-
-		const machines = [];
-		for (let i = count + 1; i + count <= values.length; i += count) {
-			const row = values.slice(i, i + count);
-			if (!Rdp.GUID.test(row[id])) continue;
-			machines.push({ id:row[id], name:row[name] || row[id], state:Rdp.VM_STATES[row[state]] ?? "" });
+		if ("password" in this.args) {
+			toggle.checkbox.checked = true;
+			passwordInput.value = this.args.password;
 		}
 
-		return machines.sort((a, b)=> a.name.localeCompare(b.name));
+		return toggle;
+	}
+
+	//The username and password typed in a dialog, the password goes with the window's state only when remembered.
+	KeepTypedCredentials(username, password, remember) {
+		this.args.username = username.trim();
+		this.password = password.length > 0 ? password : null;
+
+		if (remember && this.password !== null) this.args.password = this.password;
+		else delete this.args.password;
+
+		delete this.args.credential;
+	}
+
+	//A connect dialog's OK, once the window's arguments are set.
+	ConnectFromDialog(dialog) {
+		//the logs put the connections of the A.R.E.S. call that opened this window on A.R.E.S., until the user connects it again
+		if (this.aresConnected) delete this.args.ares;
+
+		dialog.Close();
+		this.SetTitle(this.TitleText());
+		this.Connect();
+	}
+
+	//A new window's dialog closes the window with it.
+	CloseWithDialog(dialog) {
+		dialog.cancelButton.value = "Close";
+		dialog.cancelButton.onclick = ()=> {
+			dialog.Close();
+			this.Close();
+		};
 	}
 
 	PromptCredentials(text) {
@@ -1635,7 +1578,11 @@ class Rdp extends Window {
 	//What the window is connected to, for the user to attach it to an A.R.E.S. message: the tool that works in it, its protocol and its host.
 	//Null while it is not connected. A recording is not a connection.
 	AresConnection() {
-		return this.connected && !this.args.isRecording ? {tool:"remote_desktop", kind:"rdp", target:this.args.host} : null;
+		if (!this.connected || this.args.isRecording) return null;
+
+		//a console is its VM's screen, not the host's desktop
+		const target = this.args.hyperv ? `${this.args.host}, VM ${this.args.vmName || this.args.vm}` : this.args.host;
+		return {tool:"remote_desktop", kind:"rdp", target:target};
 	}
 
 	//the whole desktop, as IronRDP draws it
