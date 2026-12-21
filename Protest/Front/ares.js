@@ -18,7 +18,7 @@ class Ares extends Window {
 	static DIAGRAM_BACKGROUND = "#c0c0c0"; //the UI's gray, which the persona names for the model to draw on
 	static DIAGRAM_EDGE       = 2048;      //pixels on the longer side of a diagram's PNG
 
-	static CHART_TYPES = ["line", "column", "bar"];
+	static CHART_TYPES = ["line", "column", "bar", "pie"];
 	static CHART = {
 		width    : 640,
 		plot     : 220, //pixels of a line or column chart's plot height
@@ -26,16 +26,17 @@ class Ares extends Window {
 		font     : "system-ui, sans-serif", //a system font: an SVG image loads no web fonts, and the text is measured in this one
 		//in this order: each clears 3:1 on the diagram background, and neighbors stay apart for color-blind readers
 		colors   : ["#0368c9", "#b24702", "#017755", "#d20223", "#6e42f7", "#8e6001", "#cb0477", "#027b14"],
+		other    : "#444444", //a pie's smallest parts past the palette: it stays apart from the seventh color and the first, which it touches
 		ink      : "#202020",
 		muted    : "#4a4a4a",
 		grid     : "#b0b0b0",
 		axis     : "#8c8c8c",
 		maxPoints: 2000, //of a line chart
-		maxBars  : 120   //of a bar or column chart, in all its series
+		maxBars  : 120   //of a bar or column chart, in all its series, or of a pie
 	};
 
-	//An animated chart draws its lines from the left and grows its bars from the baseline, then shows its values. Paused, it waits at
-	//its first frame, until it comes into view.
+	//An animated chart draws its lines from the left, grows its bars from the baseline or sweeps its pie in from the top, then shows its
+	//values. Paused, it waits at its first frame, until it comes into view.
 	static CHART_MOTION =
 		".draw{stroke-dasharray:1 2;animation:draw .8s ease-out both}" +
 		".grow{transform-box:fill-box;animation:grow-y .5s cubic-bezier(.3,.7,.4,1) both}" +
@@ -5332,13 +5333,24 @@ class Ares extends Window {
 		}
 		if (spec === null || typeof spec !== "object" || Array.isArray(spec)) return null;
 
-		const type = String(spec.type ?? "line").trim().toLowerCase();
+		let type = String(spec.type ?? "line").trim().toLowerCase();
+		if (type === "donut" || type === "doughnut") {
+			type = "pie";
+		}
 		if (!Ares.CHART_TYPES.includes(type)) return null;
 
-		const series = Array.isArray(spec.series) ? spec.series : Array.isArray(spec.values) ? [{values:spec.values}] : [];
+		let series = Array.isArray(spec.series) ? spec.series : Array.isArray(spec.values) ? [{values:spec.values}] : [];
+		let labels = Array.isArray(spec.labels) ? spec.labels : [];
+
+		//a pie has one series: small models also write each part as a series of one value
+		if (type === "pie" && series.length > 1) {
+			const One = entry=> Array.isArray(entry?.values) ? (entry.values.length === 1 ? entry.values[0] : undefined) : entry?.value;
+			if (series.some(entry=> One(entry) === undefined)) return null;
+			labels = series.map((entry, i)=> entry?.name ?? labels[i] ?? i + 1);
+			series = [{values:series.map(One)}];
+		}
 		if (series.length === 0 || series.length > Ares.CHART.colors.length) return null;
 
-		const labels = Array.isArray(spec.labels) ? spec.labels : [];
 		const count = Math.max(labels.length, ...series.map(entry=> Array.isArray(entry?.values) ? entry.values.length : 0));
 		if (count === 0) return null;
 		if (type === "line" ? count > Ares.CHART.maxPoints : count * series.length > Ares.CHART.maxBars) return null;
@@ -5359,6 +5371,11 @@ class Ares extends Window {
 				values: Array.from({length:count}, (_, j)=> Value(Array.isArray(entry?.values) ? entry.values[j] : null))
 			}))
 		};
+
+		//a pie's parts are shares of a whole, so none is below zero
+		if (type === "pie") {
+			return chart.series[0].values.some(value=> value > 0) && !chart.series[0].values.some(value=> value < 0) ? chart : null;
+		}
 
 		return chart.series.some(entry=> entry.values.some(value=> value !== null)) ? chart : null;
 	}
@@ -5382,7 +5399,9 @@ class Ares extends Window {
 			top = Ares.ChartLegend(parts, chart, top);
 		}
 
-		const height = chart.type === "bar" ? Ares.ChartBars(parts, chart, top) : Ares.ChartPlot(parts, chart, top);
+		const height = chart.type === "bar" ? Ares.ChartBars(parts, chart, top)
+			: chart.type === "pie" ? Ares.ChartPie(parts, chart, top)
+			: Ares.ChartPlot(parts, chart, top);
 		return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${width} ${height}" width="${width}" height="${height}" font-family="${font}" font-size="12" fill="${ink}">` +
 			`<title>${WIN.EscapeHtml(chart.title || "Chart")}</title>${parts.join("")}</svg>`;
 	}
@@ -5521,6 +5540,103 @@ class Ares extends Window {
 		const baseline = Math.round(X(0)) + .5;
 		parts.push(`<line x1="${baseline}" y1="${top}" x2="${baseline}" y2="${y - gap + 4}" stroke="${axis}"/>`);
 		return Math.ceil(y - gap + pad);
+	}
+
+	//A pie: the parts of one whole, largest first, clockwise from the top, beside a legend of each part's name, value and share.
+	//Past the palette, the smallest parts fold into one gray Other. Returns its height.
+	static ChartPie(parts, chart, top) {
+		const {width, pad, colors, other, muted, axis} = Ares.CHART;
+		const Px = Ares.ChartPx;
+		const Width = text=> Ares.ChartWidth(text);
+		const radius = 100;
+
+		const slices = chart.labels.map((label, i)=> ({label, value:chart.series[0].values[i]}))
+			.filter(slice=> slice.value !== null)
+			.sort((a, b)=> b.value - a.value);
+		if (slices.length > colors.length) {
+			const rest = slices.splice(colors.length - 1);
+			slices.push({label:"Other", value:rest.reduce((sum, slice)=> sum + slice.value, 0), other:true});
+		}
+
+		//the last slice touches the first: of five, the fifth color is too close to the first, so the fourth and fifth swap
+		const order = slices.filter(slice=> slice.value > 0).length === 5 ? [0, 1, 2, 4, 3] : [];
+		slices.forEach((slice, i)=> slice.color = slice.other ? other : colors[order[i] ?? i]);
+
+		const total = slices.reduce((sum, slice)=> sum + slice.value, 0);
+		const Share = share=> new Intl.NumberFormat(undefined, {style:"percent", maximumFractionDigits:share > 0 && share < .01 ? 1 : 0}).format(share);
+
+		//values in percent that add up to the whole are their own shares
+		const percent = chart.unit.startsWith("%") && Math.abs(total - 100) < .5;
+		const compact = total >= 10_000;
+		const values = slices.map(slice=> Ares.ChartNumber(slice.value, chart.unit, null, compact));
+		const shares = percent ? null : slices.map(slice=> Share(slice.value / total));
+		const totalText = percent || slices.length < 2 ? null : Ares.ChartNumber(total, chart.unit, null, compact);
+
+		//the legend, in columns: the name after its color, the value, then the share
+		const legendLeft = pad + radius * 2 + 32;
+		const valueWidth = Math.max(...values.map(Width), totalText ? Width(totalText) : 0);
+		const shareWidth = shares ? Math.max(...shares.map(Width)) : 0;
+		const room = width - pad - legendLeft - 18 - 16 - valueWidth - (shares ? 12 + shareWidth : 0);
+		const names = slices.map(slice=> Ares.ChartFit(slice.label, room));
+		const nameWidth = Math.max(...names.map(Width), totalText ? Width("Total") : 0);
+		const valueRight = legendLeft + 18 + nameWidth + 16 + valueWidth;
+		const shareRight = valueRight + 12 + shareWidth;
+
+		const legendHeight = slices.length * 20 + (totalText ? 28 : 0);
+		const height = Math.max(radius * 2, legendHeight);
+		const cx = pad + radius;
+		const cy = top + 4 + height / 2;
+
+		const numbers = ` text-anchor="end" style="font-variant-numeric:tabular-nums"`;
+		let y = top + 4 + (height - legendHeight) / 2;
+		slices.forEach((slice, i)=> {
+			parts.push(`<rect x="${Px(legendLeft + 1)}" y="${Px(y + 5)}" width="10" height="10" rx="2" fill="${slice.color}"/>`);
+			parts.push(Ares.ChartText(legendLeft + 18, y + 14, names[i], ` fill="${muted}"`));
+			parts.push(Ares.ChartText(valueRight, y + 14, values[i], numbers));
+			if (shares) {
+				parts.push(Ares.ChartText(shareRight, y + 14, shares[i], ` fill="${muted}"${numbers}`));
+			}
+			y += 20;
+		});
+
+		if (totalText) {
+			const rule = Math.round(y + 4) + .5;
+			parts.push(`<line x1="${Px(legendLeft)}" y1="${rule}" x2="${Px(shares ? shareRight : valueRight)}" y2="${rule}" stroke="${axis}"/>`);
+			parts.push(Ares.ChartText(legendLeft + 18, y + 22, "Total", ` fill="${muted}"`));
+			parts.push(Ares.ChartText(valueRight, y + 22, totalText, ` font-weight="600"${numbers}`));
+		}
+
+		//the slices, apart by a line of the background, each with its share on it where that fits
+		const Point = (angle, distance)=> `${Px(cx + Math.cos(angle) * distance)},${Px(cy + Math.sin(angle) * distance)}`;
+		const inner = radius * .64;
+		const shapes = [], labels = [];
+		let angle = -Math.PI / 2;
+		for (const slice of slices) {
+			const sweep = slice.value / total * Math.PI * 2;
+			if (sweep <= 0) continue;
+
+			const full = sweep > Math.PI * 2 - 1e-6;
+			shapes.push(full
+				? `<circle cx="${Px(cx)}" cy="${Px(cy)}" r="${radius}" fill="${slice.color}"/>`
+				: `<path d="M${Px(cx)},${Px(cy)}L${Point(angle, radius)}A${radius},${radius} 0 ${sweep > Math.PI ? 1 : 0} 1 ${Point(angle + sweep, radius)}Z" fill="${slice.color}"/>`);
+
+			const text = Share(slice.value / total);
+			if (full || sweep * inner >= Ares.ChartWidth(text, 12, 600) + 10) {
+				const middle = angle + sweep / 2;
+				const x = full ? cx : cx + Math.cos(middle) * inner;
+				const textY = full ? cy : cy + Math.sin(middle) * inner;
+				labels.push(Ares.ChartText(x, textY + 4, text, ` fill="#fff" font-weight="600" text-anchor="middle" class="late" style="animation-delay:.7s"`));
+			}
+			angle += sweep;
+		}
+
+		//animated, a mask sweeps the slices in clockwise from the top: its ring, as wide as the pie, draws like a line
+		const half = (radius + 2) / 2;
+		parts.push(`<mask id="sweep"><path class="draw" pathLength="1" d="M${Px(cx)},${Px(cy - half)}A${half},${half} 0 1 1 ${Px(cx)},${Px(cy + half)}A${half},${half} 0 1 1 ${Px(cx)},${Px(cy - half)}" fill="none" stroke="#fff" stroke-width="${radius + 2}"/></mask>`);
+		parts.push(`<g mask="url(#sweep)" stroke="${Ares.DIAGRAM_BACKGROUND}" stroke-width="2" stroke-linejoin="round">${shapes.join("")}</g>`);
+		parts.push(...labels);
+
+		return Math.ceil(top + 4 + height + pad);
 	}
 
 	//a series' line, broken where a value is missing, with a dot where a value stands alone and a ringed dot at its end
