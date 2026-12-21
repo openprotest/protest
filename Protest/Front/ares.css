@@ -1293,13 +1293,15 @@
 	border: 1px solid #777;
 }
 
-.ares-table-block { position: relative; }
-.ares-markdown .ares-table-block { width: fit-content; max-width: 100%; margin: 0 0 .75em; }
-.ares-markdown .ares-table-block:last-child { margin-bottom: 0; }
-.ares-markdown .ares-table-block > table { margin: 0; }
-.ares-markdown .ares-table-block thead tr:first-child th:last-child { padding-right: 36px; }
+.ares-download-block { position: relative; }
+.ares-markdown .ares-download-block { width: fit-content; max-width: 100%; margin: 0 0 .75em; }
+.ares-markdown .ares-download-block:last-child { margin-bottom: 0; }
+.ares-markdown .ares-download-block > table { margin: 0; }
+.ares-markdown .ares-download-block thead tr:first-child th:last-child { padding-right: 36px; }
+.ares-markdown .ares-diagram-image { display: block; max-width: 100%; height: auto; border-radius: 6px; }
+.ares-markdown .ares-diagram-image[tabindex] { cursor: zoom-in; }
 
-.ares-table-block > .ares-table-download {
+.ares-download-block > .ares-download {
 	position: absolute;
 	top: 4px;
 	right: 4px;
@@ -1320,22 +1322,22 @@
 	transition: opacity .2s;
 }
 
-.ares-table-block:hover > .ares-table-download {
+.ares-download-block:hover > .ares-download {
 	opacity: 1;
 	pointer-events: auto;
 	transition-delay: .2s;
 }
 
-.ares-table-download:focus-visible,
-.ares-table-download[aria-expanded="true"] {
+.ares-download:focus-visible,
+.ares-download[aria-expanded="true"] {
 	opacity: 1;
 	pointer-events: auto;
 	transition-delay: 0s;
 }
 
-.ares-bubble[aria-busy="true"] .ares-table-download { display: none; }
+.ares-bubble[aria-busy="true"] .ares-download { display: none; }
 
-.ares-table-block > .ares-table-menu {
+.ares-download-block > .ares-download-menu {
 	box-sizing: border-box;
 	position: absolute;
 	z-index: 1;
@@ -1354,7 +1356,7 @@
 	box-shadow: 0 4px 8px rgba(0,0,0,.2);
 }
 
-.ares-table-menu > button {
+.ares-download-menu > button {
 	width: 100%;
 	min-width: 0;
 	height: 28px;
@@ -1368,17 +1370,17 @@
 	background-color: transparent;
 }
 
-.ares-table-menu > button:hover,
-.ares-table-menu > button:focus-visible {
+.ares-download-menu > button:hover,
+.ares-download-menu > button:focus-visible {
 	background-color: color-mix(in srgb, var(--clr-dark) 15%, transparent);
 }
 
-.ares-table-menu > button:focus {
+.ares-download-menu > button:focus {
 	animation: none;
 	outline: none;
 }
 
-.ares-table-menu > button:focus-visible {
+.ares-download-menu > button:focus-visible {
 	outline: 2px solid var(--clr-accent);
 	outline-offset: -2px;
 }
@@ -1400,7 +1402,7 @@
 	padding-right: 32px;
 }
 
-.ares-report > .ares-table-download {
+.ares-report > .ares-download {
 	opacity: 1;
 	pointer-events: auto;
 }

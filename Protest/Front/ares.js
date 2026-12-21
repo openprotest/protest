@@ -10,6 +10,14 @@ class Ares extends Window {
 		{label:"Excel", extension:"xlsx", Create:(rows, header)=> Ares.TableToXlsx(rows, header)}
 	];
 
+	static DIAGRAM_FORMATS = [
+		{label:"SVG", extension:"svg"},
+		{label:"PNG", extension:"png"}
+	];
+
+	static DIAGRAM_BACKGROUND = "#c0c0c0"; //the UI's gray, which the persona names for the model to draw on
+	static DIAGRAM_EDGE       = 2048;      //pixels on the longer side of a diagram's PNG
+
 	static REPORT_PREVIEW = 100;
 
 	static MAX_IMAGES       = 3;
@@ -1257,9 +1265,9 @@ class Ares extends Window {
 	}
 
 	//a message the user sent: its text, then its files, collapsed to their names
-	static RenderUserMessage(element, text) {
+	static RenderUserMessage(element, text, owner) {
 		const message = Ares.SplitFiles(text);
-		Ares.RenderMarkdown(element, message.text);
+		Ares.RenderMarkdown(element, message.text, owner);
 
 		for (const file of message.files) {
 			element.appendChild(Ares.CreateFileBlock(element.ownerDocument, file));
@@ -2530,7 +2538,7 @@ class Ares extends Window {
 		const response = reply.closest(".ares-response");
 		reply.classList.remove("ares-thinking"); //the reply takes its place, below the reasoning and the tools
 
-		Ares.RenderMarkdown(reply, text);
+		Ares.RenderMarkdown(reply, text, this);
 		if (thinking) {
 			Ares.SetPendingStatus(response, "Thinking...");
 		}
@@ -4365,7 +4373,7 @@ class Ares extends Window {
 		const columns = report.columns.map(String);
 		const rows = report.rows.map(row=> columns.map((_, i)=> String(row?.[i] ?? "")));
 
-		const block = Ares.CreateTableBlock(doc, format=> Ares.SaveTable(doc, String(report.title ?? ""), [columns, ...rows], 1, format));
+		const block = Ares.CreateDownloadBlock(doc, "Download report", Ares.TABLE_FORMATS, format=> Ares.SaveTable(doc, String(report.title ?? ""), [columns, ...rows], 1, format));
 		block.classList.add("ares-report");
 
 		const count = doc.createElement("div");
@@ -4512,6 +4520,11 @@ class Ares extends Window {
 		const Visit = element=> {
 			if (element.tagName === "PRE") {
 				segments.push({element, text:"See code block"});
+				return;
+			}
+
+			if (element.classList.contains("ares-diagram")) {
+				segments.push({element, text:"See diagram"});
 				return;
 			}
 
@@ -4898,7 +4911,8 @@ class Ares extends Window {
 		state.response.insertBefore(error, state.button);
 	}
 
-	static RenderMarkdown(element, text) {
+	//owner is the window whose preview zooms a diagram
+	static RenderMarkdown(element, text, owner = null) {
 		element._markdownText = text;
 		element.classList.add("ares-markdown");
 
@@ -4920,7 +4934,14 @@ class Ares extends Window {
 			}
 		});
 
-		const fragment = DOMPurify.sanitize(Ares.markdown.parse(text), {
+		//the sanitizer drops a code block's language, so it is read from the tokens: one <pre> for each code token, in order
+		const tokens = Ares.markdown.lexer(text);
+		const diagrams = [];
+		Ares.markdown.walkTokens(tokens, token=> {
+			if (token.type === "code") diagrams.push(/^svg(\s|$)/i.test(token.lang ?? "") ? token.text : null);
+		});
+
+		const fragment = DOMPurify.sanitize(Ares.markdown.parser(tokens), {
 			ALLOWED_TAGS: ["p", "br", "strong", "em", "del", "blockquote", "ul", "ol", "li", "pre", "code", "h1", "h2", "h3", "h4", "h5", "h6", "hr", "a", "table", "thead", "tbody", "tr", "th", "td", "input"],
 			ALLOWED_ATTR: ["href", "title", "start", "align", "type", "checked", "disabled"],
 			ALLOW_DATA_ATTR: false,
@@ -4949,9 +4970,119 @@ class Ares extends Window {
 			checkbox.disabled = true;
 		}
 
+		Ares.AddDiagrams(fragment, diagrams, element, owner);
 		Ares.AddCodeCopyButtons(fragment);
 		Ares.AddTableButtons(fragment);
 		element.replaceChildren(fragment);
+	}
+
+	//An SVG code block shows as the image it draws, or as code until it parses, such as while it streams. A diagram already drawn
+	//in element is kept as the reply streams on, decoded, and zoomed when it is.
+	static AddDiagrams(fragment, diagrams, element, owner) {
+		const blocks = fragment.querySelectorAll("pre");
+		if (blocks.length !== diagrams.length) return;
+
+		const drawn = new Map(Array.from(element.querySelectorAll(".ares-diagram"), block=> [block._source, block]));
+		diagrams.forEach((source, i)=> {
+			if (source === null) return;
+
+			const block = drawn.get(source) ?? Ares.CreateDiagram(fragment.ownerDocument, source, owner);
+			drawn.delete(source);
+			if (block) blocks[i].replaceWith(block);
+		});
+	}
+
+	static CreateDiagram(doc, source, owner) {
+		const diagram = Ares.ParseDiagram(source);
+		if (!diagram) return null;
+
+		const block = Ares.CreateDownloadBlock(doc, "Download diagram", Ares.DIAGRAM_FORMATS, format=> Ares.DownloadDiagram(block, format));
+		block.classList.add("ares-diagram");
+		block._source = source;
+
+		const image = doc.createElement("img");
+		image.className = "ares-diagram-image";
+		image.alt = diagram.title || "Diagram";
+		image.width = Math.round(diagram.width);
+		image.height = Math.round(diagram.height);
+		image.src = Ares.DiagramUrl(diagram.root);
+		if (owner) {
+			image.tabIndex = 0;
+			owner.AttachImagePreview(image);
+		}
+
+		block.prepend(image);
+		return block;
+	}
+
+	//An SVG ready to show as an image: on the diagram background, with a viewBox, at its width in the viewBox's shape. Null when it does
+	//not parse. An SVG in an <img> runs no scripts and loads nothing, so it needs no sanitizing.
+	static ParseDiagram(source) {
+		const SVG = "http://www.w3.org/2000/svg";
+		if (!/<svg\b[^>]*\sxmlns\s*=/.test(source)) {
+			source = source.replace(/<svg\b/, `<svg xmlns="${SVG}"`); //or it draws nothing
+		}
+
+		const svg = new DOMParser().parseFromString(source, "image/svg+xml");
+		const root = svg.documentElement;
+		if (root.namespaceURI !== SVG || root.localName !== "svg" || svg.querySelector("parsererror")) return null;
+
+		const Length = name=> {
+			const value = root.getAttribute(name)?.trim().replace(/px$/, "") ?? "";
+			return /^\d+(\.\d+)?$/.test(value) ? Number(value) : 0;
+		};
+
+		let box = root.getAttribute("viewBox")?.trim().split(/[\s,]+/).map(Number) ?? [];
+		if (box.length !== 4 || !box.every(Number.isFinite) || box[2] <= 0 || box[3] <= 0) {
+			box = [0, 0, Length("width") || 300, Length("height") || 150];
+			root.setAttribute("viewBox", box.join(" "));
+		}
+
+		const width = Length("width") || box[2];
+		const height = width * box[3] / box[2];
+		root.setAttribute("width", width);
+		root.setAttribute("height", height);
+
+		const background = svg.createElementNS(SVG, "rect");
+		background.setAttribute("x", box[0]);
+		background.setAttribute("y", box[1]);
+		background.setAttribute("width", box[2]);
+		background.setAttribute("height", box[3]);
+		background.setAttribute("style", `fill:${Ares.DIAGRAM_BACKGROUND};stroke:none`); //over the SVG's own styles for rect
+		root.prepend(background);
+
+		const title = Array.from(root.children).find(child=> child.localName === "title")?.textContent.trim() ?? "";
+		return {root, width, height, title};
+	}
+
+	static DiagramUrl(root) {
+		return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(new XMLSerializer().serializeToString(root))}`;
+	}
+
+	static async DownloadDiagram(block, format) {
+		const doc = block.ownerDocument;
+		const diagram = Ares.ParseDiagram(block._source);
+		const name = Ares.FileName(diagram.title, "diagram", format.extension);
+
+		if (format.extension === "svg") {
+			Ares.SaveBlob(doc, new Blob([new XMLSerializer().serializeToString(diagram.root)], {type:"image/svg+xml"}), name);
+			return;
+		}
+
+		const scale = Ares.DIAGRAM_EDGE / Math.max(diagram.width, diagram.height);
+		const canvas = doc.createElement("canvas");
+		canvas.width = Math.round(diagram.width * scale);
+		canvas.height = Math.round(diagram.height * scale);
+		diagram.root.setAttribute("width", canvas.width);
+		diagram.root.setAttribute("height", canvas.height);
+
+		const image = doc.createElement("img");
+		image.src = Ares.DiagramUrl(diagram.root);
+		await image.decode();
+		canvas.getContext("2d").drawImage(image, 0, 0, canvas.width, canvas.height);
+
+		const blob = await new Promise(resolve=> canvas.toBlob(resolve, "image/png"));
+		if (blob) Ares.SaveBlob(doc, blob, name);
 	}
 
 	static AddCodeCopyButtons(fragment) {
@@ -5010,48 +5141,48 @@ class Ares extends Window {
 
 	static AddTableButtons(fragment) {
 		for (const table of fragment.querySelectorAll("table")) {
-			const wrapper = Ares.CreateTableBlock(fragment.ownerDocument, format=> Ares.DownloadTable(wrapper, format));
+			const wrapper = Ares.CreateDownloadBlock(fragment.ownerDocument, "Download table", Ares.TABLE_FORMATS, format=> Ares.DownloadTable(wrapper, format));
 			table.replaceWith(wrapper);
 			wrapper.prepend(table);
 		}
 	}
 
-	//a block with a download button, whose menu calls save with the format picked
-	static CreateTableBlock(doc, save) {
+	//a block with a download button, whose menu lists the formats and calls save with the one picked
+	static CreateDownloadBlock(doc, label, formats, save) {
 		const wrapper = doc.createElement("div");
-		wrapper.className = "ares-table-block";
+		wrapper.className = "ares-download-block";
 		wrapper.addEventListener("focusout", event=> {
 			if (!wrapper.contains(event.relatedTarget)) {
-				Ares.SetTableMenuOpen(wrapper, false);
+				Ares.SetDownloadMenuOpen(wrapper, false);
 			}
 		});
 
 		const button = doc.createElement("button");
 		button.type = "button";
-		button.className = "ares-table-download";
+		button.className = "ares-download";
 		button.title = "Download";
-		button.setAttribute("aria-label", "Download table");
+		button.setAttribute("aria-label", label);
 		button.setAttribute("aria-haspopup", "menu");
 		button.setAttribute("aria-expanded", "false");
-		button.onclick = ()=> Ares.SetTableMenuOpen(wrapper, !wrapper.querySelector(":scope > .ares-table-menu"), save);
+		button.onclick = ()=> Ares.SetDownloadMenuOpen(wrapper, !wrapper.querySelector(":scope > .ares-download-menu"), formats, save);
 
 		wrapper.appendChild(button);
 		return wrapper;
 	}
 
-	static SetTableMenuOpen(wrapper, open, save) {
-		const button = wrapper.querySelector(":scope > .ares-table-download");
-		wrapper.querySelector(":scope > .ares-table-menu")?.remove();
+	static SetDownloadMenuOpen(wrapper, open, formats, save) {
+		const button = wrapper.querySelector(":scope > .ares-download");
+		wrapper.querySelector(":scope > .ares-download-menu")?.remove();
 		button.setAttribute("aria-expanded", String(open));
 		if (!open) return;
 
 		const doc = wrapper.ownerDocument;
 		const menu = doc.createElement("div");
-		menu.className = "ares-table-menu";
+		menu.className = "ares-download-menu";
 		menu.setAttribute("role", "menu");
 		menu.setAttribute("aria-label", "Download as");
 
-		for (const format of Ares.TABLE_FORMATS) {
+		for (const format of formats) {
 			const item = doc.createElement("button");
 			item.type = "button";
 			item.tabIndex = -1;
@@ -5059,7 +5190,7 @@ class Ares extends Window {
 			item.textContent = format.label;
 			item.onclick = ()=> {
 				button.focus({preventScroll:true});
-				Ares.SetTableMenuOpen(wrapper, false);
+				Ares.SetDownloadMenuOpen(wrapper, false);
 				save(format);
 			};
 			menu.appendChild(item);
@@ -5072,7 +5203,7 @@ class Ares extends Window {
 			switch (event.key) {
 			case "Escape":
 				button.focus({preventScroll:true});
-				Ares.SetTableMenuOpen(wrapper, false);
+				Ares.SetDownloadMenuOpen(wrapper, false);
 				break;
 
 			case "ArrowDown":
@@ -5110,7 +5241,7 @@ class Ares extends Window {
 
 		//named after the heading above it
 		let title = "";
-		for (let node = wrapper.previousElementSibling; node && !node.classList.contains("ares-table-block"); node = node.previousElementSibling) {
+		for (let node = wrapper.previousElementSibling; node && !node.classList.contains("ares-download-block"); node = node.previousElementSibling) {
 			if (/^H[1-6]$/.test(node.tagName)) {
 				title = node.textContent;
 				break;
@@ -5121,9 +5252,13 @@ class Ares extends Window {
 	}
 
 	static SaveTable(doc, title, rows, header, format) {
-		const name = title.replace(/[<>:"\/\\|?*\u0000-\u001F]+/g, " ").replace(/\s+/g, " ").trim().slice(0, 64).replace(/[. ]+$/, "") || "table";
+		Ares.SaveBlob(doc, format.Create(rows, header), Ares.FileName(title, "table", format.extension));
+	}
+
+	static FileName(title, fallback, extension) {
+		const name = title.replace(/[<>:"\/\\|?*\u0000-\u001F]+/g, " ").replace(/\s+/g, " ").trim().slice(0, 64).replace(/[. ]+$/, "") || fallback;
 		const stamp = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
-		Ares.SaveBlob(doc, format.Create(rows, header), `${name}_${stamp}.${format.extension}`);
+		return `${name}_${stamp}.${extension}`;
 	}
 
 	//only a number that reads back the same, so 007, 1.10 and long serial numbers stay text
@@ -5590,8 +5725,8 @@ class Ares extends Window {
 		if (text.length === 0) return;
 
 		const bubble = this.CreateBubble(direction, sender, alias, color, time);
-		if (direction === "out") Ares.RenderUserMessage(bubble, text);
-		else Ares.RenderMarkdown(bubble, text);
+		if (direction === "out") Ares.RenderUserMessage(bubble, text, this);
+		else Ares.RenderMarkdown(bubble, text, this);
 
 		if (direction === "in") {
 			const response = bubble.closest(".ares-response");
