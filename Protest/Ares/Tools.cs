@@ -323,6 +323,23 @@ internal static partial class Core {
         ),
 
         new Tool(
+            Name        : "ip_discovery",
+            Group       : "network_other",
+            Path        : "/ws/ipdiscovery",
+            Description : "Find the hosts on the subnet of one of the Pro-test server's network adapters, as its IP discovery window does: it pings every address of the subnet, listens for mDNS and SSDP, then reads each host's name and checks its SSH, Telnet, DNS, HTTP, HTTPS, SMB, RDP and print ports, twice: several seconds, longer on a large subnet. Only hosts on the server's own subnets are found, and a host that does not answer is not. Without an adapter, it lists the adapters, each with how many addresses a scan pings, and scans nothing. Returns the hosts by address, each with the name, MAC address and vendor, IPv6 address and services found, and with access to the devices database, the device that has its IP address, or else its MAC address (match).",
+            Parameters  : new {
+                type = "object",
+                properties = new {
+                    adapter = new { type = "string", description = "The adapter to scan: its name, or an IPv4 address or subnet on it, such as 192.168.1.0/24. Empty lists the adapters." }
+                }
+            },
+            Defaults    : new Dictionary<string, string>(),
+            Handler     : IpDiscoveryHosts,
+            Asks        : DiscoveryScans,
+            Brief       : "finds the hosts on a subnet of the Pro-test server"
+        ),
+
+        new Tool(
             Name        : "mac_lookup",
             Group       : "network_other",
             Path        : "/tools/maclookup",

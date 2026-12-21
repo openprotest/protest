@@ -50,8 +50,11 @@ internal static class IpDiscovery {
         hostSerializerOptions.Converters.Add(new HostJsonConverter());
     }
 
-    public static byte[] ListNics() {
-        List<string[]> filtered = new List<string[]>();
+    //A network adapter a discovery can run on: one with an IPv4 address that is not loopback, which is the last one it has.
+    internal sealed record Adapter(NetworkInterface Nic, IPAddress Ip, IPAddress Mask, int Cidr);
+
+    internal static Adapter[] ListAdapters() {
+        List<Adapter> adapters = new List<Adapter>();
 
         NetworkInterface[] nics = NetworkInterface.GetAllNetworkInterfaces();
         foreach (NetworkInterface nic in nics) {
@@ -74,14 +77,18 @@ internal static class IpDiscovery {
                 continue;
             }
 
-            filtered.Add( new string[] { nic.Id, nic.Name, IpTools.SubnetMaskToCidr(subnetMask).ToString(), localIpV4.ToString()});
+            adapters.Add(new Adapter(nic, localIpV4, subnetMask, IpTools.SubnetMaskToCidr(subnetMask)));
         }
 
-        return JsonSerializer.SerializeToUtf8Bytes(filtered.Select(o => new {
-            id   = o[0],
-            name = o[1],
-            cidr = o[2],
-            ip   = o[3],
+        return adapters.ToArray();
+    }
+
+    public static byte[] ListNics() {
+        return JsonSerializer.SerializeToUtf8Bytes(ListAdapters().Select(o => new {
+            id   = o.Nic.Id,
+            name = o.Nic.Name,
+            cidr = o.Cidr.ToString(),
+            ip   = o.Ip.ToString(),
         }));
     }
 
@@ -126,6 +133,21 @@ internal static class IpDiscovery {
             return;
         }
 
+        await DiscoverAsync(nic, message => WebSocketHelper.WsWriteText(ws, message));
+
+        if (ws.State == WebSocketState.Open) {
+            try {
+                await ws.CloseAsync(WebSocketCloseStatus.NormalClosure, null, CancellationToken.None);
+            }
+            catch (Exception ex) {
+                Logger.Debug(ex);
+            }
+        }
+    }
+
+    //Discovers the hosts on a network adapter's subnets, in two passes, as some answer only the second time. Report gets each host as a JSON
+    //message as soon as one step finds it, then what later steps learn of it, such as its name or its services, keyed by its ip.
+    internal static async Task DiscoverAsync(NetworkInterface nic, Func<byte[], Task> report) {
         ConcurrentDictionary<string, HostEntry> dic = new ConcurrentDictionary<string, HostEntry>();
 
         for (int i = 0; i < 2; i++) {
@@ -133,16 +155,16 @@ internal static class IpDiscovery {
 
             try {
                 Task[] phase1Tasks = new Task[] {
-                    DiscoverAdapter(dic, nic, ws),
-                    DiscoverMdns(dic, nic, ws, tokenSource.Token),
-                    DiscoverSsdp(dic, nic, ws, tokenSource.Token),
-                    DiscoverIcmp(dic, nic, ws, tokenSource.Token)
+                    DiscoverAdapter(dic, nic, report),
+                    DiscoverMdns(dic, nic, report, tokenSource.Token),
+                    DiscoverSsdp(dic, nic, report, tokenSource.Token),
+                    DiscoverIcmp(dic, nic, report, tokenSource.Token)
                 };
                 await Task.WhenAll(phase1Tasks);
 
                 Task[] phase2Tasks = new Task[] {
-                    DiscoverHostnameAsync(dic, nic, ws, tokenSource.Token),
-                    DiscoverServicesAsync(dic, nic, ws, tokenSource.Token)
+                    DiscoverHostnameAsync(dic, nic, report, tokenSource.Token),
+                    DiscoverServicesAsync(dic, nic, report, tokenSource.Token)
                 };
                 await Task.WhenAll(phase2Tasks);
             }
@@ -154,19 +176,60 @@ internal static class IpDiscovery {
             }
         }
 
-        if (ws.State == WebSocketState.Open) {
-            try {
-                await ws.CloseAsync(WebSocketCloseStatus.NormalClosure, null, CancellationToken.None);
-            }
-            catch (Exception ex) {
-                Logger.Debug(ex);
-            }
-        }
-
         dic.Clear();
     }
 
-    private static async Task DiscoverAdapter(ConcurrentDictionary<string, HostEntry> dic, NetworkInterface nic, WebSocket ws) {
+    //The hosts a discovery finds, each merged from its messages as the IP discovery window merges them, see MergeHost.
+    //A message that comes after the discovery ends, from an mDNS answer still parsing, is left out.
+    internal static HostEntry[] DiscoverHosts(NetworkInterface nic) {
+        Dictionary<string, HostEntry> hosts = new Dictionary<string, HostEntry>();
+        Lock mutex = new Lock();
+        bool done = false;
+
+        DiscoverAsync(nic, message => {
+            lock (mutex) {
+                if (!done) {
+                    MergeHost(hosts, message);
+                }
+            }
+            return Task.CompletedTask;
+        }).GetAwaiter().GetResult();
+
+        lock (mutex) {
+            done = true;
+            return hosts.Values.ToArray();
+        }
+    }
+
+    //Adds a discovery's message to the host of its ip: a field keeps the first value it gets, and services add up, comma-separated.
+    internal static void MergeHost(Dictionary<string, HostEntry> hosts, byte[] message) {
+        try {
+            using JsonDocument json = JsonDocument.Parse(message);
+            JsonElement root = json.RootElement;
+            if (root.ValueKind != JsonValueKind.Object) return;
+            string Field(string name) => root.TryGetProperty(name, out JsonElement value) && value.ValueKind == JsonValueKind.String ? value.GetString() : null;
+
+            string ip = Field("ip");
+            if (String.IsNullOrEmpty(ip)) return;
+
+            HostEntry host = hosts.GetValueOrDefault(ip);
+            host.ip           = ip;
+            host.name         = String.IsNullOrEmpty(host.name)         ? Field("name")         : host.name;
+            host.ipv6         = String.IsNullOrEmpty(host.ipv6)         ? Field("ipv6")         : host.ipv6;
+            host.mac          = String.IsNullOrEmpty(host.mac)          ? Field("mac")          : host.mac;
+            host.manufacturer = String.IsNullOrEmpty(host.manufacturer) ? Field("manufacturer") : host.manufacturer;
+
+            IEnumerable<string> Split(string services) => (services ?? String.Empty).Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+            host.services = String.Join(',', Split(host.services).Concat(Split(Field("services"))).Distinct());
+
+            hosts[ip] = host;
+        }
+        catch (JsonException ex) {
+            Logger.Debug(ex);
+        }
+    }
+
+    private static async Task DiscoverAdapter(ConcurrentDictionary<string, HostEntry> dic, NetworkInterface nic, Func<byte[], Task> report) {
         UnicastIPAddressInformationCollection unicast = nic.GetIPProperties().UnicastAddresses;
         GatewayIPAddressInformationCollection gateway = nic.GetIPProperties().GatewayAddresses;
 
@@ -200,7 +263,7 @@ internal static class IpDiscovery {
 
             dic.AddOrUpdate(ipv4String, host, (key, value) => value);
 
-            await WebSocketHelper.WsWriteText(ws, JsonSerializer.SerializeToUtf8Bytes<HostEntry>(host, hostSerializerOptions));
+            await report(JsonSerializer.SerializeToUtf8Bytes<HostEntry>(host, hostSerializerOptions));
         }
 
         IPAddress gwIpV4 = null, gwIpV6 = null;
@@ -231,11 +294,11 @@ internal static class IpDiscovery {
 
             dic.AddOrUpdate(ipv4String, gwHost, (key, value) => value);
 
-            await WebSocketHelper.WsWriteText(ws, JsonSerializer.SerializeToUtf8Bytes<HostEntry>(gwHost, hostSerializerOptions));
+            await report(JsonSerializer.SerializeToUtf8Bytes<HostEntry>(gwHost, hostSerializerOptions));
         }
     }
 
-    private static async Task DiscoverIcmp(ConcurrentDictionary<string, HostEntry> dic, NetworkInterface nic, WebSocket ws, CancellationToken token) {
+    private static async Task DiscoverIcmp(ConcurrentDictionary<string, HostEntry> dic, NetworkInterface nic, Func<byte[], Task> report, CancellationToken token) {
         List<IPAddress> hosts = new List<IPAddress>();
 
         UnicastIPAddressInformationCollection addresses = nic.GetIPProperties().UnicastAddresses;
@@ -295,11 +358,11 @@ internal static class IpDiscovery {
 
             dic.AddOrUpdate(ipString, gwHost, (key, value) => value);
 
-            await WebSocketHelper.WsWriteText(ws, JsonSerializer.SerializeToUtf8Bytes<HostEntry>(gwHost, hostSerializerOptions));
+            await report(JsonSerializer.SerializeToUtf8Bytes<HostEntry>(gwHost, hostSerializerOptions));
         }
     }
 
-    private static async Task DiscoverMdns(ConcurrentDictionary<string, HostEntry> dic, NetworkInterface nic, WebSocket ws, CancellationToken token) {
+    private static async Task DiscoverMdns(ConcurrentDictionary<string, HostEntry> dic, NetworkInterface nic, Func<byte[], Task> report, CancellationToken token) {
         const int timeout = 1000;
         const Protocols.Dns.RecordType type = Protocols.Dns.RecordType.ANY;
 
@@ -321,7 +384,7 @@ internal static class IpDiscovery {
                 DateTime endTime = DateTime.Now.AddMilliseconds(timeout);
                 while (DateTime.Now <= endTime) {
                     if (token.IsCancellationRequested) break;
-                    ParseMdnsResponse(dic, ws, type, socket);
+                    ParseMdnsResponse(dic, report, type, socket);
                 }
             }
             catch (Exception ex) {
@@ -330,7 +393,7 @@ internal static class IpDiscovery {
         }
     }
 
-    private static async Task DiscoverSsdp(ConcurrentDictionary<string, HostEntry> dic, NetworkInterface nic, WebSocket ws, CancellationToken token) {
+    private static async Task DiscoverSsdp(ConcurrentDictionary<string, HostEntry> dic, NetworkInterface nic, Func<byte[], Task> report, CancellationToken token) {
         const int timeout = 1000;
 
         Ssdp.SsdpDevice[] devices = Ssdp.Discover(nic, timeout, token);
@@ -362,7 +425,7 @@ internal static class IpDiscovery {
 
 
             for (int j = 0; j < devices[i].ipv4Address.Length; j++) {
-                await WebSocketHelper.WsWriteText(ws, JsonSerializer.SerializeToUtf8Bytes(new {
+                await report(JsonSerializer.SerializeToUtf8Bytes(new {
                     name         = devices[i].hostname,
                     ip           = devices[i].ipv4Address[j],
                     ipv6         = ipv6,
@@ -375,7 +438,7 @@ internal static class IpDiscovery {
         }
     }
 
-    private static async Task DiscoverHostnameAsync(ConcurrentDictionary<string, HostEntry> dic, NetworkInterface nic, WebSocket ws, CancellationToken token) {
+    private static async Task DiscoverHostnameAsync(ConcurrentDictionary<string, HostEntry> dic, NetworkInterface nic, Func<byte[], Task> report, CancellationToken token) {
         List<Task> tasks = new List<Task>();
 
         foreach (KeyValuePair<string, HostEntry> pair in dic) {
@@ -397,7 +460,7 @@ internal static class IpDiscovery {
                 string name = NetBios.GetBiosName(pair.Key, 200);
 
                 if (name is not null) {
-                    await WebSocketHelper.WsWriteText(ws, JsonSerializer.SerializeToUtf8Bytes(new {
+                    await report(JsonSerializer.SerializeToUtf8Bytes(new {
                         ip = pair.Key,
                         name = name,
                     }));
@@ -417,14 +480,14 @@ internal static class IpDiscovery {
                         Mdns.Answer[] filtered = answer.Where(o=> o.type == Protocols.Dns.RecordType.AAAA).ToArray();
 
                         if (filtered.Length > 0 && !String.IsNullOrEmpty(filtered[0].answerString)) {
-                            await WebSocketHelper.WsWriteText(ws, JsonSerializer.SerializeToUtf8Bytes(new {
+                            await report(JsonSerializer.SerializeToUtf8Bytes(new {
                                 ip   = pair.Key,
                                 ipv6 = filtered[0].answerString,
                                 name = name,
                             }));
                         }
                         else {
-                            await WebSocketHelper.WsWriteText(ws, JsonSerializer.SerializeToUtf8Bytes(new {
+                            await report(JsonSerializer.SerializeToUtf8Bytes(new {
                                 ip   = pair.Key,
                                 name = name,
                             }));
@@ -442,7 +505,7 @@ internal static class IpDiscovery {
         }
     }
 
-    private static async Task DiscoverServicesAsync(ConcurrentDictionary<string, HostEntry> dic, NetworkInterface nic, WebSocket ws, CancellationToken token) {
+    private static async Task DiscoverServicesAsync(ConcurrentDictionary<string, HostEntry> dic, NetworkInterface nic, Func<byte[], Task> report, CancellationToken token) {
         short[] ports = { 22, 23, 53, 80, 443, 445, 3389, 9100 };
         Task[] tasks = dic
         .Where(o => o.Value.services is null || o.Value.services.Length == 0)
@@ -473,7 +536,7 @@ internal static class IpDiscovery {
                     }
                 }
 
-                await WebSocketHelper.WsWriteText(ws, JsonSerializer.SerializeToUtf8Bytes(new {
+                await report(JsonSerializer.SerializeToUtf8Bytes(new {
                     ip = pair.Key,
                     services = services.ToString()
                 }));
@@ -507,7 +570,7 @@ internal static class IpDiscovery {
         }
     }
 
-    private static void ParseMdnsResponse(ConcurrentDictionary<string, HostEntry> dic, WebSocket ws, Protocols.Dns.RecordType type, Socket socket) {
+    private static void ParseMdnsResponse(ConcurrentDictionary<string, HostEntry> dic, Func<byte[], Task> report, Protocols.Dns.RecordType type, Socket socket) {
         byte[] reply = new byte[1024];
 
         try {
@@ -604,7 +667,7 @@ internal static class IpDiscovery {
 
                 dic.AddOrUpdate(ipString, host, (key, value) => value);
 
-                await WebSocketHelper.WsWriteText(ws, JsonSerializer.SerializeToUtf8Bytes<HostEntry>(host, hostSerializerOptions));
+                await report(JsonSerializer.SerializeToUtf8Bytes<HostEntry>(host, hostSerializerOptions));
 
             });
 

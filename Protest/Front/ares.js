@@ -3412,6 +3412,13 @@ class Ares extends Window {
 			target : args=> `${Ares.ToolHosts(args).filter(Boolean).join(", ")} \u00b7 ${Ares.PortRange(args)}`,
 			render : (doc, body, args, result)=> Ares.RenderPortScanResult(doc, body, args, result)
 		},
+		ip_discovery : {
+			label  : "IP discovery",
+			wide   : true,
+			icon   : "mono/ipdiscovery.svg",
+			target : (args, result)=> result?.adapter ?? (args.adapter || "Network adapters"),
+			render : (doc, body, args, result)=> Ares.RenderDiscoveryResult(doc, body, result)
+		},
 		mac_lookup : {
 			label  : "MAC lookup",
 			icon   : "mono/maclookup.svg",
@@ -3703,6 +3710,31 @@ class Ares extends Window {
 		return note;
 	}
 
+	//a table that scrolls inside the card, with its header in view
+	static CreateToolTable(doc, columns, rows) {
+		const scroll = doc.createElement("div");
+		scroll.className = "ares-tool-table";
+
+		const table = doc.createElement("table");
+		const header = table.createTHead().insertRow();
+		for (const column of columns) {
+			const cell = doc.createElement("th");
+			cell.textContent = column;
+			header.appendChild(cell);
+		}
+
+		const body = table.createTBody();
+		for (const row of rows) {
+			const line = body.insertRow();
+			for (const value of row) {
+				line.insertCell().textContent = value;
+			}
+		}
+
+		scroll.appendChild(table);
+		return scroll;
+	}
+
 	static RenderHostRows(doc, body, hosts, result, Status) {
 		if (!Array.isArray(result)) return;
 
@@ -3739,6 +3771,45 @@ class Ares extends Window {
 		const from = String(args.from ?? 1);
 		const to = String(args.to ?? 1023);
 		return from === to ? from : `${from}\u2013${to}`;
+	}
+
+	//without an adapter, the adapters. With one, the hosts it found, and which device of the database each one is, when that was compared
+	static RenderDiscoveryResult(doc, body, result) {
+		if (Array.isArray(result?.adapters) && !Array.isArray(result.hosts)) {
+			for (const adapter of result.adapters) {
+				const count = typeof adapter.addresses === "number" ? `${adapter.addresses.toLocaleString()} addresses` : null;
+				body.appendChild(Ares.CreateToolRow(doc, null, String(adapter.name ?? ""), String(adapter.address ?? ""), count));
+			}
+			if (!result.adapters.length) {
+				body.appendChild(Ares.CreateToolNote(doc, "No network adapter with an IPv4 address"));
+			}
+			return;
+		}
+
+		if (!Array.isArray(result?.hosts)) return;
+
+		const hosts = result.hosts;
+		const compared = !result.devices;
+		const known = hosts.filter(host=> host.device).length;
+
+		if (hosts.length) {
+			const columns = ["Address", "Name", "MAC address", "Manufacturer", "Services"];
+			if (compared) columns.push("Device");
+
+			body.appendChild(Ares.CreateToolTable(doc, columns, hosts.map(host=> {
+				const row = [host.ip, host.name, host.mac, host.manufacturer, Array.isArray(host.services) ? host.services.join(", ") : host.services].map(value=> String(value ?? ""));
+				//a device found by its MAC address has another IP address in the database
+				if (compared) row.push(host.device ? `${host.device}${host.match === "mac" ? " (by MAC)" : ""}` : "");
+				return row;
+			})));
+		}
+
+		const total = typeof result.total === "number" ? result.total : hosts.length;
+		const unknown = (hosts.length - known).toLocaleString();
+		const summary = !total ? "No hosts found"
+			: hosts.length < total ? [`${hosts.length.toLocaleString()} of ${total.toLocaleString()} hosts shown`, compared ? `${unknown} of them not in the devices database` : null].filter(Boolean).join(", ")
+			: [`${total.toLocaleString()} ${total === 1 ? "host" : "hosts"}`, compared ? `${unknown} not in the devices database` : null].filter(Boolean).join(", ");
+		body.appendChild(Ares.CreateToolNote(doc, summary));
 	}
 
 	static RenderPortScanResult(doc, body, args, result) {
@@ -4456,27 +4527,7 @@ class Ares extends Window {
 		const shown = rows.length > Ares.REPORT_PREVIEW ? `, the first ${Ares.REPORT_PREVIEW} shown` : "";
 		count.textContent = rows.length.toLocaleString() + of + shown;
 
-		const scroll = doc.createElement("div");
-		scroll.className = "ares-tool-table";
-
-		const table = doc.createElement("table");
-		const header = table.createTHead().insertRow();
-		for (const column of columns) {
-			const cell = doc.createElement("th");
-			cell.textContent = column;
-			header.appendChild(cell);
-		}
-
-		const entries = table.createTBody();
-		for (const row of rows.slice(0, Ares.REPORT_PREVIEW)) {
-			const line = entries.insertRow();
-			for (const value of row) {
-				line.insertCell().textContent = value;
-			}
-		}
-
-		scroll.appendChild(table);
-		block.prepend(count, scroll);
+		block.prepend(count, Ares.CreateToolTable(doc, columns, rows.slice(0, Ares.REPORT_PREVIEW)));
 		body.appendChild(block);
 	}
 
@@ -4492,27 +4543,8 @@ class Ares extends Window {
 			}
 		}
 		else if (columns.length) {
-			const scroll = doc.createElement("div");
-			scroll.className = "ares-tool-table";
-
-			const table = doc.createElement("table");
-			const header = table.createTHead().insertRow();
-			for (const column of columns) {
-				const cell = doc.createElement("th");
-				cell.textContent = column.name;
-				header.appendChild(cell);
-			}
-
-			const rows = table.createTBody();
-			for (const row of result.rows) {
-				const line = rows.insertRow();
-				for (const column of columns) {
-					line.insertCell().textContent = HasValue(row?.[column.i]) ? String(row[column.i]) : "";
-				}
-			}
-
-			scroll.appendChild(table);
-			body.appendChild(scroll);
+			body.appendChild(Ares.CreateToolTable(doc, columns.map(column=> column.name),
+				result.rows.map(row=> columns.map(column=> HasValue(row?.[column.i]) ? String(row[column.i]) : ""))));
 		}
 
 		if (!result.rows.length) {
