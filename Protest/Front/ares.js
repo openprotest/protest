@@ -24,8 +24,7 @@ class Ares extends Window {
 		plot     : 220, //pixels of a line or column chart's plot height
 		pad      : 16,
 		font     : "system-ui, sans-serif", //a system font: an SVG image loads no web fonts, and the text is measured in this one
-		//in this order: each clears 3:1 on the diagram background, and neighbors stay apart for color-blind readers
-		colors   : ["#0368c9", "#b24702", "#017755", "#d20223", "#6e42f7", "#8e6001", "#cb0477", "#027b14"],
+		colors   : ["#0A9BD0", "#C74200", "#539619", "#C78500", "#6e42f7", "#C11F22", "#017777", "#cb0477"],
 		other    : "#444444", //a pie's smallest parts past the palette: it stays apart from the seventh color and the first, which it touches
 		ink      : "#202020",
 		muted    : "#4a4a4a",
@@ -318,7 +317,9 @@ class Ares extends Window {
 			accept : [Window.DRAG_FILES, "text/plain"],
 			text   : "Drop files here to attach...",
 			onEnter: format=> {
-				if (format !== Window.DRAG_FILES) drop.overlay.textContent = "Drop text here to add it to the message...";
+				if (format !== Window.DRAG_FILES) {
+					drop.overlay.textContent = "Drop text here to add it to the message...";
+				}
 			},
 			onDrop : (format, data, event)=> this.Input_ondrop(event)
 		});
