@@ -18,6 +18,40 @@ class Ares extends Window {
 	static DIAGRAM_BACKGROUND = "#c0c0c0"; //the UI's gray, which the persona names for the model to draw on
 	static DIAGRAM_EDGE       = 2048;      //pixels on the longer side of a diagram's PNG
 
+	static CHART_TYPES = ["line", "column", "bar"];
+	static CHART = {
+		width    : 640,
+		plot     : 220, //pixels of a line or column chart's plot height
+		pad      : 16,
+		font     : "system-ui, sans-serif", //a system font: an SVG image loads no web fonts, and the text is measured in this one
+		//in this order: each clears 3:1 on the diagram background, and neighbors stay apart for color-blind readers
+		colors   : ["#0368c9", "#b24702", "#017755", "#d20223", "#6e42f7", "#8e6001", "#cb0477", "#027b14"],
+		ink      : "#202020",
+		muted    : "#4a4a4a",
+		grid     : "#b0b0b0",
+		axis     : "#8c8c8c",
+		maxPoints: 2000, //of a line chart
+		maxBars  : 120   //of a bar or column chart, in all its series
+	};
+
+	//An animated chart draws its lines from the left and grows its bars from the baseline, then shows its values. Paused, it waits at
+	//its first frame, until it comes into view.
+	static CHART_MOTION =
+		".draw{stroke-dasharray:1 2;animation:draw .8s ease-out both}" +
+		".grow{transform-box:fill-box;animation:grow-y .5s cubic-bezier(.3,.7,.4,1) both}" +
+		".right,.left{animation-name:grow-x}" +
+		".up{transform-origin:50% 100%}.down{transform-origin:50% 0}.right{transform-origin:0 50%}.left{transform-origin:100% 50%}" +
+		".late{animation:fade .3s ease-out both}" +
+		"@keyframes draw{from{stroke-dashoffset:1.05}to{stroke-dashoffset:0}}" +
+		"@keyframes grow-y{from{transform:scaleY(0)}}" +
+		"@keyframes grow-x{from{transform:scaleX(0)}}" +
+		"@keyframes fade{from{opacity:0}}" +
+		"@media (prefers-reduced-motion:reduce){*{animation:none!important}}";
+	static CHART_PAUSED = "*{animation-play-state:paused!important}";
+
+	static chartContext = null; //measures a chart's text
+	static chartPlays   = 0;    //makes each animated chart's image its own, so it plays from its start
+
 	static REPORT_PREVIEW = 100;
 
 	static MAX_IMAGES       = 3;
@@ -114,7 +148,47 @@ class Ares extends Window {
 		this.layoutObserver?.disconnect();
 		clearInterval(this.attachmentsTimer);
 		clearTimeout(this.historySearchTimer);
+		this.chartObserver?.observer.disconnect();
 		super.Close();
+	}
+
+	PopOut() { //overrides
+		const button = super.PopOut();
+		this.ObserveCharts(); //in the document the window moved to
+		return button;
+	}
+
+	AfterResize() { //overrides
+		super.AfterResize();
+		this.ObserveCharts(); //popping back in resizes
+	}
+
+	//An animated chart plays the first time a quarter of it, or 160 pixels of it, shows. The observer is of the document the window
+	//is in, as it moves when the window pops out or back in, and root is where charts were added.
+	ObserveCharts(root = this.content) {
+		const view = this.content?.ownerDocument.defaultView;
+		if (!view) return;
+
+		if (this.chartObserver?.view !== view) {
+			this.chartObserver?.observer.disconnect();
+			const observer = new view.IntersectionObserver(entries=> {
+				for (const entry of entries) {
+					if (entry.intersectionRatio < .25 && entry.intersectionRect.height < 160) continue;
+
+					observer.unobserve(entry.target);
+					entry.target.classList.remove("ares-chart-pending");
+					entry.target.src = entry.target._play;
+					delete entry.target._play;
+				}
+			}, {threshold:[0, .05, .1, .15, .2, .25]});
+
+			this.chartObserver = {view, observer};
+			root = this.content;
+		}
+
+		for (const image of root.querySelectorAll("img.ares-chart-pending")) {
+			this.chartObserver.observer.observe(image);
+		}
 	}
 
 	UpdateAuthorization() { //overrides
@@ -4524,7 +4598,7 @@ class Ares extends Window {
 			}
 
 			if (element.classList.contains("ares-diagram")) {
-				segments.push({element, text:"See diagram"});
+				segments.push({element, text:element.classList.contains("ares-chart") ? "See chart" : "See diagram"});
 				return;
 			}
 
@@ -4938,7 +5012,10 @@ class Ares extends Window {
 		const tokens = Ares.markdown.lexer(bareSvg ? Ares.FenceBareSvg(text) : text);
 		const diagrams = [];
 		Ares.markdown.walkTokens(tokens, token=> {
-			if (token.type === "code") diagrams.push(/^svg(\s|$)/i.test(token.lang ?? "") ? token.text : null);
+			if (token.type !== "code") return;
+
+			const lang = /^(svg|chart)(?:\s|$)/i.exec(token.lang ?? "")?.[1].toLowerCase();
+			diagrams.push(lang ? {lang, text:token.text} : null);
 		});
 
 		const fragment = DOMPurify.sanitize(Ares.markdown.parser(tokens), {
@@ -4974,6 +5051,7 @@ class Ares extends Window {
 		Ares.AddCodeCopyButtons(fragment);
 		Ares.AddTableButtons(fragment);
 		element.replaceChildren(fragment);
+		owner?.ObserveCharts(element);
 	}
 
 	//Some models, mostly small local ones, write an SVG as bare markup and not in an svg code block. The text is given back with each
@@ -5059,42 +5137,69 @@ class Ares extends Window {
 	//An SVG code block shows as the image it draws, or as code until it parses, such as while it streams. A diagram already drawn
 	//in element is kept as the reply streams on, decoded, and zoomed when it is. The browser logs an error for each SVG it fails to
 	//parse, so one is parsed only once its <svg> element closes, and one that still fails is not parsed again.
+	//A chart code block shows as the chart its JSON describes, once it does. Code is each code block's {lang, text}, or null when it
+	//draws nothing.
 	static AddDiagrams(fragment, diagrams, element, owner) {
 		const blocks = fragment.querySelectorAll("pre");
 		if (blocks.length !== diagrams.length) return;
 
-		const drawn = new Map(Array.from(element.querySelectorAll(".ares-diagram"), block=> [block._source, block]));
-		diagrams.forEach((source, i)=> {
-			if (source === null || element._brokenDiagrams?.has(source)) return;
+		const drawn = new Map(Array.from(element.querySelectorAll(".ares-diagram"), block=> [block._code, block]));
+		diagrams.forEach((code, i)=> {
+			if (code === null) return;
 
-			const start = source.search(/<svg\b/i);
-			if (start < 0 || Ares.SvgEnd(source, start) < 0) return;
+			const key = `${code.lang}:${code.text}`;
+			let block = drawn.get(key);
+			drawn.delete(key);
 
-			const block = drawn.get(source) ?? Ares.CreateDiagram(fragment.ownerDocument, source, owner);
-			drawn.delete(source);
-			if (block) {
-				blocks[i].replaceWith(block);
+			if (!block) {
+				if (element._brokenDiagrams?.has(key)) return;
+
+				const chart = code.lang === "chart";
+				const start = chart ? -1 : code.text.search(/<svg\b/i);
+				const source = chart ? Ares.ChartSvg(code.text) : start >= 0 && Ares.SvgEnd(code.text, start) >= 0 ? code.text : null;
+				if (source === null) return; //a chart that is no chart yet, or an SVG still open
+
+				block = Ares.CreateDiagram(fragment.ownerDocument, source, owner, chart);
+				if (!block) {
+					(element._brokenDiagrams ??= new Set()).add(key);
+					return;
+				}
+
+				block._code = key;
 			}
-			else {
-				(element._brokenDiagrams ??= new Set()).add(source);
-			}
+
+			blocks[i].replaceWith(block);
 		});
 	}
 
-	static CreateDiagram(doc, source, owner) {
+	//chart is a chart drawn here, which animates the first time it shows unless the user turned animations off
+	static CreateDiagram(doc, source, owner, chart = false) {
 		const diagram = Ares.ParseDiagram(source);
 		if (!diagram) return null;
 
-		const block = Ares.CreateDownloadBlock(doc, "Download diagram", Ares.DIAGRAM_FORMATS, format=> Ares.DownloadDiagram(block, format));
+		const block = Ares.CreateDownloadBlock(doc, chart ? "Download chart" : "Download diagram", Ares.DIAGRAM_FORMATS, format=> Ares.DownloadDiagram(block, format));
 		block.classList.add("ares-diagram");
+		if (chart) {
+			block.classList.add("ares-chart");
+		}
 		block._source = source;
 
 		const image = doc.createElement("img");
 		image.className = "ares-diagram-image";
-		image.alt = diagram.title || "Diagram";
+		image.alt = diagram.title || (chart ? "Chart" : "Diagram");
 		image.width = Math.round(diagram.width);
 		image.height = Math.round(diagram.height);
-		image.src = Ares.DiagramUrl(diagram.root);
+
+		const motion = chart && owner && localStorage.getItem("animations") !== "false" && !window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+		if (motion) {
+			image.src = Ares.DiagramUrl(diagram.root, Ares.CHART_MOTION + Ares.CHART_PAUSED);
+			image.classList.add("ares-chart-pending");
+			image._play = Ares.DiagramUrl(diagram.root, `${Ares.CHART_MOTION}/*${++Ares.chartPlays}*/`);
+		}
+		else {
+			image.src = Ares.DiagramUrl(diagram.root);
+		}
+
 		if (owner) {
 			image.tabIndex = 0;
 			owner.AttachImagePreview(image);
@@ -5144,7 +5249,15 @@ class Ares extends Window {
 		return {root, width, height, title};
 	}
 
-	static DiagramUrl(root) {
+	//css styles a copy of the diagram, such as to animate a chart
+	static DiagramUrl(root, css = null) {
+		if (css) {
+			root = root.cloneNode(true);
+			const style = root.ownerDocument.createElementNS("http://www.w3.org/2000/svg", "style");
+			style.textContent = css;
+			root.prepend(style);
+		}
+
 		return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(new XMLSerializer().serializeToString(root))}`;
 	}
 
@@ -5172,6 +5285,312 @@ class Ares extends Window {
 
 		const blob = await new Promise(resolve=> canvas.toBlob(resolve, "image/png"));
 		if (blob) Ares.SaveBlob(doc, blob, name);
+	}
+
+	//The chart a chart code block's JSON describes, or null while it is none, such as while it streams. It takes what small models
+	//often write: a trailing comma, a number in quotes, or one series as values with no series.
+	static ParseChart(json) {
+		let spec = null;
+		for (const text of [json, json.replace(/,(\s*[\]}])/g, "$1")]) {
+			try {
+				spec = JSON.parse(text);
+				break;
+			}
+			catch {}
+		}
+		if (spec === null || typeof spec !== "object" || Array.isArray(spec)) return null;
+
+		const type = String(spec.type ?? "line").trim().toLowerCase();
+		if (!Ares.CHART_TYPES.includes(type)) return null;
+
+		const series = Array.isArray(spec.series) ? spec.series : Array.isArray(spec.values) ? [{values:spec.values}] : [];
+		if (series.length === 0 || series.length > Ares.CHART.colors.length) return null;
+
+		const labels = Array.isArray(spec.labels) ? spec.labels : [];
+		const count = Math.max(labels.length, ...series.map(entry=> Array.isArray(entry?.values) ? entry.values.length : 0));
+		if (count === 0) return null;
+		if (type === "line" ? count > Ares.CHART.maxPoints : count * series.length > Ares.CHART.maxBars) return null;
+
+		const Value = value=> {
+			const number = typeof value === "string" && value.trim() ? Number(value) : value;
+			return typeof number === "number" && Number.isFinite(number) ? number : null;
+		};
+
+		const chart = {
+			type,
+			title : String(spec.title ?? "").trim(),
+			unit  : String(spec.unit ?? "").trim(),
+			labels: Array.from({length:count}, (_, i)=> String(labels[i] ?? i + 1).trim()),
+			series: series.map((entry, i)=> ({
+				name  : String(entry?.name ?? `Series ${i + 1}`).trim(),
+				color : Ares.CHART.colors[i],
+				values: Array.from({length:count}, (_, j)=> Value(Array.isArray(entry?.values) ? entry.values[j] : null))
+			}))
+		};
+
+		return chart.series.some(entry=> entry.values.some(value=> value !== null)) ? chart : null;
+	}
+
+	//The SVG of the chart a chart code block's JSON describes, or null while it is none. Its marks carry the classes CHART_MOTION
+	//animates, which do nothing without it.
+	static ChartSvg(json) {
+		const chart = Ares.ParseChart(json);
+		if (!chart) return null;
+
+		const {width, pad, font, ink} = Ares.CHART;
+		const parts = [];
+		let top = pad;
+
+		if (chart.title) {
+			parts.push(Ares.ChartText(pad, top + 14, Ares.ChartFit(chart.title, width - pad * 2, 14, 600), ` font-size="14" font-weight="600"`));
+			top += 26;
+		}
+
+		if (chart.series.length > 1) {
+			top = Ares.ChartLegend(parts, chart, top);
+		}
+
+		const height = chart.type === "bar" ? Ares.ChartBars(parts, chart, top) : Ares.ChartPlot(parts, chart, top);
+		return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${width} ${height}" width="${width}" height="${height}" font-family="${font}" font-size="12" fill="${ink}">` +
+			`<title>${WIN.EscapeHtml(chart.title || "Chart")}</title>${parts.join("")}</svg>`;
+	}
+
+	//the names of the series, in rows under the title, each after its line or its bars' color
+	static ChartLegend(parts, chart, top) {
+		const {width, pad, muted} = Ares.CHART;
+		const Px = Ares.ChartPx;
+
+		let x = pad, y = top;
+		for (const series of chart.series) {
+			const name = Ares.ChartFit(series.name, 200);
+			const itemWidth = 18 + Ares.ChartWidth(name);
+			if (x > pad && x + itemWidth > width - pad) {
+				x = pad;
+				y += 18;
+			}
+
+			parts.push(chart.type === "line"
+				? `<line x1="${Px(x)}" y1="${y + 9}" x2="${Px(x + 12)}" y2="${y + 9}" stroke="${series.color}" stroke-width="2" stroke-linecap="round"/>`
+				: `<rect x="${Px(x + 1)}" y="${y + 4}" width="10" height="10" rx="2" fill="${series.color}"/>`);
+			parts.push(Ares.ChartText(x + 18, y + 13, name, ` fill="${muted}"`));
+			x += itemWidth + 16;
+		}
+
+		return y + 26;
+	}
+
+	//A line or column chart: values up an axis from zero, labels along the bottom, as many as fit. Returns its height.
+	static ChartPlot(parts, chart, top) {
+		const {width, plot, pad, muted, grid, axis} = Ares.CHART;
+		const line = chart.type === "line";
+		const single = chart.series.length === 1;
+		const count = chart.labels.length;
+
+		const values = chart.series.flatMap(series=> series.values.filter(value=> value !== null));
+		const scale = Ares.ChartTicks(values);
+		const compact = Math.max(-scale.min, scale.max) >= 10_000;
+		const tickTexts = scale.ticks.map(tick=> Ares.ChartNumber(tick, chart.unit, scale.decimals, compact));
+		const left = pad + Math.max(...tickTexts.map(text=> Ares.ChartWidth(text))) + 8;
+
+		//a single line ends in its last value
+		const end = line && single ? chart.series[0].values.findLastIndex(value=> value !== null) : -1;
+		const endText = end >= 0 ? Ares.ChartNumber(chart.series[0].values[end], chart.unit) : "";
+		const right = width - pad - (endText ? Ares.ChartWidth(endText) + 10 : 0);
+
+		const slot = (right - left) / (line ? Math.max(1, count - 1) : count);
+		const X = i=> !line ? left + slot * (i + .5) : count === 1 ? (left + right) / 2 : left + slot * i;
+
+		//single columns carry their values on their caps, when each fits over its column and none is below zero
+		const capTexts = !line && single && values.every(value=> value >= 0) ? chart.series[0].values.map(value=> value === null ? "" : Ares.ChartNumber(value, chart.unit)) : [];
+		const caps = capTexts.length > 0 && capTexts.every(text=> Ares.ChartWidth(text) <= slot - 4);
+
+		const plotTop = top + (caps ? 20 : 6);
+		const bottom = plotTop + plot;
+		const Y = value=> bottom - (value - scale.min) / (scale.max - scale.min) * plot;
+
+		scale.ticks.forEach((tick, i)=> {
+			const y = Math.round(Y(tick)) + .5;
+			parts.push(`<line x1="${Ares.ChartPx(left)}" y1="${y}" x2="${Ares.ChartPx(right)}" y2="${y}" stroke="${tick === 0 ? axis : grid}"/>`);
+			parts.push(Ares.ChartText(left - 8, y + 4, tickTexts[i], ` fill="${muted}" text-anchor="end" style="font-variant-numeric:tabular-nums"`));
+		});
+
+		const labelWidth = Math.min(120, Math.max(...chart.labels.map(label=> Ares.ChartWidth(label))));
+		const every = Math.max(1, Math.ceil((labelWidth + 12) / slot));
+		for (let i = 0; i < count; i += every) {
+			const text = Ares.ChartFit(chart.labels[i], Math.min(120, slot * every - 12));
+			const half = Ares.ChartWidth(text) / 2;
+			const x = Math.min(Math.max(X(i), pad + half), width - pad - half);
+			parts.push(Ares.ChartText(x, bottom + 18, text, ` fill="${muted}" text-anchor="middle"`));
+		}
+
+		if (line) {
+			for (const series of chart.series) {
+				Ares.ChartLine(parts, series, X, Y);
+			}
+
+			if (endText) {
+				parts.push(Ares.ChartText(X(end) + 10, Y(chart.series[0].values[end]) + 4, endText, ` class="late" style="animation-delay:.7s"`));
+			}
+		}
+		else {
+			const thickness = Math.max(1, Math.min(24, (slot * .8 - (chart.series.length - 1) * 2) / chart.series.length));
+			const group = chart.series.length * (thickness + 2) - 2;
+			chart.series.forEach((series, s)=> series.values.forEach((value, i)=> {
+				if (value === null) return;
+
+				const delay = Math.min(i * .04, .4);
+				parts.push(Ares.ChartBar(true, X(i) - group / 2 + s * (thickness + 2), thickness, Y(0), Y(value), series.color, delay));
+				if (caps) {
+					parts.push(Ares.ChartText(X(i), Y(value) - 6, capTexts[i], ` text-anchor="middle" class="late" style="animation-delay:${+(delay + .35).toFixed(2)}s"`));
+				}
+			}));
+		}
+
+		return Math.ceil(bottom + 30);
+	}
+
+	//A bar chart: a row of bars for each label, from a baseline at zero, each with its value at its end. Returns its height.
+	static ChartBars(parts, chart, top) {
+		const {width, pad, muted, axis} = Ares.CHART;
+		const thickness = chart.series.length === 1 ? 18 : 12;
+		const row = chart.series.length * (thickness + 2) - 2; //the bars of one label
+		const gap = 10;
+
+		const values = chart.series.flatMap(series=> series.values.filter(value=> value !== null));
+		const min = Math.min(0, ...values), max = Math.max(0, ...values);
+		const compact = Math.max(-min, max) >= 10_000;
+		const Text = value=> Ares.ChartNumber(value, chart.unit, null, compact);
+		const Widest = list=> list.length ? Math.max(...list.map(value=> Ares.ChartWidth(Text(value)))) + 6 : 0;
+
+		const names = chart.labels.map(label=> Ares.ChartFit(label, width * .3));
+		const nameWidth = Math.max(...names.map(name=> Ares.ChartWidth(name)));
+		const left = pad + nameWidth + 12 + Widest(values.filter(value=> value < 0));
+		const right = width - pad - Widest(values.filter(value=> value > 0));
+		const X = value=> left + (value - min) / (max - min || 1) * (right - left);
+
+		let y = top + 4;
+		chart.labels.forEach((_, i)=> {
+			parts.push(Ares.ChartText(pad + nameWidth, y + row / 2 + 4, names[i], ` fill="${muted}" text-anchor="end"`));
+
+			const delay = Math.min(i * .04, .4);
+			chart.series.forEach((series, s)=> {
+				const value = series.values[i];
+				if (value === null) return;
+
+				const barTop = y + s * (thickness + 2);
+				parts.push(Ares.ChartBar(false, barTop, thickness, X(0), X(value), series.color, delay));
+				parts.push(Ares.ChartText(X(value) + (value < 0 ? -6 : 6), barTop + thickness / 2 + 4, Text(value),
+					` text-anchor="${value < 0 ? "end" : "start"}" class="late" style="animation-delay:${+(delay + .35).toFixed(2)}s"`));
+			});
+
+			y += row + gap;
+		});
+
+		const baseline = Math.round(X(0)) + .5;
+		parts.push(`<line x1="${baseline}" y1="${top}" x2="${baseline}" y2="${y - gap + 4}" stroke="${axis}"/>`);
+		return Math.ceil(y - gap + pad);
+	}
+
+	//a series' line, broken where a value is missing, with a dot where a value stands alone and a ringed dot at its end
+	static ChartLine(parts, series, X, Y) {
+		const Px = Ares.ChartPx;
+		const values = series.values;
+		const last = values.findLastIndex(value=> value !== null);
+		if (last < 0) return;
+
+		let path = "";
+		const dots = [];
+		values.forEach((value, i)=> {
+			if (value === null) return;
+
+			const opens = i === 0 || values[i - 1] === null;
+			path += `${opens ? "M" : "L"}${Px(X(i))},${Px(Y(value))}`;
+			if (opens && (values[i + 1] ?? null) === null && i !== last) {
+				dots.push(`<circle class="late" style="animation-delay:.4s" cx="${Px(X(i))}" cy="${Px(Y(value))}" r="3" fill="${series.color}"/>`);
+			}
+		});
+
+		parts.push(`<path class="draw" pathLength="1" d="${path}" fill="none" stroke="${series.color}" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>`);
+		parts.push(...dots);
+		parts.push(`<circle class="late" style="animation-delay:.7s" cx="${Px(X(last))}" cy="${Px(Y(values[last]))}" r="5" fill="${series.color}" stroke="${Ares.DIAGRAM_BACKGROUND}" stroke-width="2"/>`);
+	}
+
+	//A bar from base to end, both along y when vertical or else along x, with across and thickness the other way. It is rounded at its
+	//data end only, and grows from its base when animated.
+	static ChartBar(vertical, across, thickness, base, end, color, delay) {
+		const Px = Ares.ChartPx;
+		const radius = Math.min(4, thickness / 2, Math.abs(end - base));
+		const near = end - (Math.sign(end - base) || 1) * radius;
+		const a = across, b = across + thickness;
+
+		const path = vertical
+			? `M${Px(a)},${Px(base)}V${Px(near)}Q${Px(a)},${Px(end)} ${Px(a + radius)},${Px(end)}H${Px(b - radius)}Q${Px(b)},${Px(end)} ${Px(b)},${Px(near)}V${Px(base)}Z`
+			: `M${Px(base)},${Px(a)}H${Px(near)}Q${Px(end)},${Px(a)} ${Px(end)},${Px(a + radius)}V${Px(b - radius)}Q${Px(end)},${Px(b)} ${Px(near)},${Px(b)}H${Px(base)}Z`;
+		const direction = vertical ? (end <= base ? "up" : "down") : (end >= base ? "right" : "left");
+		return `<path class="grow ${direction}" style="animation-delay:${+delay.toFixed(2)}s" d="${path}" fill="${color}"/>`;
+	}
+
+	//an axis from zero to past the values, in about four round steps
+	static ChartTicks(values) {
+		let min = 0, max = 0;
+		for (const value of values) {
+			min = Math.min(min, value);
+			max = Math.max(max, value);
+		}
+		if (min === max) {
+			max = 1;
+		}
+
+		const raw = (max - min) / 4;
+		const power = 10 ** Math.floor(Math.log10(raw));
+		const multiple = [1, 2, 2.5, 5, 10].find(multiple=> multiple * power >= raw * (1 - 1e-9));
+		const step = multiple * power;
+		const decimals = Math.max(0, Math.ceil(-Math.log10(step) - 1e-9) + (multiple === 2.5 ? 1 : 0));
+		const low = Math.floor(min / step + 1e-9) * step;
+		const high = Math.ceil(max / step - 1e-9) * step;
+
+		const ticks = [];
+		for (let i = 0; low + i * step <= high + step / 2; i++) {
+			ticks.push(Number((low + i * step).toFixed(decimals)) || 0);
+		}
+
+		return {min:low, max:high, ticks, decimals};
+	}
+
+	//a value as a chart prints it, in the user's locale and with its unit: compact from 10,000, else with decimals when given
+	static ChartNumber(value, unit, decimals = null, compact = Math.abs(value) >= 10_000) {
+		const options = compact ? {notation:"compact", maximumFractionDigits:1}
+			: decimals === null ? {maximumFractionDigits:2}
+			: {minimumFractionDigits:decimals, maximumFractionDigits:decimals};
+		const text = new Intl.NumberFormat(undefined, options).format(value || 0);
+
+		if (!unit) return text;
+		return /^[%°]/.test(unit) ? text + unit : `${text} ${unit}`;
+	}
+
+	static ChartText(x, y, text, attributes = "") {
+		return `<text x="${Ares.ChartPx(x)}" y="${Ares.ChartPx(y)}"${attributes}>${WIN.EscapeHtml(text)}</text>`;
+	}
+
+	static ChartPx(value) {
+		return Math.round(value * 10) / 10;
+	}
+
+	static ChartWidth(text, size = 12, weight = 400) {
+		const context = Ares.chartContext ??= document.createElement("canvas").getContext("2d");
+		context.font = `${weight} ${size}px ${Ares.CHART.font}`;
+		return context.measureText(text).width;
+	}
+
+	//text cut with an ellipsis to fit max pixels
+	static ChartFit(text, max, size = 12, weight = 400) {
+		if (Ares.ChartWidth(text, size, weight) <= max) return text;
+
+		let end = text.length;
+		while (end > 1 && Ares.ChartWidth(`${text.slice(0, end)}…`, size, weight) > max) {
+			end--;
+		}
+		return `${text.slice(0, end).trimEnd()}…`;
 	}
 
 	static AddCodeCopyButtons(fragment) {
