@@ -167,7 +167,7 @@ internal static partial class Core {
         string[] keywords = (parameters.GetValueOrDefault("keyword") ?? String.Empty).Split(' ', StringSplitOptions.RemoveEmptyEntries);
         string type = parameters.GetValueOrDefault("type")?.Trim();
         string[] selected = (parameters.GetValueOrDefault("attributes") ?? String.Empty).Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
-        int limit = Math.Clamp(Int32.TryParse(parameters.GetValueOrDefault("limit"), NumberStyles.Integer, CultureInfo.InvariantCulture, out int value) ? value : DEFAULT_DATABASE_ENTRIES, 1, MAX_TOOL_ROWS);
+        int limit = Math.Clamp(Int32.TryParse(parameters.GetValueOrDefault("limit"), NumberStyles.Integer, CultureInfo.InvariantCulture, out int value) ? value : DEFAULT_DATABASE_ENTRIES, 1, RowCap(parameters, MAX_TOOL_ROWS));
 
         bool Matches(Database.Entry entry) {
             if (!String.IsNullOrEmpty(type) && !String.Equals(entry.attributes.GetValueOrDefault("type")?.value?.Trim(), type, StringComparison.OrdinalIgnoreCase)) return false;

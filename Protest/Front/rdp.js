@@ -610,13 +610,18 @@ class Rdp extends Window {
 			dialog.Close();
 
 			if (socket.readyState !== socket.OPEN) return;
+
 			if (approve === undefined || connectionId !== this.connectionId) {
 				socket.close();
 				return;
 			}
-			if (approve) this.certificateWarning = warning;
+
+			if (approve) {
+				this.certificateWarning = warning;
+			}
 			socket.send(approve ? certificate.id : "");
 		};
+
 		const Dismiss = ()=> Finish();
 		this.closeCertificatePrompt = Dismiss;
 		socket.addEventListener("close", Dismiss);
@@ -746,6 +751,7 @@ class Rdp extends Window {
 			case 10065: return "The host is unreachable";
 			case 11001: return "Host not found";
 			}
+
 			if (details?.wsaErrorCode) return `Failed to connect to the host (error ${details.wsaErrorCode})`;
 			if (details?.tlsAlertCode) return "TLS handshake with the host failed";
 			return "Failed to connect to the host";
@@ -754,7 +760,6 @@ class Rdp extends Window {
 		default: {
 			if (closeReason) return closeReason;
 
-			//the first line of the backtrace is the message, prefixed with its source location
 			const text = typeof ex.backtrace === "function" ? ex.backtrace() : "";
 			return text.split("\n")[0].replace(/^\[[^\]]*\] ?/, "").trim() || "Connection failed";
 		}
@@ -801,7 +806,9 @@ class Rdp extends Window {
 
 	FocusCanvas() {
 		const canvas = this.element?.shadowRoot?.querySelector("canvas");
-		if (canvas) canvas.focus({ preventScroll:true });
+		if (canvas) {
+			canvas.focus({ preventScroll:true });
+		}
 	}
 
 	ShowStatus(icon, text) {
@@ -1104,8 +1111,12 @@ class Rdp extends Window {
 			this.args.enhanced = sessionBox.index === 1;
 
 			const name = vmSelect.selectedOptions[0]?.dataset.name; //only a listed VM's option has one
-			if (name) this.args.vmName = name;
-			else delete this.args.vmName;
+			if (name) {
+				this.args.vmName = name;
+			}
+			else {
+				delete this.args.vmName;
+			}
 
 			this.KeepTypedCredentials(usernameInput.value, passwordInput.value, rememberPasswordToggle.checkbox.checked);
 			delete this.args.port; //the host's console service
@@ -1194,8 +1205,12 @@ class Rdp extends Window {
 
 			//a remembered password follows the one typed here
 			if ("password" in this.args) {
-				if (this.password !== null) this.args.password = this.password;
-				else delete this.args.password;
+				if (this.password !== null) {
+					this.args.password = this.password;
+				}
+				else {
+					delete this.args.password;
+				}
 			}
 
 			dialog.Close();
@@ -1243,6 +1258,7 @@ class Rdp extends Window {
 		const preset = this.resolution
 			? Rdp.RESOLUTIONS.find(o=> o.width === this.resolution.width && o.height === this.resolution.height) ?? null
 			: null;
+
 		const isCustom = this.resolution !== null && preset === null;
 
 		for (const {option, resolution} of this.resolutionOptions) {
@@ -1472,11 +1488,15 @@ class Rdp extends Window {
 			const types = Object.create(null);
 			for (const type of ["text/plain", "text/html"]) {
 				const value = clipboardData.getData(type);
-				if (value) types[type] = new Blob([value], { type:type });
+				if (value) {
+					types[type] = new Blob([value], { type:type });
+				}
 			}
 
 			const image = Array.from(clipboardData.files ?? []).find(file=> file.type === "image/png");
-			if (image) types["image/png"] = image;
+			if (image) {
+				types["image/png"] = image;
+			}
 
 			if (Object.keys(types).length > 0) {
 				await Rdp.WithClipboardContent(types, ()=> this.userInteraction?.sendClipboardData());
@@ -1486,7 +1506,9 @@ class Rdp extends Window {
 			await this.SendClipboardToRemote();
 		}
 
-		if (this.connected) this.userInteraction.ctrlV();
+		if (this.connected) {
+			this.userInteraction.ctrlV();
+		}
 	}
 
 	//The component reads the local clipboard itself, for a paste it is handed what the paste event carried instead.
@@ -1748,8 +1770,13 @@ class RdpRecording extends Rdp {
 			this.ApplyRecordedSize();
 		};
 
-		if (!this.playing) this.SendControl({ cmd: "pause" });
-		if (this.speed !== 1) this.SendControl({ cmd: "speed", x: this.speed });
+		if (!this.playing) {
+			this.SendControl({ cmd: "pause" });
+		}
+
+		if (this.speed !== 1) {
+			this.SendControl({ cmd: "speed", x: this.speed });
+		}
 
 		let userInteraction;
 		try {
@@ -1849,7 +1876,10 @@ class RdpRecording extends Rdp {
 		this.connectionId++;
 
 		if (this.controlSocket) {
-			try { this.controlSocket.close(); } catch {}
+			try {
+				this.controlSocket.close();
+			}
+			catch {}
 			this.controlSocket = null;
 		}
 

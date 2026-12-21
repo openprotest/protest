@@ -136,7 +136,7 @@ internal static partial class Core {
 
         return JsonSerializer.SerializeToUtf8Bytes(new {
             days,
-            devices = unseen.Take(MAX_UNSEEN).Select(device => new { device = DeviceName(device.file), lastSeen = SeenTime(device.seen), ago = Ago(device.seen, now) }),
+            devices = unseen.Take(RowCap(parameters, MAX_UNSEEN)).Select(device => new { device = DeviceName(device.file), lastSeen = SeenTime(device.seen), ago = Ago(device.seen, now) }),
             total   = unseen.Length,
             message = unseen.Length > 0 ? null : $"Every device with an address answered in the last {days} days."
         }, monitoringJson);
@@ -307,7 +307,7 @@ internal static partial class Core {
 
         return JsonSerializer.SerializeToUtf8Bytes(new {
             days,
-            monitors = watchers.Take(MAX_MONITORS).Select(watcher => WatcherSummary(watcher, from, since)),
+            monitors = watchers.Take(RowCap(parameters, MAX_MONITORS)).Select(watcher => WatcherSummary(watcher, from, since)),
             total    = watchers.Length,
             message  = watchers.Length > 0 ? null : String.IsNullOrEmpty(filter) ? "There are no watchdog monitors." : $"No watchdog monitor's name or target has {filter}."
         }, monitoringJson);
@@ -384,11 +384,11 @@ internal static partial class Core {
             return JsonSerializer.SerializeToUtf8Bytes(new { scanning, message = scanning ? "A scan is running and found nothing yet." : "No issues scan ran since Pro-test started. Start one with scan set to true." });
         }
 
-        return JsonSerializer.SerializeToUtf8Bytes(IssuesSummary(latest, scanning, parameters.GetValueOrDefault("name")?.Trim(), parameters.GetValueOrDefault("severity")), monitoringJson);
+        return JsonSerializer.SerializeToUtf8Bytes(IssuesSummary(latest, scanning, parameters.GetValueOrDefault("name")?.Trim(), parameters.GetValueOrDefault("severity"), RowCap(parameters, MAX_ISSUES)), monitoringJson);
     }
 
     //The issues of at least the severity, by default warning, of the entries a name or address matches, the most severe first.
-    internal static object IssuesSummary(Issues.Issue[] latest, bool scanning, string filter, string severity) {
+    internal static object IssuesSummary(Issues.Issue[] latest, bool scanning, string filter, string severity, int max = MAX_ISSUES) {
         int minimum = Math.Max(0, Array.IndexOf(SEVERITIES, severity?.Trim().ToLowerInvariant() ?? "warning")) + 1;
 
         Issues.Issue[] matches = latest
@@ -401,7 +401,7 @@ internal static partial class Core {
         return new {
             scanning,
             counts = matches.GroupBy(issue => issue.severity).OrderByDescending(group => group.Key).ToDictionary(group => group.Key.ToString(), group => group.Count()),
-            issues = matches.Take(MAX_ISSUES).Select(issue => new {
+            issues = matches.Take(max).Select(issue => new {
                 severity   = issue.severity.ToString(),
                 issue      = issue.message,
                 entry      = issue.name,
@@ -495,7 +495,7 @@ internal static partial class Core {
             device  = String.IsNullOrEmpty(deviceName) ? null : DeviceName(file),
             user    = String.IsNullOrEmpty(deviceName) ? file : null,
             days,
-            changes = recent.Take(MAX_CHANGES).Select(change => new { at = change.timed ? TicksTime(change.at) : null, by = change.by, change.attribute, change.from, change.to, removed = change.timed ? (bool?)null : true }),
+            changes = recent.Take(RowCap(parameters, MAX_CHANGES)).Select(change => new { at = change.timed ? TicksTime(change.at) : null, by = change.by, change.attribute, change.from, change.to, removed = change.timed ? (bool?)null : true }),
             total   = recent.Length,
             message = recent.Length == 0 ? $"Nothing changed in the last {days} days." : null
         }, monitoringJson);

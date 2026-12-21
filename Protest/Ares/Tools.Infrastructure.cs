@@ -22,7 +22,7 @@ internal static partial class Core {
 
         return JsonSerializer.SerializeToUtf8Bytes(new {
             address = text,
-            zones   = shown.Take(MAX_TOOL_ROWS).Select(zone => new { name = zone.Name, network = zone.Network, range = RangeText(zone.Range), vlan = zone.Vlan, color = zone.Color }),
+            zones   = shown.Take(RowCap(parameters, MAX_TOOL_ROWS)).Select(zone => new { name = zone.Name, network = zone.Network, range = RangeText(zone.Range), vlan = zone.Vlan, color = zone.Color }),
             total   = shown.Length,
             message = shown.Length > 0 ? null : text is null ? "There are no network zones." : $"No network zone contains {text}."
         }, monitoringJson);
@@ -39,7 +39,7 @@ internal static partial class Core {
         return JsonSerializer.SerializeToUtf8Bytes(new {
             address     = text,
             inDhcpRange = text is null ? (bool?)null : shown.Length > 0,
-            ranges      = shown.Take(MAX_TOOL_ROWS).Select(range => new { name = range.Name, network = range.Network, range = RangeText(range.Range) }),
+            ranges      = shown.Take(RowCap(parameters, MAX_TOOL_ROWS)).Select(range => new { name = range.Name, network = range.Network, range = RangeText(range.Range) }),
             total       = shown.Length,
             message     = shown.Length > 0 ? null : text is null ? "There are no DHCP ranges." : $"No DHCP range contains {text}."
         }, monitoringJson);

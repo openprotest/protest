@@ -47,11 +47,11 @@ public class AresMonitoringTests {
     }
 
     //The monitoring tools load as their own group, each with its route.
-    [TestCase("manage hosts:write", new[] { "device_history", "last_seen", "wake_device" })]
-    [TestCase("watchdog:write", new[] { "watchdog" })]
-    [TestCase("issues:write", new[] { "issues" })]
-    [TestCase("devices:read", new[] { "search_devices", "change_history" })]
-    [TestCase("users:read", new[] { "search_users", "change_history" })]
+    [TestCase("manage hosts:write", new[] { "device_history", "last_seen", "wake_device", "create_report" })]
+    [TestCase("watchdog:write", new[] { "watchdog", "create_report" })]
+    [TestCase("issues:write", new[] { "issues", "create_report" })]
+    [TestCase("devices:read", new[] { "search_devices", "change_history", "create_report" })]
+    [TestCase("users:read", new[] { "search_users", "change_history", "create_report" })]
     public async Task EachPermissionOffersItsMonitoringTools(string permission, string[] tools) {
         SignIn(Auth.PopulateAccessPath(["ares:write", permission]));
         List<JsonDocument> payloads = await ChatAsync(LOAD_TOOLS, ANSWER);

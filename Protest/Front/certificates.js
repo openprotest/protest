@@ -39,9 +39,9 @@ class Certificates extends List {
 		this.uploadButton = this.AddToolbarButton("Upload", "mono/upload.svg?light");
 		this.downloadButton = this.AddToolbarButton("Download", "mono/download.svg?light");
 
-		this.createButton.onclick = () => this.CreateDialog();
-		this.deleteButton.onclick = () => this.Delete();
-		this.uploadButton.onclick = () => this.UploadDialog();
+		this.createButton.onclick   = () => this.CreateDialog();
+		this.deleteButton.onclick   = () => this.Delete();
+		this.uploadButton.onclick   = () => this.UploadDialog();
 		this.downloadButton.onclick = () => this.Download();
 
 		this.UpdateAuthorization();
@@ -521,7 +521,9 @@ class Certificates extends List {
 
 			const formData = new FormData();
 			formData.append("file", file);
-			if (passwordInput.value) formData.append("password", passwordInput.value);
+			if (passwordInput.value) {
+				formData.append("password", passwordInput.value);
+			}
 
 			isBusy = true;
 			okButton.disabled = cancelButton.disabled = passwordInput.disabled = true;
@@ -688,6 +690,7 @@ class Certificates extends List {
 				method: "POST",
 				body: JSON.stringify({password: password, format: format})
 			});
+
 			if (response.status !== 200) LOADER.HttpErrorHandler(response.status);
 
 			const json = await response.json();
@@ -716,7 +719,10 @@ class Certificates extends List {
 		const LoadPreview = async ()=> {
 			const entry = GetEntry();
 			if (!isExpanded || !CanPreview(entry)) return;
-			if (await GetPem(entry) && entry === GetEntry()) UpdateForm();
+
+			if (await GetPem(entry) && entry === GetEntry()) {
+				UpdateForm();
+			}
 		};
 
 		//waits a little, so moving through the formats with the arrow keys does not request each one
@@ -758,8 +764,12 @@ class Certificates extends List {
 			UpdateForm();
 
 			await probe;
-			if (isUnlocked) LoadPreview();
-			else if (isExpanded) passwordInput.select();
+			if (isUnlocked) {
+				LoadPreview();
+			}
+			else if (isExpanded) {
+				passwordInput.select();
+			}
 		};
 
 		previewHeader.onkeydown = event=> {

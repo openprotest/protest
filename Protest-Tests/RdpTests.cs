@@ -1,4 +1,6 @@
 using System.Formats.Asn1;
+using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
 using Protest.Protocols;
 
 namespace Protest.Tests;
@@ -736,8 +738,16 @@ public class RdpTests {
         byte[] nonce = Enumerable.Range(0, 32).Select(i => (byte)(i + 1)).ToArray();
         byte[] key = { 10, 20, 30, 40 };
 
-        byte[] expected = System.Security.Cryptography.SHA256.HashData(magic.Concat(nonce).Concat(key).ToArray());
+        byte[] expected = SHA256.HashData(magic.Concat(nonce).Concat(key).ToArray());
         Assert.That(Rdp.ComputePublicKeyHash(magic, nonce, key), Is.EqualTo(expected));
+    }
+
+    [Test]
+    public void SubjectPublicKey_LeavesOutTheAlgorithmIdentifier() {
+        using X509Certificate2 certificate = MockCamera.CreateCertificate("CN=host");
+        using RSA rsa = certificate.GetRSAPublicKey()!;
+
+        Assert.That(Rdp.SubjectPublicKey(certificate.RawData), Is.EqualTo(rsa.ExportRSAPublicKey()));
     }
 
     private const string VM = "1bc5f8e3-7d2a-4c11-9f0e-2a6b3c4d5e6f";

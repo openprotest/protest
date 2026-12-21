@@ -213,7 +213,6 @@
 	background-size: 16px 16px;
 	background-position: 50% 50%;
 	background-repeat: no-repeat;
-	transition: .2s;
 }
 .ares-history-list .ares-conversation-rename:hover,
 .ares-history-list .ares-conversation-remove:hover {
@@ -1292,6 +1291,118 @@
 .ares-markdown td {
 	padding: 6px 10px;
 	border: 1px solid #777;
+}
+
+.ares-table-block { position: relative; }
+.ares-markdown .ares-table-block { width: fit-content; max-width: 100%; margin: 0 0 .75em; }
+.ares-markdown .ares-table-block:last-child { margin-bottom: 0; }
+.ares-markdown .ares-table-block > table { margin: 0; }
+.ares-markdown .ares-table-block thead tr:first-child th:last-child { padding-right: 36px; }
+
+.ares-table-block > .ares-table-download {
+	position: absolute;
+	top: 4px;
+	right: 4px;
+	min-width: 24px;
+	width: 24px;
+	height: 24px;
+	margin: 0;
+	padding: 0;
+
+	background-color: var(--clr-pane);
+	background-image: url(mono/download.svg);
+	background-size: 16px 16px;
+	background-position: center;
+	background-repeat: no-repeat;
+	opacity: 0;
+	pointer-events: none;
+
+	transition: opacity .2s;
+}
+
+.ares-table-block:hover > .ares-table-download {
+	opacity: 1;
+	pointer-events: auto;
+	transition-delay: .2s;
+}
+
+.ares-table-download:focus-visible,
+.ares-table-download[aria-expanded="true"] {
+	opacity: 1;
+	pointer-events: auto;
+	transition-delay: 0s;
+}
+
+.ares-bubble[aria-busy="true"] .ares-table-download { display: none; }
+
+.ares-table-block > .ares-table-menu {
+	box-sizing: border-box;
+	position: absolute;
+	z-index: 1;
+	top: 32px;
+	right: 4px;
+	display: flex;
+	flex-direction: column;
+	min-width: 96px;
+	padding: 4px;
+	border: var(--clr-pane) solid 1.5px;
+	border-radius: 8px;
+	text-shadow: var(--clr-pane) 0 0 2px;
+	color: var(--clr-dark);
+	background-color: color-mix(in srgb, var(--clr-pane) 60%, transparent);
+	backdrop-filter: blur(8px) brightness(80%);
+	box-shadow: 0 4px 8px rgba(0,0,0,.2);
+}
+
+.ares-table-menu > button {
+	width: 100%;
+	min-width: 0;
+	height: 28px;
+	margin: 0;
+	padding: 0 8px;
+	border-radius: 4px;
+	text-align: left;
+	font-size: inherit;
+	font-weight: normal;
+	color: inherit;
+	background-color: transparent;
+}
+
+.ares-table-menu > button:hover,
+.ares-table-menu > button:focus-visible {
+	background-color: color-mix(in srgb, var(--clr-dark) 15%, transparent);
+}
+
+.ares-table-menu > button:focus {
+	animation: none;
+	outline: none;
+}
+
+.ares-table-menu > button:focus-visible {
+	outline: 2px solid var(--clr-accent);
+	outline-offset: -2px;
+}
+
+/*the preview scrolls on its own, and the download menu can reach past a short one*/
+.ares-box .ares-tool[data-tool="create_report"] > .ares-tool-body:has(> .ares-report) {
+	overflow: visible;
+}
+
+.ares-box .ares-report {
+	grid-column: 1 / -1;
+	min-width: 0;
+}
+
+.ares-box .ares-report > .ares-tool-note {
+	display: flex;
+	align-items: center;
+	min-height: 32px;
+	padding-right: 32px;
+}
+
+.ares-report > .ares-table-download {
+	opacity: 1;
+	pointer-events: auto;
 }
 
 .ares-markdown hr {

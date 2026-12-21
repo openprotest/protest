@@ -556,7 +556,7 @@ internal static partial class Core {
             }, ctx, onTool: async tool => {
                 history.AppendTool(turn, tool);
                 string image = tool.Screenshot is null ? null : $"data:{tool.Screenshot.MediaType};base64,{Convert.ToBase64String(tool.Screenshot.Data)}";
-                await SendEvent(new { type = "tool", id = tool.Id, name = tool.Name, arguments = tool.Arguments, result = tool.Result, image, kind = tool.Kind }, generation);
+                await SendEvent(new { type = "tool", id = tool.Id, name = tool.Name, arguments = tool.Arguments, result = tool.Result, image, kind = tool.Kind, report = tool.Report }, generation);
             }, usedTools: turn.Conversation.Messages.Where(message => message.Tools is not null).SelectMany(message => message.Tools).Select(tool => tool.Name).ToArray(), approve: AskUserAsync,
             persona: frames.Length > 0 ? GUIDANCE_PERSONA : null, frames: frames, vision: blind is null, notify: value => SendEvent(value, generation), keepGoing: KeepGoingAsync,
             thousandths: PointsInThousandths(agent.Type, model), onUsage: async usage => {

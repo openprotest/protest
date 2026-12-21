@@ -28,6 +28,7 @@ public class AresToolTests {
     private HttpListener listener = null!;
     private int port;
     private Func<Protest.Ares.TokenUsage, Task>? onUsage; //for the next chat
+    private Func<Ares.ToolResult, Task>? onTool;          //for the next chat
     private bool backdoor;
     private string sessionId = String.Empty;
     private string userText = "Ping 127.0.0.1"; //the user's message
@@ -119,8 +120,8 @@ public class AresToolTests {
         List<JsonDocument> payloads = await ChatAsync(ToolCall("load_database", "{}"), ANSWER);
 
         Assert.Multiple(() => {
-            Assert.That(OfferedTools(payloads[0]), Is.EqualTo(new[] { "load_network", "load_database", "load_monitoring" }));
-            Assert.That(OfferedTools(payloads[1]), Is.EqualTo(new[] { "load_network", "search_devices", "load_monitoring" }));
+            Assert.That(OfferedTools(payloads[0]), Is.EqualTo(new[] { "load_network", "load_database", "load_monitoring", "load_reports" }));
+            Assert.That(OfferedTools(payloads[1]), Is.EqualTo(new[] { "load_network", "search_devices", "load_monitoring", "load_reports" }));
         });
     }
 
@@ -130,7 +131,7 @@ public class AresToolTests {
         SignIn(Auth.PopulateAccessPath(["ares:write", "network utilities:write", "devices:read"]));
         List<JsonDocument> payloads = await ChatAsync(null, ["ping"], ANSWER);
 
-        Assert.That(OfferedTools(payloads[0]), Is.EqualTo((string[])[.. SHELL_CHECKS, "load_database", "load_monitoring"]));
+        Assert.That(OfferedTools(payloads[0]), Is.EqualTo((string[])[.. SHELL_CHECKS, "load_database", "load_monitoring", "load_reports"]));
     }
 
     //A shell can also ping, so the network checks load with the shells, whether these start loaded or load during the request.
@@ -140,10 +141,10 @@ public class AresToolTests {
         List<JsonDocument> earlier = await ChatAsync(null, ["terminal_session"], ANSWER);
         List<JsonDocument> loading = await ChatAsync(ToolCall("load_remote_access", "{}"), ANSWER);
 
-        string[] expected = [.. SHELL_CHECKS, "load_database", "terminal_command", "terminal_session", "load_monitoring"];
+        string[] expected = [.. SHELL_CHECKS, "load_database", "terminal_command", "terminal_session", "load_monitoring", "load_reports"];
         Assert.Multiple(() => {
             Assert.That(OfferedTools(earlier[0]), Is.EqualTo(expected));
-            Assert.That(OfferedTools(loading[0]), Is.EqualTo(new[] { "load_network", "load_database", "load_remote_access", "load_monitoring" }));
+            Assert.That(OfferedTools(loading[0]), Is.EqualTo(new[] { "load_network", "load_database", "load_remote_access", "load_monitoring", "load_reports" }));
             Assert.That(OfferedTools(loading[1]), Is.EqualTo(expected));
         });
     }
@@ -220,7 +221,7 @@ public class AresToolTests {
         string[] loaders = OfferedTools(payload);
 
         Assert.Multiple(() => {
-            Assert.That(loaders, Is.EqualTo(new[] { "load_network", "load_database", "load_snmp_logs", "load_remote_access", "load_monitoring", "load_infrastructure" }));
+            Assert.That(loaders, Is.EqualTo(new[] { "load_network", "load_database", "load_snmp_logs", "load_remote_access", "load_monitoring", "load_infrastructure", "load_reports" }));
             Assert.That(loaders.Where(name => ToolDescription(payload, name).Contains("even if another tool could do it too")), Is.EqualTo(new[] { "load_network" }));
             Assert.That(loaders.Where(name => ToolDescription(payload, name).Contains("only when the request needs one of these tools")), Is.EqualTo(loaders.Skip(1)));
         });
@@ -373,11 +374,11 @@ public class AresToolTests {
     //WMI and Active Directory are Windows APIs, other servers do not offer them to anyone.
     [TestCase("snmp polling:write", new[] { "snmp_get", "snmp_walk" })]
     [TestCase("wmi:write", new[] { "wmi_query" })]
-    [TestCase("syslog:write", new[] { "syslog" })]
-    [TestCase("snmp traps:write", new[] { "snmp_traps" })]
-    [TestCase("windows events:write", new[] { "windows_events" })]
-    [TestCase("devices:read", new[] { "search_devices", "change_history" })]
-    [TestCase("users:read", new[] { "search_users", "change_history" })]
+    [TestCase("syslog:write", new[] { "syslog", "create_report" })]
+    [TestCase("snmp traps:write", new[] { "snmp_traps", "create_report" })]
+    [TestCase("windows events:write", new[] { "windows_events", "create_report" })]
+    [TestCase("devices:read", new[] { "search_devices", "change_history", "create_report" })]
+    [TestCase("users:read", new[] { "search_users", "change_history", "create_report" })]
     [TestCase("terminal:write", new[] { "terminal_command", "terminal_session" })]
     [TestCase("secure shell:write", new[] { "ssh_command", "ssh_session" })]
     [TestCase("telnet:write", new[] { "telnet_command", "telnet_session" })]
@@ -386,9 +387,9 @@ public class AresToolTests {
     [TestCase("rdp:write", new[] { "remote_desktop" })]
     [TestCase("vnc:write", new[] { "remote_desktop" })]
     [TestCase("rustdesk:write", new[] { "remote_desktop" })]
-    [TestCase("manage hosts:write", new[] { "device_history", "last_seen", "wake_device" })]
+    [TestCase("manage hosts:write", new[] { "device_history", "last_seen", "wake_device", "create_report" })]
     [TestCase("manage users:write", new[] { "user_lockout" })]
-    [TestCase("infrastructure:write", new[] { "network_zones", "dhcp_ranges" })]
+    [TestCase("infrastructure:write", new[] { "network_zones", "dhcp_ranges", "create_report" })]
     public async Task EachPermissionOffersItsTools(string permission, string[] tools) {
         string[] expected = tools.Where(tool => !(tool is "wmi_query" or "user_lockout" || tool.StartsWith("winrm_")) || OperatingSystem.IsWindows()).ToArray();
         SignIn(Auth.PopulateAccessPath(["ares:write", permission]));
@@ -573,6 +574,87 @@ public class AresToolTests {
         finally {
             DatabaseInstances.users = previous;
             directory.Delete(true);
+        }
+    }
+
+    //A report has all its source's entries, more than a call returns, in the columns asked for, up to as many characters as it keeps.
+    //Its rows go to the card, the model reads how many there are and the first few.
+    [Test]
+    public async Task ReportsListEveryEntryForTheCardOnly() {
+        Database? previous = DatabaseInstances.devices;
+        DirectoryInfo directory = Directory.CreateTempSubdirectory("ares-devices-");
+        Database devices = new Database("device", directory.FullName);
+        for (int i = 0; i < 250; i++) {
+            devices.dictionary[$"{i:D3}"] = new Database.Entry {
+                filename   = $"{i:D3}",
+                attributes = new ConcurrentDictionary<string, Database.Attribute>(new Dictionary<string, Database.Attribute> {
+                    ["name"]     = new Database.Attribute { value = $"switch-{i:D3}" },
+                    ["type"]     = new Database.Attribute { value = "Switch" },
+                    ["ip"]       = new Database.Attribute { value = $"10.0.{i / 100}.{i % 100}" },
+                    ["notes"]    = new Database.Attribute { value = new string('n', 10_000) },
+                    ["password"] = new Database.Attribute { value = "s3cret" }
+                }),
+                mutex = new Lock()
+            };
+        }
+
+        List<Ares.ToolResult> results = [];
+        onTool = tool => { results.Add(tool); return Task.CompletedTask; };
+        try {
+            DatabaseInstances.devices = devices;
+            SignIn(Auth.PopulateAccessPath(["ares:write", "devices:read"]));
+
+            string arguments = "{\"title\":\"Switches\",\"source\":\"search_devices\",\"arguments\":{\"type\":\"switch\"},\"columns\":\"IP, name, password, vendor\"}";
+            string summary = ToolResults((await ChatAsync(LOAD_TOOLS, ToolCall("create_report", arguments), ANSWER))[^1]).Single();
+            Ares.ToolReport report = results.Single().Report!;
+
+            string notesArguments = "{\"title\":\"Notes\",\"source\":\"search_devices\",\"columns\":\"name, notes\"}";
+            string notesSummary = ToolResults((await ChatAsync(LOAD_TOOLS, ToolCall("create_report", notesArguments), ANSWER))[^1]).Single();
+            Ares.ToolReport notes = results.Last().Report!;
+
+            Assert.Multiple(() => {
+                Assert.That(report.Title, Is.EqualTo("Switches"));
+                Assert.That(report.Columns, Is.EqualTo(new[] { "ip", "name", "password", "vendor" }));
+                Assert.That(report.Rows, Has.Length.EqualTo(250), "the notes the report leaves out do not count");
+                Assert.That(report.Rows.Select(row => row[1]), Is.Unique.And.All.StartsWith("switch-"));
+                Assert.That(report.Rows.SelectMany(row => row.Skip(2)), Is.All.Empty, "passwords are not read, and no device has a vendor");
+
+                Assert.That(summary, Does.Contain("\"rows\":250").And.Contain("switch-").And.Contain("password, vendor"));
+                Assert.That(Enumerable.Range(0, 250).Count(i => summary.Contains($"switch-{i:D3}")), Is.EqualTo(5), "the model reads the first rows only");
+                Assert.That(summary, Does.Not.Contain("s3cret").And.Not.Contain("leftOut"));
+
+                Assert.That(notes.Rows, Has.Length.InRange(1, 249), "250 notes of 10,000 characters are more than a report keeps");
+                Assert.That(notesSummary, Does.Contain($"\"rows\":{notes.Rows.Length},\"total\":250").And.Contain($"the first {notes.Rows.Length} of 250 entries"));
+            });
+        }
+        finally {
+            onTool = null;
+            DatabaseInstances.devices = previous;
+            directory.Delete(true);
+        }
+    }
+
+    //A report's source is called as the model would call it: with its own arguments only, by a user who has that tool, and to read alone.
+    [TestCase("devices:read", "{\"title\":\"Users\",\"source\":\"search_users\"}", "not authorized to use the search_users tool")]
+    [TestCase("devices:read", "{\"title\":\"Devices\",\"source\":\"search_devices\",\"arguments\":{\"report rows\":\"true\"}}", "no parameter named report rows")]
+    [TestCase("devices:read", "{\"title\":\"Devices\",\"source\":\"search_devices\",\"arguments\":\"[\\\"switch\\\"]\"}", "as an object")]
+    [TestCase("devices:read", "{\"title\":\"Devices\",\"source\":\"ping\",\"arguments\":{}}", "source is one of")]
+    [TestCase("devices:read", "{\"title\":\" \",\"source\":\"search_devices\"}", "title")]
+    [TestCase("issues:write", "{\"title\":\"Issues\",\"source\":\"issues\",\"arguments\":{\"scan\":true}}", "A report only reads")]
+    public async Task ReportsCallTheirSourceAsTheModelWould(string permission, string arguments, string refusal) {
+        List<Ares.ToolResult> results = [];
+        onTool = tool => { results.Add(tool); return Task.CompletedTask; };
+        try {
+            SignIn(Auth.PopulateAccessPath(["ares:write", permission]));
+            string result = ToolResults((await ChatAsync(LOAD_TOOLS, ToolCall("create_report", arguments), ANSWER))[^1]).Single();
+
+            Assert.Multiple(() => {
+                Assert.That(result, Does.Contain(refusal));
+                Assert.That(results.Single().Report, Is.Null);
+            });
+        }
+        finally {
+            onTool = null;
         }
     }
 
@@ -2468,7 +2550,7 @@ public class AresToolTests {
         }));
 
         try {
-            await Ares.FetchReplyAsync("ollama", "", "test-model", [new("user", userText)], provider, endpoint: "http://127.0.0.1:11434", ctx: ctx, usedTools: usedTools, approve: approve, frames: frames, onUsage: onUsage);
+            await Ares.FetchReplyAsync("ollama", "", "test-model", [new("user", userText)], provider, endpoint: "http://127.0.0.1:11434", ctx: ctx, onTool: onTool, usedTools: usedTools, approve: approve, frames: frames, onUsage: onUsage);
             return payloads;
         }
         finally {

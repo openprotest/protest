@@ -29,7 +29,10 @@ internal static partial class Core {
 
     private sealed record ToolCall(string Id, string Name, string Arguments);
     //A screenshot goes to the model and the card it shows on, not to the history. Kind is what the call acted on, for its card, see Tool.
-    internal sealed record ToolResult(string Name, string Arguments, string Result, string Id = null, [property: JsonIgnore] Frame Screenshot = null, string Kind = null);
+    //A report goes to the card and the history, not to the model, see create_report.
+    internal sealed record ToolResult(string Name, string Arguments, string Result, string Id = null, [property: JsonIgnore] Frame Screenshot = null, string Kind = null,
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] ToolReport Report = null);
+    internal sealed record ToolReport(string Title, string[] Columns, string[][] Rows);
     //Allowed is null until the user answers. Always is a call that waits for the user even when the conversation runs tools without asking,
     //and Reason says why, on its card. Credential is one that sends a credential, or the login Pro-test runs as, to a host outside the devices
     //database: it waits for the user even once they allowed the rest of the response.
@@ -158,7 +161,8 @@ internal static partial class Core {
         new ToolGroup("serial",         "load_remote_access",  "remote access", For: "a device on a serial port of the Pro-test server or of a console server", With: ["network"]),
         new ToolGroup("winrm",          "load_remote_access",  "remote access", For: "Windows hosts", With: ["network"], Note: LOG_IN_NOTE),
         new ToolGroup("monitoring",     "load_monitoring",     "monitoring history (ping, CPU, GPU, memory, disks), when devices were last seen, watchdog monitors, issues and change history"),
-        new ToolGroup("infrastructure", "load_infrastructure", "network zones (subnets and VLANs) and DHCP ranges")
+        new ToolGroup("infrastructure", "load_infrastructure", "network zones (subnets and VLANs) and DHCP ranges"),
+        new ToolGroup("reports",        "load_reports",        $"reports (files the user downloads, for lists of more than {MAX_TABLE_ROWS} rows of devices, users, monitoring records or logs)")
     ];
 
     //Each tool runs the code behind a Pro-test route and is authorized against that route's path.
@@ -175,13 +179,14 @@ internal static partial class Core {
     //without asking, such as one that sends a vault credential to a host outside the devices database, or returns null when it does not.
     //Exposes is a tool whose result can hold outside content, which anyone could have written: a log, a page, a device's answer or a screen.
     //Local is a tool that only reads Pro-test's own records, or what the domain says of a user in them, and changes nothing: outside content
-    //can not steer it into acting.
+    //can not steer it into acting. Report, in place of Handler, runs a tool whose result comes with a report for its card, see create_report.
     private sealed record Tool(string Name, string Group, string Path, string Description, object Parameters, Dictionary<string, string> Defaults, Func<HttpListenerContext, Dictionary<string, string>, byte[]> Handler,
         Func<HttpListenerContext, Dictionary<string, string>, string> Prepare = null, Func<Dictionary<string, string>, bool> Asks = null, string Session = null,
         string[] Paths = null, Func<HttpListenerContext, Dictionary<string, string>, ToolContext, (byte[] Result, Frame Screenshot)> Screen = null, string Brief = null,
-        Func<HttpListenerContext, Dictionary<string, string>, string> Kind = null, Func<Dictionary<string, string>, string> Confirms = null, bool Exposes = true, bool Local = false);
+        Func<HttpListenerContext, Dictionary<string, string>, string> Kind = null, Func<Dictionary<string, string>, string> Confirms = null, bool Exposes = true, bool Local = false,
+        Func<HttpListenerContext, Dictionary<string, string>, (byte[] Result, ToolReport Report)> Report = null);
 
-    private static readonly Tool[] tools = [
+    private static readonly Tool[] tools = WithReports([
         new Tool(
             Name        : "dns_lookup",
             Group       : "network",
@@ -723,7 +728,7 @@ internal static partial class Core {
                 Confirms    : parameters => SendsServerLoginToHost(parameters.GetValueOrDefault("target"))
             )
         } : Array.Empty<Tool>())
-    ];
+    ]);
 
     private static object SnmpParameters(string oid) => new {
         type = "object",
@@ -1082,6 +1087,13 @@ internal static partial class Core {
                 continue;
             }
 
+            //an object of its own parameters, such as a report's source arguments, which the tool's Prepare checks
+            if ((string)schemas[name]?["type"] == "object" && property.Value.ValueKind == JsonValueKind.Object) {
+                parameters[name] = property.Value.GetRawText();
+                shown[name] = JsonNode.Parse(parameters[name]);
+                continue;
+            }
+
             parameters[name] = property.Value.ValueKind switch {
                 JsonValueKind.String => property.Value.GetString(),
                 JsonValueKind.True   => "true",
@@ -1106,12 +1118,19 @@ internal static partial class Core {
 
         byte[] output = null;
         Frame screenshot = null;
+        ToolReport report = null;
         string failure = null;
         if (prepared.Refusal is null && allowed == true) {
             try {
-                (output, screenshot) = prepared.Tool.Screen is not null
-                    ? prepared.Tool.Screen(ctx, prepared.Parameters, context)
-                    : (prepared.Tool.Handler(ctx, prepared.Parameters), null);
+                if (prepared.Tool.Screen is not null) {
+                    (output, screenshot) = prepared.Tool.Screen(ctx, prepared.Parameters, context);
+                }
+                else if (prepared.Tool.Report is not null) {
+                    (output, report) = prepared.Tool.Report(ctx, prepared.Parameters);
+                }
+                else {
+                    output = prepared.Tool.Handler(ctx, prepared.Parameters);
+                }
             }
             catch (Exception ex) when (ex is not OperationCanceledException) {
                 if (ex is not InvalidOperationException) {
@@ -1127,7 +1146,7 @@ internal static partial class Core {
             ? JsonSerializer.Serialize(new { error = "The user denied this tool call.", denied = true }) : failure is not null
             ? JsonSerializer.Serialize(new { error = failure }) : Encoding.UTF8.GetString(output ?? Data.CODE_INVALID_ARGUMENT.Array)));
 
-        return new ToolResult(prepared.Tool.Name, prepared.Arguments, result, prepared.Id, screenshot, prepared.Kind);
+        return new ToolResult(prepared.Tool.Name, prepared.Arguments, result, prepared.Id, screenshot, prepared.Kind, report);
     }
 
     private static readonly JsonWriterOptions plainJson = new JsonWriterOptions { Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping };

@@ -305,10 +305,7 @@ internal static partial class Rdp {
                     return;
                 }
 
-                byte[] publicKey;
-                using (X509Certificate2 leaf = X509CertificateLoader.LoadCertificate(certificateChain[0])) {
-                    publicKey = leaf.PublicKey.ExportSubjectPublicKeyInfo();
-                }
+                byte[] publicKey = SubjectPublicKey(certificateChain[0]);
 
                 string credsspError;
                 try {
@@ -747,6 +744,12 @@ internal static partial class Rdp {
         }
 
         return null;
+    }
+
+    //CredSSP binds the subjectPublicKey of the server's certificate, without the algorithm identifier around it [MS-CSSP]
+    internal static byte[] SubjectPublicKey(byte[] certificate) {
+        using X509Certificate2 leaf = X509CertificateLoader.LoadCertificate(certificate);
+        return leaf.GetPublicKey();
     }
 
     private static readonly byte[] CLIENT_SERVER_HASH_MAGIC = Encoding.ASCII.GetBytes("CredSSP Client-To-Server Binding Hash\0");

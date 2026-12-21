@@ -32,7 +32,7 @@ internal static partial class Core {
     private static byte[] ReadLog(HttpListenerContext ctx, Dictionary<string, string> parameters, string root, Func<Dictionary<string, string>, byte[]> list, string[] severities, int fieldCount, Action<string[], Dictionary<string, object>> fields) {
         int limit = Int32.TryParse(parameters.GetValueOrDefault("limit"), out int value) ? value : DEFAULT_LOG_ENTRIES;
         Dictionary<string, string> request = new Dictionary<string, string> {
-            ["limit"] = Math.Clamp(limit, 1, MAX_TOOL_ROWS).ToString(CultureInfo.InvariantCulture)
+            ["limit"] = Math.Clamp(limit, 1, RowCap(parameters, MAX_TOOL_ROWS)).ToString(CultureInfo.InvariantCulture)
         };
 
         //An unknown device would only read as no entries.

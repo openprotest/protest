@@ -4,6 +4,14 @@ class Ares extends Window {
 	static speechOwner = null;
 	static dictationOwner = null;
 
+	static TABLE_FORMATS = [
+		{label:"Text",  extension:"txt",  Create:(rows, header)=> Ares.TableToText(rows, header)},
+		{label:"CSV",   extension:"csv",  Create:rows=> Ares.TableToCsv(rows)},
+		{label:"Excel", extension:"xlsx", Create:(rows, header)=> Ares.TableToXlsx(rows, header)}
+	];
+
+	static REPORT_PREVIEW = 100;
+
 	static MAX_IMAGES       = 3;
 	static MAX_CONNECTIONS  = 4;                //connected windows attached to a message, as the server takes them
 	static MAX_FILES        = 4;                //text files attached to a message, as the server takes them
@@ -3061,7 +3069,7 @@ class Ares extends Window {
 		for (const attachment of attached) {
 			bubble.appendChild(Ares.CreateConnectionCard(bubble.ownerDocument, attachment, "attached"));
 		}
-		
+
 		bubble.style.color = "var(--clr-pane)";
 		bubble.style.backgroundColor = "transparent";
 		bubble.style.boxShadow = "var(--clr-pane) 0 0 0 2px inset";
@@ -3145,7 +3153,8 @@ class Ares extends Window {
 					//a remote desktop's screenshot shows on its card while this window has it, the history keeps the result alone
 					const image = typeof event.image === "string" && event.image.startsWith("data:image/") ? event.image : undefined;
 					const kind = typeof event.kind === "string" ? event.kind : undefined;
-					request.tools.push({id:event.id, name:event.name, arguments:event.arguments, result:event.result, image, kind});
+					const report = event.report && typeof event.report === "object" ? event.report : undefined;
+					request.tools.push({id:event.id, name:event.name, arguments:event.arguments, result:event.result, image, kind, report});
 					if (IsVisible() && renderFrame === null) renderFrame = requestAnimationFrame(RenderReply);
 				}
 				else if (event.type === "title" && request.accepted && event.conversationId === conversationId && typeof event.title === "string" && event.title.trim().length > 0) {
@@ -3466,6 +3475,13 @@ class Ares extends Window {
 			target : args=> args.address ? String(args.address) : "All ranges",
 			render : (doc, body, args, result)=> Ares.RenderRangeResult(doc, body, result?.ranges, result)
 		},
+		create_report : {
+			label  : "Report",
+			wide   : true,
+			icon   : "mono/reportfile.svg",
+			target : args=> String(args.title ?? ""),
+			render : (doc, body, args, result, tool)=> Ares.RenderReportResult(doc, body, result, tool.report)
+		},
 		//after many rounds of tools, or many of the calls a model asked for at once, a response asks whether to keep going,
 		//its answer stays as the card
 		keep_going : {
@@ -3496,13 +3512,10 @@ class Ares extends Window {
 		}
 	}
 
-	//hosts are separated by semicolons. Like on the server, empty entries keep their place, so results line up
 	static ToolHosts(args) {
 		return String(args.query ?? "").split(";").map(host=> host.trim());
 	}
 
-	//A view's label and icon may depend on the call, such as a remote desktop's protocol. tool is the call, or its approval:
-	//its kind is what it acts on, which the server tells from before the user is asked.
 	static ToolLabel(name, args, result, tool = null) {
 		const label = Ares.TOOL_VIEWS[name]?.label;
 		return (typeof label === "function" ? label(args, result, tool) : label) ?? name;
@@ -3816,7 +3829,7 @@ class Ares extends Window {
 				? "rgb(128,148,168)" : status.startsWith("up") || status === "valid certificate"
 				? Ares.GOOD_COLOR : status.includes("expires")
 				? "var(--clr-warning)" : "var(--clr-error)";
-			
+
 			const uptime = typeof monitor.uptime === "number" ? `${monitor.uptime}% up` : null;
 			const outages = monitor.outages > 0 ? `${monitor.outages} outage${monitor.outages === 1 ? "" : "s"}` : null;
 			const row = Ares.CreateToolRow(doc, color, String(monitor.name ?? ""), monitor.enabled === false ? `${status}, disabled` : status, [uptime, outages].filter(Boolean).join(" \u00b7 ") || null);
@@ -4343,6 +4356,46 @@ class Ares extends Window {
 		else if (result.total > result.variables.length) {
 			body.appendChild(Ares.CreateToolNote(doc, `Showing ${result.variables.length} of ${result.total} values`));
 		}
+	}
+
+	//its rows, which the model does not read, with the first of them shown and all of them in the files
+	static RenderReportResult(doc, body, result, report) {
+		if (!Array.isArray(report?.columns) || !Array.isArray(report?.rows)) return;
+
+		const columns = report.columns.map(String);
+		const rows = report.rows.map(row=> columns.map((_, i)=> String(row?.[i] ?? "")));
+
+		const block = Ares.CreateTableBlock(doc, format=> Ares.SaveTable(doc, String(report.title ?? ""), [columns, ...rows], 1, format));
+		block.classList.add("ares-report");
+
+		const count = doc.createElement("div");
+		count.className = "ares-tool-note";
+		const of = typeof result?.total === "number" ? ` of ${result.total.toLocaleString()} entries` : rows.length === 1 ? " row" : " rows";
+		const shown = rows.length > Ares.REPORT_PREVIEW ? `, the first ${Ares.REPORT_PREVIEW} shown` : "";
+		count.textContent = rows.length.toLocaleString() + of + shown;
+
+		const scroll = doc.createElement("div");
+		scroll.className = "ares-tool-table";
+
+		const table = doc.createElement("table");
+		const header = table.createTHead().insertRow();
+		for (const column of columns) {
+			const cell = doc.createElement("th");
+			cell.textContent = column;
+			header.appendChild(cell);
+		}
+
+		const entries = table.createTBody();
+		for (const row of rows.slice(0, Ares.REPORT_PREVIEW)) {
+			const line = entries.insertRow();
+			for (const value of row) {
+				line.insertCell().textContent = value;
+			}
+		}
+
+		scroll.appendChild(table);
+		block.prepend(count, scroll);
+		body.appendChild(block);
 	}
 
 	static RenderWmiResult(doc, body, result) {
@@ -4897,6 +4950,7 @@ class Ares extends Window {
 		}
 
 		Ares.AddCodeCopyButtons(fragment);
+		Ares.AddTableButtons(fragment);
 		element.replaceChildren(fragment);
 	}
 
@@ -4952,6 +5006,315 @@ class Ares extends Window {
 			pre.replaceWith(wrapper);
 			wrapper.append(pre, button);
 		}
+	}
+
+	static AddTableButtons(fragment) {
+		for (const table of fragment.querySelectorAll("table")) {
+			const wrapper = Ares.CreateTableBlock(fragment.ownerDocument, format=> Ares.DownloadTable(wrapper, format));
+			table.replaceWith(wrapper);
+			wrapper.prepend(table);
+		}
+	}
+
+	//a block with a download button, whose menu calls save with the format picked
+	static CreateTableBlock(doc, save) {
+		const wrapper = doc.createElement("div");
+		wrapper.className = "ares-table-block";
+		wrapper.addEventListener("focusout", event=> {
+			if (!wrapper.contains(event.relatedTarget)) {
+				Ares.SetTableMenuOpen(wrapper, false);
+			}
+		});
+
+		const button = doc.createElement("button");
+		button.type = "button";
+		button.className = "ares-table-download";
+		button.title = "Download";
+		button.setAttribute("aria-label", "Download table");
+		button.setAttribute("aria-haspopup", "menu");
+		button.setAttribute("aria-expanded", "false");
+		button.onclick = ()=> Ares.SetTableMenuOpen(wrapper, !wrapper.querySelector(":scope > .ares-table-menu"), save);
+
+		wrapper.appendChild(button);
+		return wrapper;
+	}
+
+	static SetTableMenuOpen(wrapper, open, save) {
+		const button = wrapper.querySelector(":scope > .ares-table-download");
+		wrapper.querySelector(":scope > .ares-table-menu")?.remove();
+		button.setAttribute("aria-expanded", String(open));
+		if (!open) return;
+
+		const doc = wrapper.ownerDocument;
+		const menu = doc.createElement("div");
+		menu.className = "ares-table-menu";
+		menu.setAttribute("role", "menu");
+		menu.setAttribute("aria-label", "Download as");
+
+		for (const format of Ares.TABLE_FORMATS) {
+			const item = doc.createElement("button");
+			item.type = "button";
+			item.tabIndex = -1;
+			item.setAttribute("role", "menuitem");
+			item.textContent = format.label;
+			item.onclick = ()=> {
+				button.focus({preventScroll:true});
+				Ares.SetTableMenuOpen(wrapper, false);
+				save(format);
+			};
+			menu.appendChild(item);
+		}
+
+		menu.onkeydown = event=> {
+			const items = [...menu.querySelectorAll("[role=menuitem]")];
+			const index = items.indexOf(doc.activeElement);
+
+			switch (event.key) {
+			case "Escape":
+				button.focus({preventScroll:true});
+				Ares.SetTableMenuOpen(wrapper, false);
+				break;
+
+			case "ArrowDown":
+				items[(index + 1) % items.length].focus();
+				break;
+
+			case "ArrowUp":
+				items[index < 1 ? items.length - 1 : index - 1].focus();
+				break;
+
+			case "Home":
+				items[0].focus();
+				break;
+
+			case "End":
+				items.at(-1).focus();
+				break;
+
+			default:
+				return;
+			}
+
+			event.preventDefault();
+			event.stopPropagation();
+		};
+
+		wrapper.appendChild(menu);
+		menu.scrollIntoView({block:"nearest"});
+		menu.firstElementChild.focus({preventScroll:true});
+	}
+
+	static DownloadTable(wrapper, format) {
+		const table = wrapper.querySelector(":scope > table");
+		const rows = Array.from(table.rows, row=> Array.from(row.cells, cell=> cell.textContent.trim()));
+
+		//named after the heading above it
+		let title = "";
+		for (let node = wrapper.previousElementSibling; node && !node.classList.contains("ares-table-block"); node = node.previousElementSibling) {
+			if (/^H[1-6]$/.test(node.tagName)) {
+				title = node.textContent;
+				break;
+			}
+		}
+
+		Ares.SaveTable(wrapper.ownerDocument, title, rows, table.tHead?.rows.length ?? 0, format);
+	}
+
+	static SaveTable(doc, title, rows, header, format) {
+		const name = title.replace(/[<>:"\/\\|?*\u0000-\u001F]+/g, " ").replace(/\s+/g, " ").trim().slice(0, 64).replace(/[. ]+$/, "") || "table";
+		const stamp = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
+		Ares.SaveBlob(doc, format.Create(rows, header), `${name}_${stamp}.${format.extension}`);
+	}
+
+	//only a number that reads back the same, so 007, 1.10 and long serial numbers stay text
+	static IsPlainNumber(value) {
+		const number = Number(value);
+		return Number.isFinite(number) && String(number) === value;
+	}
+
+	static TableToText(rows, header) {
+		const widths = [];
+		for (const row of rows) {
+			row.forEach((cell, i)=> widths[i] = Math.max(widths[i] ?? 0, cell.length));
+		}
+
+		const lines = rows.map(row=> widths.map((width, i)=> (row[i] ?? "").padEnd(width)).join("  ").trimEnd());
+		if (header > 0) {
+			lines.splice(header, 0, widths.map(width=> "-".repeat(width)).join("  "));
+		}
+
+		return new Blob([lines.join("\r\n") + "\r\n"], {type:"text/plain"});
+	}
+
+	//a cell that starts like a formula gets an apostrophe, so a spreadsheet shows it as text
+	static TableToCsv(rows) {
+		const Field = value=> {
+			if (/^[=+\-@]/.test(value) && !Ares.IsPlainNumber(value)) {
+				value = `'${value}`;
+			}
+			return /[",\r\n]/.test(value) ? `"${value.replaceAll("\"", "\"\"")}"` : value;
+		};
+
+		return new Blob(["\uFEFF", rows.map(row=> row.map(Field).join(",")).join("\r\n") + "\r\n"], {type:"text/csv"});
+	}
+
+	static TableToXlsx(rows, header) {
+		const Escape = text=> text
+			.replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\uFFFE\uFFFF]|[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g, "")
+			.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
+
+		const Column = index=> {
+			let name = "";
+			for (let n = index + 1; n > 0; n = Math.floor((n - 1) / 26)) {
+				name = String.fromCharCode(65 + (n - 1) % 26) + name;
+			}
+			return name;
+		};
+
+		const widths = [];
+		const sheetRows = rows.map((row, r)=> {
+			const cells = row.map((value, c)=> {
+				widths[c] = Math.max(widths[c] ?? 8, Math.min(value.length, 60));
+				if (!value) return "";
+
+				const reference = `${Column(c)}${r + 1}`;
+				if (r >= header && Ares.IsPlainNumber(value)) {
+					return `<c r="${reference}"><v>${value}</v></c>`;
+				}
+
+				const bold = r < header ? " s=\"1\"" : "";
+				return `<c r="${reference}"${bold} t="inlineStr"><is><t xml:space="preserve">${Escape(value.slice(0, 32767))}</t></is></c>`;
+			});
+			return `<row r="${r + 1}">${cells.join("")}</row>`;
+		});
+
+		const columns = widths.map((width, c)=> `<col min="${c + 1}" max="${c + 1}" width="${width + 2}" customWidth="1"/>`).join("");
+		const frozen = header > 0 ? `<sheetViews><sheetView workbookViewId="0"><pane ySplit="${header}" topLeftCell="A${header + 1}" activePane="bottomLeft" state="frozen"/></sheetView></sheetViews>` : "";
+
+		const declaration = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n";
+		const main = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
+		const relationships = "http://schemas.openxmlformats.org/package/2006/relationships";
+		const office = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+		const type = "application/vnd.openxmlformats-officedocument.spreadsheetml";
+
+		return Ares.Zip([
+			["[Content_Types].xml", declaration
+				+ "<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\">"
+				+ "<Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/>"
+				+ "<Default Extension=\"xml\" ContentType=\"application/xml\"/>"
+				+ `<Override PartName="/xl/workbook.xml" ContentType="${type}.sheet.main+xml"/>`
+				+ `<Override PartName="/xl/worksheets/sheet1.xml" ContentType="${type}.worksheet+xml"/>`
+				+ `<Override PartName="/xl/styles.xml" ContentType="${type}.styles+xml"/>`
+				+ "</Types>"],
+
+			["_rels/.rels", declaration
+				+ `<Relationships xmlns="${relationships}"><Relationship Id="rId1" Type="${office}/officeDocument" Target="xl/workbook.xml"/></Relationships>`],
+
+			["xl/workbook.xml", declaration
+				+ `<workbook xmlns="${main}" xmlns:r="${office}"><sheets><sheet name="Table" sheetId="1" r:id="rId1"/></sheets></workbook>`],
+
+			["xl/_rels/workbook.xml.rels", declaration
+				+ `<Relationships xmlns="${relationships}">`
+				+ `<Relationship Id="rId1" Type="${office}/worksheet" Target="worksheets/sheet1.xml"/>`
+				+ `<Relationship Id="rId2" Type="${office}/styles" Target="styles.xml"/>`
+				+ "</Relationships>"],
+
+			["xl/styles.xml", declaration
+				+ `<styleSheet xmlns="${main}">`
+				+ "<fonts count=\"2\"><font><sz val=\"11\"/><name val=\"Calibri\"/></font><font><b/><sz val=\"11\"/><name val=\"Calibri\"/></font></fonts>"
+				+ "<fills count=\"2\"><fill><patternFill patternType=\"none\"/></fill><fill><patternFill patternType=\"gray125\"/></fill></fills>"
+				+ "<borders count=\"1\"><border><left/><right/><top/><bottom/><diagonal/></border></borders>"
+				+ "<cellStyleXfs count=\"1\"><xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\"/></cellStyleXfs>"
+				+ "<cellXfs count=\"2\">"
+				+ "<xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\" xfId=\"0\"/>"
+				+ "<xf numFmtId=\"0\" fontId=\"1\" fillId=\"0\" borderId=\"0\" xfId=\"0\" applyFont=\"1\"/>"
+				+ "</cellXfs>"
+				+ "<cellStyles count=\"1\"><cellStyle name=\"Normal\" xfId=\"0\" builtinId=\"0\"/></cellStyles>"
+				+ "</styleSheet>"],
+
+			["xl/worksheets/sheet1.xml", declaration
+				+ `<worksheet xmlns="${main}">${frozen}<cols>${columns}</cols><sheetData>${sheetRows.join("")}</sheetData></worksheet>`]
+		], `${type}.sheet`);
+	}
+
+	//a ZIP archive of text files, stored without compression
+	static Zip(files, type) {
+		const table = Uint32Array.from({length:256}, (_, n)=> {
+			for (let k = 0; k < 8; k++) {
+				n = n & 1 ? 0xEDB88320 ^ (n >>> 1) : n >>> 1;
+			}
+			return n;
+		});
+
+		const Crc32 = bytes=> {
+			let crc = 0xFFFFFFFF;
+			for (const byte of bytes) {
+				crc = table[(crc ^ byte) & 0xFF] ^ (crc >>> 8);
+			}
+			return (crc ^ 0xFFFFFFFF) >>> 0;
+		};
+
+		const encoder = new TextEncoder();
+		const now = new Date();
+		const time = now.getHours() << 11 | now.getMinutes() << 5 | now.getSeconds() >> 1;
+		const date = now.getFullYear() - 1980 << 9 | now.getMonth() + 1 << 5 | now.getDate();
+
+		const entries = [];
+		const directory = [];
+		let offset = 0;
+
+		for (const [name, text] of files) {
+			const path = encoder.encode(name);
+			const data = encoder.encode(text);
+			const crc = Crc32(data);
+
+			const local = new DataView(new ArrayBuffer(30));
+			local.setUint32(0, 0x04034B50, true);
+			local.setUint16(4, 20, true);
+			local.setUint16(10, time, true);
+			local.setUint16(12, date, true);
+			local.setUint32(14, crc, true);
+			local.setUint32(18, data.length, true);
+			local.setUint32(22, data.length, true);
+			local.setUint16(26, path.length, true);
+
+			const central = new DataView(new ArrayBuffer(46));
+			central.setUint32(0, 0x02014B50, true);
+			central.setUint16(4, 20, true);
+			central.setUint16(6, 20, true);
+			central.setUint16(12, time, true);
+			central.setUint16(14, date, true);
+			central.setUint32(16, crc, true);
+			central.setUint32(20, data.length, true);
+			central.setUint32(24, data.length, true);
+			central.setUint16(28, path.length, true);
+			central.setUint32(42, offset, true);
+
+			entries.push(local, path, data);
+			directory.push(central, path);
+			offset += 30 + path.length + data.length;
+		}
+
+		const end = new DataView(new ArrayBuffer(22));
+		end.setUint32(0, 0x06054B50, true);
+		end.setUint16(8, files.length, true);
+		end.setUint16(10, files.length, true);
+		end.setUint32(12, directory.reduce((size, part)=> size + part.byteLength, 0), true);
+		end.setUint32(16, offset, true);
+
+		return new Blob([...entries, ...directory, end], {type});
+	}
+
+	static SaveBlob(doc, blob, name) {
+		const view = doc.defaultView ?? window;
+		const url = view.URL.createObjectURL(blob);
+		const link = doc.createElement("a");
+		link.href = url;
+		link.download = name;
+		doc.body.appendChild(link);
+		link.click();
+		link.remove();
+		setTimeout(()=> view.URL.revokeObjectURL(url), 1000);
 	}
 
 	static async CopyText(text, doc) {

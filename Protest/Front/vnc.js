@@ -630,6 +630,7 @@ class Vnc extends Window {
 			catch (ex) {
 				result = { error:ex.message };
 			}
+
 			if (id !== listing) return;
 
 			const machines = Array.isArray(result.machines) ? result.machines : [];
@@ -639,7 +640,11 @@ class Vnc extends Window {
 				option.dataset.name = machine.name;
 				vmSelect.append(option);
 			}
-			if (machines.length === 0) vmSelect.append(new Option(result.machines ? "No virtual machines" : "", ""));
+
+			if (machines.length === 0) {
+				vmSelect.append(new Option(result.machines ? "No virtual machines" : "", ""));
+			}
+
 			vmSelect.disabled = machines.length === 0;
 			vmSelect.value = machines.find(machine=> machine.id === this.args.vm)?.id ?? machines[0]?.id ?? "";
 
@@ -649,7 +654,9 @@ class Vnc extends Window {
 		};
 
 		const listLoaded = Window.ListCredentials(credentialsInput).then(()=> {
-			if (this.args.credential) credentialsInput.value = this.args.credential;
+			if (this.args.credential) {
+				credentialsInput.value = this.args.credential;
+			}
 		});
 
 		this.AddDropTarget(dialogBox, {
@@ -670,6 +677,7 @@ class Vnc extends Window {
 			UpdateFields();
 			ListMachines();
 		};
+
 		hostInput.onchange = usernameInput.onchange = passwordInput.onchange = credentialsInput.onchange = ListMachines;
 		hostInput.oninput = usernameInput.oninput = passwordInput.oninput = UpdateOkState;
 		vmSelect.onchange = UpdateOkState;
@@ -685,11 +693,19 @@ class Vnc extends Window {
 			this.args.vm = vmSelect.value;
 
 			const name = vmSelect.selectedOptions[0]?.dataset.name;
-			if (name) this.args.vmName = name;
-			else delete this.args.vmName;
+			if (name) {
+				this.args.vmName = name;
+			}
+			else {
+				delete this.args.vmName;
+			}
 
-			if (thumbprint) this.args.thumbprint = thumbprint;
-			else delete this.args.thumbprint;
+			if (thumbprint) {
+				this.args.thumbprint = thumbprint;
+			}
+			else {
+				delete this.args.thumbprint;
+			}
 
 			if (methodBox.index === 0) {
 				this.KeepTypedCredentials(usernameInput.value, passwordInput.value, rememberPasswordToggle.checkbox.checked);
@@ -707,8 +723,12 @@ class Vnc extends Window {
 
 		hostInput.onkeydown = usernameInput.onkeydown = passwordInput.onkeydown = event=> {
 			if (event.key !== "Enter") return;
-			if (!okButton.disabled) okButton.click();
-			else ListMachines();
+			if (!okButton.disabled) {
+				okButton.click();
+			}
+			else {
+				ListMachines();
+			}
 		};
 
 		ShowMessage(null);
@@ -718,10 +738,10 @@ class Vnc extends Window {
 		dialogBox.style.transition = "transform .2s, max-height .2s";
 
 		setTimeout(()=> {
-			const input = hostInput.value.trim().length === 0 ? hostInput
-				: methodBox.index === 1 ? vmSelect
-				: usernameInput.value.length === 0 ? usernameInput
-				: passwordInput;
+			const input = hostInput.value.trim().length === 0
+				? hostInput : methodBox.index === 1
+				? vmSelect : usernameInput.value.length === 0
+				? usernameInput : passwordInput;
 			input.focus();
 		}, 200);
 	}
@@ -765,6 +785,7 @@ class Vnc extends Window {
 		const usernameInput = CreateRow("Username:", "text", this.args.credential ? "" : this.username ?? "");
 		usernameInput.placeholder = "optional";
 		usernameInput.autocomplete = "off";
+
 		const passwordInput = CreateRow("Password:", "password", this.args.credential ? "" : this.password ?? "");
 		innerBox.append(usernameInput.parentElement, passwordInput.parentElement);
 
@@ -784,8 +805,12 @@ class Vnc extends Window {
 
 			//a remembered password follows the one typed here
 			if ("password" in this.args) {
-				if (this.password !== null) this.args.password = this.password;
-				else delete this.args.password;
+				if (this.password !== null) {
+					this.args.password = this.password;
+				}
+				else {
+					delete this.args.password;
+				}
 			}
 
 			dialog.Close();
@@ -906,10 +931,10 @@ class Vnc extends Window {
 
 			display.clipViewport = true;
 			display.viewportChangeSize(screen.width, screen.height);
+
 			const viewport = display._viewportLoc;
 			display.viewportChangePos(screen.x - viewport.x, screen.y - viewport.y);
 
-			//clipping can show or hide the scrollbars, as in noVNC
 			if (!wasClipping) rfb._saveExpectedClientSize();
 		};
 	}
@@ -917,6 +942,7 @@ class Vnc extends Window {
 	//ExtendedDesktopSize: count, padding, then 16 bytes per screen (id, x, y, width, height, flags)
 	static PeekScreenLayout(sock) {
 		if (sock.rQwait("ExtendedDesktopSize", 4)) return null;
+
 		const count = sock.rQpeek8();
 		const length = 4 + count * 16;
 		if (sock.rQwait("ExtendedDesktopSize", length)) return null;
@@ -974,8 +1000,12 @@ class Vnc extends Window {
 	//null shows all screens, the choice is kept in the args so a restored window keeps it
 	SelectScreen(index) {
 		this.screenIndex = index;
-		if (index === null) delete this.args.screen;
-		else this.args.screen = index;
+		if (index === null) {
+			delete this.args.screen;
+		}
+		else {
+			this.args.screen = index;
+		}
 
 		this.UpdateScreenMenu();
 		this.ApplyScreen();
@@ -990,7 +1020,9 @@ class Vnc extends Window {
 	ToggleScaling() {
 		this.scaleViewport = !this.scaleViewport;
 		this.fitButton.style.borderBottom = this.scaleViewport ? "3px solid rgb(192,192,192)" : "none";
-		if (this.rfb) this.rfb.scaleViewport = this.scaleViewport;
+		if (this.rfb) {
+			this.rfb.scaleViewport = this.scaleViewport;
+		}
 	}
 
 	ToggleViewOnly() {
@@ -1000,7 +1032,10 @@ class Vnc extends Window {
 		this.metaButton.disabled = this.viewOnly;
 		this.sendTextButton.disabled = this.viewOnly;
 
-		if (this.rfb) this.rfb.viewOnly = this.viewOnly;
+		if (this.rfb) {
+			this.rfb.viewOnly = this.viewOnly;
+		}
+
 		this.viewOnlyButton.style.borderBottom = this.viewOnly ? "3px solid rgb(192,192,192)" : "none";
 
 		//before the handshake is through, the gateway would read text as RFB
@@ -1259,6 +1294,7 @@ class VncRecording extends Vnc {
 			this.statusBox.textContent = ex.message;
 			return;
 		}
+
 		this.rfb = rfb;
 
 		this.HookScreens(rfb);
@@ -1286,7 +1322,10 @@ class VncRecording extends Vnc {
 
 		rfb.addEventListener("credentialsrequired", ()=> {
 			if (this.rfb !== rfb) return;
-			try { rfb.sendCredentials({ username: "", password: "" }); } catch {} //a recorded Mac asks for a username too
+			try {
+				rfb.sendCredentials({ username: "", password: "" });
+			}
+			catch {} //a recorded Mac asks for a username too
 		});
 
 		controlSocket.onopen = ()=> {
@@ -1309,7 +1348,11 @@ class VncRecording extends Vnc {
 
 	TeardownPlayback() {
 		if (this.controlSocket) {
-			try { this.controlSocket.close(); } catch {}
+			try {
+				this.controlSocket.close();
+			}
+			catch {}
+
 			this.controlSocket = null;
 		}
 

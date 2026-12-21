@@ -285,7 +285,7 @@ class View extends Window {
 			newAttribute.textContent = "";
 			newAttribute.style.height = "0px";
 			newAttribute.style.minHeight = "0px";
-			setTimeout(()=> this.attributes.removeChild(newAttribute), 200);
+			setTimeout(()=> newAttribute.remove(), 200);
 		};
 
 		if (name.toLowerCase().includes("password") && !editMode) {
@@ -339,7 +339,7 @@ class View extends Window {
 							preview.textContent = "";
 							preview.style.display = "none";
 							showButton.style.display = "inline-block";
-							valueContainer.removeChild(countdown);
+							countdown.remove();
 						}
 					}, 20_000);
 				}
@@ -366,7 +366,6 @@ class View extends Window {
 			};
 		}
 		else if (Vault.IsReferenceAttribute(name) && !editMode) {
-
 			valueBox.style.display = "none";
 
 			const showButton = document.createElement("input");
