@@ -3724,9 +3724,9 @@ class Ares extends Window {
 			header.appendChild(cell);
 		}
 
-		const body = table.createTBody();
+		const entries = table.createTBody();
 		for (const row of rows) {
-			const line = body.insertRow();
+			const line = entries.insertRow();
 			for (const value of row) {
 				line.insertCell().textContent = value;
 			}
@@ -3795,22 +3795,28 @@ class Ares extends Window {
 
 		if (hosts.length) {
 			const columns = ["Address", "Name", "MAC address", "Manufacturer", "Services"];
-			if (compared) columns.push("Device");
+			if (compared) {
+				columns.push("Device");
+			}
 
 			body.appendChild(Ares.CreateToolTable(doc, columns, hosts.map(host=> {
-				const row = [host.ip, host.name, host.mac, host.manufacturer, Array.isArray(host.services) ? host.services.join(", ") : host.services].map(value=> String(value ?? ""));
+				const row = [host.ip, host.name, host.mac, host.manufacturer, Array.isArray(host.services) ? host.services.join(", ") : host.services];
 				//a device found by its MAC address has another IP address in the database
-				if (compared) row.push(host.device ? `${host.device}${host.match === "mac" ? " (by MAC)" : ""}` : "");
-				return row;
+				if (compared) {
+					row.push(host.device && `${host.device}${host.match === "mac" ? " (by MAC)" : ""}`);
+				}
+				return row.map(value=> String(value ?? ""));
 			})));
 		}
 
+		//a long result loses its last hosts, see FitResult
 		const total = typeof result.total === "number" ? result.total : hosts.length;
-		const unknown = (hosts.length - known).toLocaleString();
-		const summary = !total ? "No hosts found"
-			: hosts.length < total ? [`${hosts.length.toLocaleString()} of ${total.toLocaleString()} hosts shown`, compared ? `${unknown} of them not in the devices database` : null].filter(Boolean).join(", ")
-			: [`${total.toLocaleString()} ${total === 1 ? "host" : "hosts"}`, compared ? `${unknown} not in the devices database` : null].filter(Boolean).join(", ");
-		body.appendChild(Ares.CreateToolNote(doc, summary));
+		const shown = hosts.length < total;
+		const summary = !total ? ["No hosts found"] : [
+			shown ? `${hosts.length.toLocaleString()} of ${total.toLocaleString()} hosts shown` : `${total.toLocaleString()} ${total === 1 ? "host" : "hosts"}`,
+			compared ? `${(hosts.length - known).toLocaleString()}${shown ? " of them" : ""} not in the devices database` : null
+		];
+		body.appendChild(Ares.CreateToolNote(doc, summary.filter(Boolean).join(", ")));
 	}
 
 	static RenderPortScanResult(doc, body, args, result) {
@@ -5170,8 +5176,8 @@ class Ares extends Window {
 	//An SVG code block shows as the image it draws, or as code until it parses, such as while it streams. A diagram already drawn
 	//in element is kept as the reply streams on, decoded, and zoomed when it is. The browser logs an error for each SVG it fails to
 	//parse, so one is parsed only once its <svg> element closes, and one that still fails is not parsed again.
-	//A chart code block shows as the chart its JSON describes, once it does. Code is each code block's {lang, text}, or null when it
-	//draws nothing.
+	//A chart code block shows as the chart its JSON describes, once it does. Diagrams has each code block's {lang, text}, in order,
+	//or null for one that draws nothing.
 	static AddDiagrams(fragment, diagrams, element, owner) {
 		const blocks = fragment.querySelectorAll("pre");
 		if (blocks.length !== diagrams.length) return;
@@ -5321,7 +5327,8 @@ class Ares extends Window {
 	}
 
 	//The chart a chart code block's JSON describes, or null while it is none, such as while it streams. It takes what small models
-	//often write: a trailing comma, a number in quotes, or one series as values with no series.
+	//often write: a trailing comma, a number in quotes, one series as values with no series, a donut for a pie, or a pie's parts
+	//each as a series of one value.
 	static ParseChart(json) {
 		let spec = null;
 		for (const text of [json, json.replace(/,(\s*[\]}])/g, "$1")]) {
@@ -5349,6 +5356,7 @@ class Ares extends Window {
 			labels = series.map((entry, i)=> entry?.name ?? labels[i] ?? i + 1);
 			series = [{values:series.map(One)}];
 		}
+
 		if (series.length === 0 || series.length > Ares.CHART.colors.length) return null;
 
 		const count = Math.max(labels.length, ...series.map(entry=> Array.isArray(entry?.values) ? entry.values.length : 0));
@@ -5402,6 +5410,7 @@ class Ares extends Window {
 		const height = chart.type === "bar" ? Ares.ChartBars(parts, chart, top)
 			: chart.type === "pie" ? Ares.ChartPie(parts, chart, top)
 			: Ares.ChartPlot(parts, chart, top);
+
 		return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${width} ${height}" width="${width}" height="${height}" font-family="${font}" font-size="12" fill="${ink}">` +
 			`<title>${WIN.EscapeHtml(chart.title || "Chart")}</title>${parts.join("")}</svg>`;
 	}
@@ -5423,7 +5432,9 @@ class Ares extends Window {
 			parts.push(chart.type === "line"
 				? `<line x1="${Px(x)}" y1="${y + 9}" x2="${Px(x + 12)}" y2="${y + 9}" stroke="${series.color}" stroke-width="2" stroke-linecap="round"/>`
 				: `<rect x="${Px(x + 1)}" y="${y + 4}" width="10" height="10" rx="2" fill="${series.color}"/>`);
+
 			parts.push(Ares.ChartText(x + 18, y + 13, name, ` fill="${muted}"`));
+
 			x += itemWidth + 16;
 		}
 

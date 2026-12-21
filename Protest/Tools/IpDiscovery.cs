@@ -50,7 +50,7 @@ internal static class IpDiscovery {
         hostSerializerOptions.Converters.Add(new HostJsonConverter());
     }
 
-    //A network adapter a discovery can run on: one with an IPv4 address that is not loopback, which is the last one it has.
+    //A network adapter a discovery can run on: one with an IPv4 address that is not loopback. Ip is the last IPv4 address it has, and Mask is its mask.
     internal sealed record Adapter(NetworkInterface Nic, IPAddress Ip, IPAddress Mask, int Cidr);
 
     internal static Adapter[] ListAdapters() {
@@ -147,7 +147,7 @@ internal static class IpDiscovery {
 
     //Discovers the hosts on a network adapter's subnets, in two passes, as some answer only the second time. Report gets each host as a JSON
     //message as soon as one step finds it, then what later steps learn of it, such as its name or its services, keyed by its ip.
-    internal static async Task DiscoverAsync(NetworkInterface nic, Func<byte[], Task> report) {
+    private static async Task DiscoverAsync(NetworkInterface nic, Func<byte[], Task> report) {
         ConcurrentDictionary<string, HostEntry> dic = new ConcurrentDictionary<string, HostEntry>();
 
         for (int i = 0; i < 2; i++) {
@@ -202,7 +202,7 @@ internal static class IpDiscovery {
     }
 
     //Adds a discovery's message to the host of its ip: a field keeps the first value it gets, and services add up, comma-separated.
-    internal static void MergeHost(Dictionary<string, HostEntry> hosts, byte[] message) {
+    private static void MergeHost(Dictionary<string, HostEntry> hosts, byte[] message) {
         try {
             using JsonDocument json = JsonDocument.Parse(message);
             JsonElement root = json.RootElement;

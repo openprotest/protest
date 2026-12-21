@@ -19,7 +19,7 @@ internal static partial class Core {
             name      = adapter.Nic.Name,
             address   = $"{adapter.Ip}/{adapter.Cidr}",
             addresses = adapter.Cidr >= 31 ? 0 : (1L << (32 - adapter.Cidr)) - 2 //the scan pings each
-        }).ToArray<object>();
+        }).ToArray();
 
         if (!DiscoveryScans(parameters)) {
             return JsonSerializer.SerializeToUtf8Bytes(new { adapters = listed });
@@ -33,19 +33,17 @@ internal static partial class Core {
 
         IpDiscovery.HostEntry[] hosts = IpDiscovery.DiscoverHosts(chosen.Nic);
 
-        bool devices = Auth.IsAuthorized(ctx, "/db/device/list");
-        Dictionary<string, string> macs = devices ? DeviceMacs() : null;
+        bool compare = Auth.IsAuthorized(ctx, "/db/device/list");
+        Dictionary<string, string> macs = compare ? DeviceMacs() : null;
 
         return JsonSerializer.SerializeToUtf8Bytes(new {
             adapter = $"{chosen.Nic.Name} {chosen.Ip}/{chosen.Cidr}",
             total   = hosts.Length,
             hosts   = hosts.OrderBy(host => AddressOrder(host.ip)).ThenBy(host => host.ip, StringComparer.Ordinal).Select(host => {
-                string file = devices ? Protocols.SenderIndex.Resolve(host.ip) : null;
-                string match = file is null ? null : "ip";
-                if (file is null && devices && MacKey(host.mac) is string mac) {
-                    file = macs.GetValueOrDefault(mac);
-                    match = file is null ? null : "mac";
-                }
+                (string file, string match) = !compare ? default
+                    : Protocols.SenderIndex.Resolve(host.ip) is string byIp ? (byIp, "ip")
+                    : MacKey(host.mac) is string mac && macs.TryGetValue(mac, out string byMac) ? (byMac, "mac")
+                    : default;
 
                 return new {
                     ip           = host.ip,
@@ -58,7 +56,7 @@ internal static partial class Core {
                     match
                 };
             }),
-            devices = devices ? null : "Hosts were not compared with the devices database: that needs access to it."
+            devices = compare ? null : "Hosts were not compared with the devices database: that needs access to it."
         }, monitoringJson);
 
         static string Blank(string value) => String.IsNullOrWhiteSpace(value) ? null : value.Trim();
