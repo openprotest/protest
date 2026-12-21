@@ -1267,7 +1267,7 @@ class Ares extends Window {
 	//a message the user sent: its text, then its files, collapsed to their names
 	static RenderUserMessage(element, text, owner) {
 		const message = Ares.SplitFiles(text);
-		Ares.RenderMarkdown(element, message.text, owner);
+		Ares.RenderMarkdown(element, message.text, owner, false); //SVG the user pastes stays as they wrote it
 
 		for (const file of message.files) {
 			element.appendChild(Ares.CreateFileBlock(element.ownerDocument, file));
@@ -4911,8 +4911,8 @@ class Ares extends Window {
 		state.response.insertBefore(error, state.button);
 	}
 
-	//owner is the window whose preview zooms a diagram
-	static RenderMarkdown(element, text, owner = null) {
+	//owner is the window whose preview zooms a diagram. bareSvg draws SVG markup written outside a code block too, as a model's
+	static RenderMarkdown(element, text, owner = null, bareSvg = true) {
 		element._markdownText = text;
 		element.classList.add("ares-markdown");
 
@@ -4935,7 +4935,7 @@ class Ares extends Window {
 		});
 
 		//the sanitizer drops a code block's language, so it is read from the tokens: one <pre> for each code token, in order
-		const tokens = Ares.markdown.lexer(text);
+		const tokens = Ares.markdown.lexer(bareSvg ? Ares.FenceBareSvg(text) : text);
 		const diagrams = [];
 		Ares.markdown.walkTokens(tokens, token=> {
 			if (token.type === "code") diagrams.push(/^svg(\s|$)/i.test(token.lang ?? "") ? token.text : null);
@@ -4976,19 +4976,108 @@ class Ares extends Window {
 		element.replaceChildren(fragment);
 	}
 
+	//Some models, mostly small local ones, write an SVG as bare markup and not in an svg code block. The text is given back with each
+	//such SVG outside code put in an svg code block, so it draws the same.
+	static FenceBareSvg(text) {
+		if (!/<svg\s/i.test(text)) return text;
+
+		const result = [];
+		let prose = [];
+		let fence = null; //the closing line of the code block the scan is in
+
+		for (const line of text.split("\n")) {
+			if (fence) {
+				result.push(line);
+				if (fence.test(line)) fence = null;
+				continue;
+			}
+
+			const open = /^\s*(`{3,}(?=[^`]*$)|~{3,})/.exec(line);
+			if (!open) {
+				prose.push(line);
+				continue;
+			}
+
+			if (prose.length) {
+				result.push(Ares.FenceBareSvgInProse(prose.join("\n")));
+			}
+
+			prose = [];
+			result.push(line);
+			fence = new RegExp(`^\\s*${open[1][0]}{${open[1].length},}\\s*$`);
+		}
+
+		if (prose.length) {
+			result.push(Ares.FenceBareSvgInProse(prose.join("\n")));
+		}
+		return result.join("\n");
+	}
+
+	//Text with no code blocks. An SVG starts at an <svg tag with attributes, so not where the text names the element, and outside
+	//inline code. It ends at its closing tag, or with the text while it is still open, such as while it streams.
+	static FenceBareSvgInProse(text) {
+		const spans = Array.from(text.matchAll(/(?<!`)(`+)(?!`)[\s\S]*?(?<!`)\1(?!`)/g), match=> [match.index, match.index + match[0].length]);
+		const start = /<svg\s+[\w:-]+\s*=/gi;
+
+		let result = "", from = 0;
+		for (let match; (match = start.exec(text));) {
+			if (spans.some(([first, last])=> match.index >= first && match.index < last)) continue;
+
+			let end = Ares.SvgEnd(text, match.index);
+			if (end < 0) end = text.length;
+
+			const svg = text.slice(match.index, end);
+			const fence = "`".repeat(Math.max(3, ...Array.from(svg.matchAll(/`+/g), run=> run[0].length + 1)));
+
+			result += text.slice(from, match.index);
+			if (result && !result.endsWith("\n")) {
+				result += "\n";
+			}
+
+			result += `${fence}svg\n${svg}\n${fence}`;
+			if (end < text.length && text[end] !== "\n") {
+				result += "\n";
+			}
+
+			from = start.lastIndex = end;
+		}
+
+		return result + text.slice(from);
+	}
+
+	//the index just past the <svg> element that starts at from, or -1 while it is still open
+	static SvgEnd(text, from) {
+		const tags = /<(\/)?svg\b[^>]*?(\/)?>/gi;
+		tags.lastIndex = from;
+		for (let tag, depth = 0; (tag = tags.exec(text));) {
+			depth += tag[1] ? -1 : tag[2] ? 0 : 1;
+			if (depth <= 0) return tag.index + tag[0].length;
+		}
+		return -1;
+	}
+
 	//An SVG code block shows as the image it draws, or as code until it parses, such as while it streams. A diagram already drawn
-	//in element is kept as the reply streams on, decoded, and zoomed when it is.
+	//in element is kept as the reply streams on, decoded, and zoomed when it is. The browser logs an error for each SVG it fails to
+	//parse, so one is parsed only once its <svg> element closes, and one that still fails is not parsed again.
 	static AddDiagrams(fragment, diagrams, element, owner) {
 		const blocks = fragment.querySelectorAll("pre");
 		if (blocks.length !== diagrams.length) return;
 
 		const drawn = new Map(Array.from(element.querySelectorAll(".ares-diagram"), block=> [block._source, block]));
 		diagrams.forEach((source, i)=> {
-			if (source === null) return;
+			if (source === null || element._brokenDiagrams?.has(source)) return;
+
+			const start = source.search(/<svg\b/i);
+			if (start < 0 || Ares.SvgEnd(source, start) < 0) return;
 
 			const block = drawn.get(source) ?? Ares.CreateDiagram(fragment.ownerDocument, source, owner);
 			drawn.delete(source);
-			if (block) blocks[i].replaceWith(block);
+			if (block) {
+				blocks[i].replaceWith(block);
+			}
+			else {
+				(element._brokenDiagrams ??= new Set()).add(source);
+			}
 		});
 	}
 
