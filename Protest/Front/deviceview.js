@@ -771,6 +771,32 @@ class DeviceView extends View {
 					printTestButton.removeAttribute("busy");
 				};
 			}
+
+			if (host && this.link.type?.v.toLowerCase() === "hypervisor") { //the consoles of its VMs
+				if (ports.includes(Rdp.HYPERV_PORT)) {
+					const consoleButton = this.CreateSideButton("mono/hypervisorconsole.svg", "Hyper-V console");
+					consoleButton.onclick = ()=> new Rdp({hyperv:true, host:host, file:this.args.file});
+				}
+
+				//443 can be any web server: ESXi also listens on 902, XCP-ng on no port of its own
+				const isListening = {
+					proxmox: ports.includes(Vnc.CONSOLES.proxmox.port),
+					esxi   : ports.includes(902),
+					xen    : ports.includes(Vnc.CONSOLES.xen.port) && /xcp|xen/i.test(this.link["operating system"]?.v ?? "")
+				};
+
+				for (const platform in Vnc.CONSOLES) {
+					const port = overwriteProtocol[platform];
+					if (!port && !isListening[platform]) continue;
+
+					const consoleButton = this.CreateSideButton("mono/hypervisorconsole.svg", `${Vnc.CONSOLES[platform].name} console`);
+					consoleButton.onclick = async ()=> {
+						const credential = await this.ResolveCredentialGuid(["credentials"]);
+						if (credential === null) return; //picker cancelled
+						new Vnc({console:platform, host:port ? `${host}:${port}` : host, file:this.args.file, credential:credential});
+					};
+				}
+			}
 		}
 
 		const rtspUrl = this.link["rtsp url"]?.v.trim() ?? "";
@@ -791,22 +817,6 @@ class DeviceView extends View {
 				const credential = await this.ResolveCredentialGuid(["rtsp credentials", "credentials"]);
 				if (credential === null) return; //picker cancelled
 				new Rtsp({ url: url, credential: credential });
-			};
-		}
-
-		const operatingSystem = this.link["operating system"]?.v?.toLowerCase() ?? "";
-		if (host && this.link.type?.v.toLowerCase() === "hypervisor" && (operatingSystem.length === 0 || /windows|hyper-v/.test(operatingSystem))) { //the consoles of its VMs
-			const consoleButton = this.CreateSideButton("mono/hypervisorconsole.svg", "Hyper-V console");
-			consoleButton.onclick = ()=> new Rdp({hyperv:true, host:host, file:this.args.file});
-		}
-
-		const platform = /proxmox/.test(operatingSystem) ? "proxmox" : /xcp|xen/.test(operatingSystem) ? "xen" : /esx|vmware|vsphere/.test(operatingSystem) ? "esxi" : null;
-		if (host && this.link.type?.v.toLowerCase() === "hypervisor" && platform) { //the consoles of its VMs, through its API
-			const consoleButton = this.CreateSideButton("mono/hypervisorconsole.svg", `${Vnc.CONSOLES[platform].name} console`);
-			consoleButton.onclick = async ()=> {
-				const credential = await this.ResolveCredentialGuid(["credentials"]);
-				if (credential === null) return; //picker cancelled
-				new Vnc({console:platform, host:host, file:this.args.file, credential:credential});
 			};
 		}
 

@@ -11,7 +11,7 @@ namespace Protest.Tools;
 
 internal static partial class PortScan {
     public static readonly short[] BASIC_PORTS = {
-        21, 22, 23, 25, 53, 67, 80, 110, 135, 139, 170, 239, 389, 443, 445, 515, 631, 636, 853, 990, 992, 993, 995, 3389, 5900, 5985, 5986, 6789, 7442, 7550, 8080, 8443, 9100, 10001, 21118
+        21, 22, 23, 25, 53, 67, 80, 110, 135, 139, 170, 239, 389, 443, 445, 515, 631, 636, 853, 902, 990, 992, 993, 995, 2179, 3389, 5900, 5985, 5986, 6789, 7442, 7550, 8006, 8080, 8443, 9100, 10001, 21118
     };
 
     /*
@@ -121,6 +121,7 @@ internal static partial class PortScan {
                {995,  "POP3 over SSL/TSL"},
                {1433, "MS-SQL, Microsoft SQL server"},
                {2049, "NFS, Network File System"},
+               {2179, "Hyper-V console"},
                {3260, "iSCSI"},
                {3269, "LDAP over SSL"},
                {3389, "RDP, Remote Desktop Protocol"},
@@ -146,6 +147,7 @@ internal static partial class PortScan {
                {7442, "UniFi Camera Management"},
                {7447, "UniFi RTSP, Real Time Streaming Protocol"},
                {7680, "WUDO, Windows Update Delivery Optimization"},
+               {8006, "Proxmox VE"},
                {8080, "HTTP alternate, Hypertext Transfer Protocol"},
                {8291, "Mikrotik RouterOS Winbox"},
                {8443, "HTTP over SSL/TSL alternate"},

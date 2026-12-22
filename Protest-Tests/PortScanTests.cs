@@ -1,5 +1,6 @@
 using System.Net;
 using System.Net.Sockets;
+using Protest.Tasks;
 using Protest.Tools;
 
 namespace Protest.Tests;
@@ -134,6 +135,38 @@ public class PortScanTests {
     private Task Report(int[] ports) {
         reported.AddRange(ports);
         return Task.CompletedTask;
+    }
+
+    //A fetch saves the ports once the scan is over: whatever it saves before is missing its ports, and the device its buttons.
+    [TestCase(true)]
+    [TestCase(false)]
+    public async Task AFetchWaitsForItsPortScan(bool asynchronous) {
+        List<TcpListener> listeners = new List<TcpListener>();
+        try {
+            foreach (short port in PortScan.BASIC_PORTS.Where(port => port > 1023)) {
+                TcpListener listener = new TcpListener(IPAddress.Loopback, port);
+                try {
+                    listener.Start();
+                    listeners.Add(listener);
+                }
+                catch (SocketException) { } //in use
+            }
+
+            string[] expected = listeners.Select(listener => ((IPEndPoint)listener.LocalEndpoint).Port.ToString()).ToArray();
+
+            var fetches = await Task.WhenAll(Enumerable.Range(0, 8).Select(_ => Task.Run(() =>
+                Fetch.SingleDevice("127.0.0.1", true, false, false, null, "basic", new Fetch.IntegrationSelectors(), asynchronous, CancellationToken.None))));
+
+            Assert.Multiple(() => {
+                Assert.That(expected, Is.Not.Empty);
+                foreach (var data in fetches) {
+                    Assert.That(data.TryGetValue("ports", out string[]? ports) ? ports[0].Split("; ") : [], Is.SupersetOf(expected));
+                }
+            });
+        }
+        finally {
+            foreach (TcpListener listener in listeners) listener.Stop();
+        }
     }
 
     private static TcpListener Listen(out int port) {

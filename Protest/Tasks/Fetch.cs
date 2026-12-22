@@ -230,12 +230,12 @@ internal static class Fetch {
 
         StringBuilder portsBuilder = new StringBuilder();
         if (argPortScan is not null) {
-            tPortScan = new Task(async () => {
+            tPortScan = new Task(() => { //not async, its caller would not wait for the ports
 
                 switch (argPortScan) {
 
                 case "wellknown": {
-                    bool[] ports = await PortScan.PortsScanAsync(target, 1, 1023, 500, token);
+                    bool[] ports = PortScan.PortsScanAsync(target, 1, 1023, 500, token).GetAwaiter().GetResult();
                     for (int i = 0; i < ports.Length; i++) {
                         if (!ports[i]) continue;
                         portsBuilder.Append(portsBuilder.Length == 0 ? i + 1 : $"; {i + 1}");
@@ -244,7 +244,7 @@ internal static class Fetch {
                 }
 
                 case "extended": {
-                    bool[] ports = await PortScan.PortsScanAsync(target, 1, 8191, 500, token);
+                    bool[] ports = PortScan.PortsScanAsync(target, 1, 8191, 500, token).GetAwaiter().GetResult();
                     for (int i = 0; i < ports.Length; i++) {
                         if (!ports[i]) continue;
                         portsBuilder.Append(portsBuilder.Length == 0 ? i + 1 : $"; {i + 1}");
@@ -254,7 +254,7 @@ internal static class Fetch {
 
                 default: {
                     short[] portsPool = PortScan.BASIC_PORTS;
-                    bool[] ports = await PortScan.PortsScanAsync(target, portsPool, 1000, token);
+                    bool[] ports = PortScan.PortsScanAsync(target, portsPool, 1000, token).GetAwaiter().GetResult();
                     for (int i = 0; i < ports.Length; i++) {
                         if (!ports[i]) continue;
                         portsBuilder.Append(portsBuilder.Length == 0 ? portsPool[i] : $"; {portsPool[i]}");

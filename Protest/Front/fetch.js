@@ -341,7 +341,7 @@ class Fetch extends Tabs {
 
 		this.portScanInput.onchange = ()=> {
 			this.portScanCommentLabel.textContent = {
-				"basic"      : "Only common protocols (34)",
+				"basic"      : "Only common protocols (38)",
 				"wellknown"  : "TCP ports 1 - 1023",
 				"extended"   : "TCP ports 1 - 8191",
 				"registered" : "TCP ports 1024 - 49151 (slow)",
