@@ -1282,25 +1282,28 @@ class Window {
 		return {checkbox: checkbox, label: label};
 	}
 
-	//A connect dialog of rows, each a label and its field, which a row's Show hides together.
 	DialogRows(dialog) {
 		const {innerBox} = dialog;
 		innerBox.parentElement.style.maxWidth = "520px";
 		innerBox.parentElement.parentElement.onclick = event=> event.stopPropagation();
 
-		innerBox.style.display = "grid";
-		innerBox.style.gridTemplateColumns = "124px minmax(50px, 360px)";
-		innerBox.style.gridAutoRows = "minmax(36px, auto)";
-		innerBox.style.alignItems = "center";
-		innerBox.style.alignContent = "start";
 		innerBox.style.padding = "20px";
 
-		return (text, input)=> {
+		const rowsBox = document.createElement("div");
+		rowsBox.style.display = "grid";
+		rowsBox.style.gridTemplateColumns = "124px minmax(50px, 360px)";
+		rowsBox.style.gridAutoRows = "minmax(36px, auto)";
+		rowsBox.style.alignItems = "center";
+		innerBox.appendChild(rowsBox);
+
+		const CreateRow = (text, input)=> {
 			const label = document.createElement("div");
 			label.textContent = text;
-			innerBox.append(label, input);
+			rowsBox.append(label, input);
 			return { label:label, Show:visible=> label.style.display = input.style.display = visible ? "" : "none" };
 		};
+
+		return {rowsBox:rowsBox, CreateRow:CreateRow};
 	}
 
 	//Remember password, with the remembered one filled in.

@@ -796,13 +796,13 @@ class DeviceView extends View {
 
 		const operatingSystem = this.link["operating system"]?.v?.toLowerCase() ?? "";
 		if (host && this.link.type?.v.toLowerCase() === "hypervisor" && (operatingSystem.length === 0 || /windows|hyper-v/.test(operatingSystem))) { //the consoles of its VMs
-			const consoleButton = this.CreateSideButton("mono/hypervisor.svg", "Hyper-V console");
+			const consoleButton = this.CreateSideButton("mono/hypervisorconsole.svg", "Hyper-V console");
 			consoleButton.onclick = ()=> new Rdp({hyperv:true, host:host, file:this.args.file});
 		}
 
-		const platform = /proxmox/.test(operatingSystem) ? "proxmox" : /xcp|xen/.test(operatingSystem) ? "xen" : null;
+		const platform = /proxmox/.test(operatingSystem) ? "proxmox" : /xcp|xen/.test(operatingSystem) ? "xen" : /esx|vmware|vsphere/.test(operatingSystem) ? "esxi" : null;
 		if (host && this.link.type?.v.toLowerCase() === "hypervisor" && platform) { //the consoles of its VMs, through its API
-			const consoleButton = this.CreateSideButton("mono/hypervisor.svg", platform === "proxmox" ? "Proxmox console" : "XCP-ng console");
+			const consoleButton = this.CreateSideButton("mono/hypervisorconsole.svg", `${Vnc.CONSOLES[platform].name} console`);
 			consoleButton.onclick = async ()=> {
 				const credential = await this.ResolveCredentialGuid(["credentials"]);
 				if (credential === null) return; //picker cancelled

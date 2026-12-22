@@ -2,7 +2,6 @@ using System.Collections.Generic;
 using System.IO;
 using System.Net;
 using System.Net.Http;
-using System.Net.WebSockets;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using System.Threading;
@@ -68,21 +67,10 @@ internal static partial class VmConsole {
             string vncPort = Text(proxy, "port") ?? throw new ConsoleException("The host did not open the console");
             string vncTicket = Text(proxy, "ticket") ?? throw new ConsoleException("The host did not open the console");
 
-            ClientWebSocket socket = new ClientWebSocket();
-            socket.Options.AddSubProtocol("binary");
-            socket.Options.RemoteCertificateValidationCallback = trust.Validate;
-            socket.Options.SetRequestHeader(authorization.name, authorization.value);
-
-            try {
-                await socket.ConnectAsync(new Uri($"wss://{Authority(host, port)}/{path}/vncwebsocket?port={Uri.EscapeDataString(vncPort)}&vncticket={Uri.EscapeDataString(vncTicket)}"), token);
-            }
-            catch {
-                socket.Dispose();
-                throw;
-            }
+            Stream stream = await OpenWebSocket($"{path}/vncwebsocket?port={Uri.EscapeDataString(vncPort)}&vncticket={Uri.EscapeDataString(vncTicket)}", authorization, token);
 
             //older hosts have no password of its own, the ticket starts with it
-            return (WebSocketStream.Create(socket, WebSocketMessageType.Binary, ownsWebSocket: true), Text(proxy, "password") ?? vncTicket);
+            return (stream, Text(proxy, "password") ?? vncTicket);
         }
 
         private async Task<JsonElement> Get(string path, CancellationToken token) {

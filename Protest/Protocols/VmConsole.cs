@@ -13,11 +13,12 @@ using System.Text.Json;
 using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
+using System.Xml;
 
 namespace Protest.Protocols;
 
-//The VM consoles that Proxmox VE and XCP-ng (or XenServer) hand out through their APIs: a VNC server, which the VNC
-//gateway logs in to. The gateway logs in to the API with the user's account, which never reaches the browser.
+//The VM consoles that Proxmox VE, VMware ESXi and XCP-ng (or XenServer) hand out through their APIs: a VNC server, which
+//the VNC gateway logs in to. The gateway logs in to the API with the user's account, which never reaches the browser.
 internal static partial class VmConsole {
     private const int TIMEOUT = 20_000;
 
@@ -26,6 +27,7 @@ internal static partial class VmConsole {
 
     private static readonly Dictionary<string, Platform> platforms = new Dictionary<string, Platform> {
         ["proxmox"] = new Platform("Proxmox", 8006, (host, port, thumbprint) => new Proxmox(host, port, thumbprint)),
+        ["esxi"]    = new Platform("ESXi",    443,  (host, port, thumbprint) => new Esxi(host, port, thumbprint)),
         ["xen"]     = new Platform("XCP-ng",  443,  (host, port, thumbprint) => new Xen(host, port, thumbprint))
     };
 
@@ -115,6 +117,23 @@ internal static partial class VmConsole {
         //The VM's VNC server, and the password it asks for, if any.
         internal Task<(Stream stream, string password)> OpenConsole(string vm, CancellationToken token) => Guard(() => OpenConsoleCore(vm, token));
 
+        //A console behind a websocket of the API's own host.
+        protected async Task<Stream> OpenWebSocket(string path, (string name, string value)? header, CancellationToken token) {
+            ClientWebSocket socket = new ClientWebSocket();
+            try {
+                socket.Options.AddSubProtocol("binary");
+                socket.Options.RemoteCertificateValidationCallback = trust.Validate;
+                if (header is not null) socket.Options.SetRequestHeader(header.Value.name, header.Value.value);
+
+                await socket.ConnectAsync(new Uri($"wss://{Authority(host, port)}/{path}"), token);
+                return WebSocketStream.Create(socket, WebSocketMessageType.Binary, ownsWebSocket: true);
+            }
+            catch {
+                socket.Dispose();
+                throw;
+            }
+        }
+
         public virtual ValueTask DisposeAsync() {
             client.Dispose();
             return ValueTask.CompletedTask;
@@ -140,7 +159,7 @@ internal static partial class VmConsole {
             catch (Exception ex) when (ex is WebSocketException or IOException or SocketException or AuthenticationException) {
                 throw new ConsoleException($"The console could not be opened: {ex.Message}");
             }
-            catch (Exception ex) when (ex is JsonException or InvalidOperationException or KeyNotFoundException or FormatException) {
+            catch (Exception ex) when (ex is JsonException or XmlException or InvalidOperationException or KeyNotFoundException or FormatException) {
                 throw new ConsoleException("The host's answer was not understood");
             }
         }

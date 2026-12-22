@@ -7,6 +7,7 @@ class Vnc extends Window {
 	//the hypervisors whose APIs open their VMs' consoles, a VNC server for the gateway to log in to
 	static CONSOLES = {
 		proxmox: { name:"Proxmox", port:8006, username:"root@pam, or a token: user@pam!name", usernameTip:"An account of the Proxmox host, with its realm, or an API token with its secret for a password" },
+		esxi   : { name:"ESXi",    port:443,  username:"root", usernameTip:"An account of the ESXi host itself, not of its vCenter" },
 		xen    : { name:"XCP-ng",  port:443,  username:"root", usernameTip:"An account of the pool master of XCP-ng or XenServer" }
 	};
 
@@ -35,7 +36,7 @@ class Vnc extends Window {
 
 		this.console = Vnc.CONSOLES[this.args.console] ?? null;
 		this.SetTitle(this.console ? `${this.console.name} console` : "VNC");
-		this.SetIcon(this.console ? "mono/hypervisor.svg" : "mono/vnc.svg");
+		this.SetIcon(this.console ? "mono/hypervisorconsole.svg" : "mono/vnc.svg");
 
 		this.SetupToolbar();
 
@@ -503,7 +504,7 @@ class Vnc extends Window {
 		okButton.value = "Connect";
 
 		const dialogBox = innerBox.parentElement;
-		const CreateRow = this.DialogRows(dialog);
+		const {rowsBox, CreateRow} = this.DialogRows(dialog);
 
 		//why the listing failed, or else the last connection
 		const message = document.createElement("div");
@@ -511,7 +512,7 @@ class Vnc extends Window {
 		message.style.padding = "4px 0 8px 0";
 		message.style.fontWeight = "600";
 		message.style.overflowWrap = "anywhere";
-		innerBox.appendChild(message);
+		rowsBox.appendChild(message);
 
 		const methodBox = new FewBox(["Manual", "Credentials"]);
 		methodBox.Select(this.args.credential ? 1 : 0);
@@ -535,7 +536,7 @@ class Vnc extends Window {
 		passwordInput.type = "password";
 		const passwordRow = CreateRow("Password:", passwordInput);
 
-		const rememberPasswordToggle = this.CreateRememberToggle(innerBox, passwordInput);
+		const rememberPasswordToggle = this.CreateRememberToggle(rowsBox, passwordInput);
 		rememberPasswordToggle.label.style.gridColumn = "2";
 		if (!("password" in this.args) && this.password) passwordInput.value = this.password; //typed for this window, until it closes
 
@@ -554,7 +555,7 @@ class Vnc extends Window {
 		certificateRow.label.style.alignSelf = "start";
 		certificateRow.label.style.paddingTop = "8px";
 
-		const trustToggle = this.CreateToggle("Trust this certificate", false, innerBox);
+		const trustToggle = this.CreateToggle("Trust this certificate", false, rowsBox);
 		trustToggle.label.style.gridColumn = "2";
 
 		let thumbprint = this.args.thumbprint ?? null; //approved

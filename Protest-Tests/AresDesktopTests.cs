@@ -8,6 +8,7 @@ using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using System.Text.Json;
+using System.Xml.Linq;
 using Protest.Http;
 using Protest.Protocols;
 
@@ -1078,6 +1079,141 @@ public class AresDesktopTests {
         });
     }
 
+    private const string ESXI_COOKIE = "vmware_soap_session=\"52a7c1\"";
+
+    //ESXi: vSphere's SOAP, a session in a cookie that the login replaces, the VMs in two pages, and a WebMKS ticket for the
+    //websocket of a VM that runs.
+    private static FakeHttpsHost FakeEsxi(string apiType, ConcurrentQueue<string> calls, Func<WebSocket, FakeHttpsHost.Request, Task> console) => new FakeHttpsHost("CN=esxi1", async request => {
+        if (request.Method == "GET" && request.Path == "/sdk/vimServiceVersions.xml") {
+            return new FakeHttpsHost.Response(200, """<?xml version="1.0" encoding="UTF-8"?><namespaces version="1.0"><namespace><name>urn:vim25</name><version>8.0.3.0</version><priorVersions><version>8.0.2.0</version></priorVersions></namespace></namespaces>""", ContentType: "text/xml");
+        }
+
+        if (request.Method == "GET" && request.Path == "/ticket/9f1c2ab4") {
+            using WebSocket socket = await FakeHttpsHost.AcceptWebSocket(request);
+            await console(socket, request);
+            return null;
+        }
+
+        if (request.Method != "POST" || request.Path != "/sdk" || request.Header("SOAPAction") != "\"urn:vim25/8.0.3.0\"") return new FakeHttpsHost.Response(404, "", "Not Found");
+
+        XNamespace vim = "urn:vim25";
+        XElement call = XElement.Parse(request.Text).Elements().Single().Elements().Single();
+        string method = call.Name.LocalName;
+        string self = call.Element(vim + "_this")!.Value;
+        bool loggedIn = request.Header("Cookie") == ESXI_COOKIE;
+        calls.Enqueue(method);
+
+        static string Vm(string id, string name, string state) => $"""<objects><obj type="VirtualMachine">{id}</obj><propSet><name>name</name><val>{name}</val></propSet><propSet><name>runtime.powerState</name><val>{state}</val></propSet></objects>""";
+
+        (string?, string?) result = (method, self) switch {
+            ("RetrieveServiceContent", "ServiceInstance") => ($"""<returnval><rootFolder type="Folder">ha-folder-root</rootFolder><propertyCollector type="PropertyCollector">ha-property-collector</propertyCollector><viewManager type="ViewManager">ViewManager</viewManager><about><apiType>{apiType}</apiType></about><sessionManager type="SessionManager">ha-sessionmgr</sessionManager></returnval>""", null),
+            ("Login", "ha-sessionmgr") when call.Element(vim + "userName")!.Value == "root" && call.Element(vim + "password")!.Value == "esx<&>pass" => ("<returnval><key>52a7c1</key></returnval>", null),
+            ("Login", _)                                                    => (null, "InvalidLogin"),
+            _ when !loggedIn                                                => (null, "NotAuthenticated"),
+            ("CreateContainerView", "ViewManager")                          => ("""<returnval type="ContainerView">session[52a7c1]view</returnval>""", null),
+            ("RetrievePropertiesEx", "ha-property-collector")               => ($"<returnval><token>1</token>{Vm("12", "web01", "poweredOn")}</returnval>", null),
+            ("ContinueRetrievePropertiesEx", "ha-property-collector")       => ($"<returnval>{Vm("7", "backup", "poweredOff")}</returnval>", null),
+            ("AcquireTicket", "12") when call.Element(vim + "ticketType")!.Value == "webmks" => ("<returnval><ticket>9f1c2ab4</ticket><cfgFile>web01.vmx</cfgFile><port>443</port></returnval>", null),
+            ("AcquireTicket", "7")                                          => (null, "InvalidPowerState"),
+            ("Logout", "ha-sessionmgr")                                     => ("", null),
+            _                                                               => (null, "InvalidRequest")
+        };
+        (string? value, string? fault) = result;
+
+        string body = fault is null
+            ? $"""<{method}Response xmlns="urn:vim25">{value}</{method}Response>"""
+            : $"""<soapenv:Fault><faultcode>ServerFaultCode</faultcode><faultstring>{fault}</faultstring><detail><{fault}Fault xmlns="urn:vim25"/></detail></soapenv:Fault>""";
+        string cookie = method == "Login" && fault is null ? ESXI_COOKIE : "vmware_soap_session=\"anonymous\"";
+
+        return new FakeHttpsHost.Response(fault is null ? 200 : 500, $"""<?xml version="1.0" encoding="UTF-8"?><soapenv:Envelope xmlns:soapenv="http://schemas.xmlsoap.org/soap/envelope/"><soapenv:Body>{body}</soapenv:Body></soapenv:Envelope>""", ContentType: "text/xml; charset=utf-8") {
+            Cookie = method is "RetrieveServiceContent" or "Login" ? $"{cookie}; Path=/; HttpOnly; Secure;" : null
+        };
+    });
+
+    private static async Task<VmConsole.Session> LoginToEsxi(FakeHttpsHost esxi, string password = "esx<&>pass") =>
+        await VmConsole.Login(VmConsole.FindPlatform("esxi"), "127.0.0.1", esxi.Port, "root", password, esxi.Thumbprint, CancellationToken.None);
+
+    //ESXi: the gateway logs in to the host, asks for the VM's ticket and opens its websocket, which has no password. It logs
+    //out with the console.
+    [Test]
+    public async Task TheVncGatewayOpensAnEsxiConsole() {
+        SignIn(Auth.PopulateAccessPath(["vnc:write"]));
+
+        ConcurrentQueue<string> calls = new ConcurrentQueue<string>();
+        TaskCompletionSource<(string protocol, byte[] clientInit)> served = new TaskCompletionSource<(string, byte[])>(TaskCreationOptions.RunContinuationsAsynchronously);
+        using FakeHttpsHost esxi = FakeEsxi("HostAgent", calls, async (socket, request) => {
+            Task Send(byte[] data) => socket.SendAsync(data, WebSocketMessageType.Binary, true, CancellationToken.None);
+
+            await Send("RFB 003.008\n"u8.ToArray());
+            await ReceiveRfb(socket, 12);
+            await Send([1, 1]); //no authentication
+            await ReceiveRfb(socket, 1);
+            await Send([0, 0, 0, 0]);
+            byte[] clientInit = await ReceiveRfb(socket, 1);
+            await Send("hello"u8.ToArray());
+            served.SetResult((request.Header("Sec-WebSocket-Protocol"), clientInit));
+            try {
+                await socket.ReceiveAsync(new byte[1], CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(10)); //until the console closes
+            }
+            catch { }
+        });
+
+        byte[] handshake, serverInit, clientInit;
+        string protocol;
+        using (GatewayWindow window = await OpenWindow("vnc", $"?console=esxi&target=127.0.0.1:{esxi.Port}&vm=12&thumbprint={esxi.Thumbprint}")) {
+            await window.Socket.SendAsync("""{"username":"root","password":"esx<&>pass"}"""u8.ToArray(), WebSocketMessageType.Text, true, CancellationToken.None);
+            handshake = await HandshakeAsNoVnc(window.Socket);
+            await window.Socket.SendAsync(new byte[] { 1 }, WebSocketMessageType.Binary, true, CancellationToken.None); //ClientInit
+            serverInit = await ReceiveRfb(window.Socket, 5);
+            (protocol, clientInit) = await served.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        }
+
+        for (int i = 0; i < 50 && !calls.Contains("Logout"); i++) await Task.Delay(100);
+
+        Assert.Multiple(() => {
+            Assert.That(handshake, Is.EqualTo(NO_AUTHENTICATION));
+            Assert.That(protocol, Is.EqualTo("binary"), "the host refuses a websocket without it");
+            Assert.That(clientInit, Is.EqualTo(new byte[] { 1 }));
+            Assert.That(serverInit, Is.EqualTo("hello"u8.ToArray()));
+            Assert.That(calls, Has.Member("Logout"), "the session ends with the console");
+        });
+    }
+
+    //The list comes in pages, and a VM that is off has no console.
+    [Test]
+    public async Task EsxiListsItsVmsAndOpensOnlyTheRunning() {
+        ConcurrentQueue<string> calls = new ConcurrentQueue<string>();
+        using FakeHttpsHost esxi = FakeEsxi("HostAgent", calls, (_, _) => Task.CompletedTask);
+
+        List<VmConsole.Machine> machines;
+        VmConsole.ConsoleException? off;
+        await using (VmConsole.Session session = await LoginToEsxi(esxi)) {
+            machines = await session.ListMachines(CancellationToken.None);
+            off = Assert.ThrowsAsync<VmConsole.ConsoleException>(() => session.OpenConsole("7", CancellationToken.None));
+        }
+
+        Assert.Multiple(() => {
+            Assert.That(machines, Is.EqualTo(new[] { new VmConsole.Machine("7", "backup", "off"), new VmConsole.Machine("12", "web01", "running") }));
+            Assert.That(off!.Message, Does.Contain("while it runs"));
+            Assert.That(calls.Last(), Is.EqualTo("Logout"));
+        });
+    }
+
+    //A wrong password is told as such, and a vCenter is refused before the account goes to it.
+    [Test]
+    public void EsxiRefusesAWrongPasswordAndAVCenter() {
+        ConcurrentQueue<string> hostCalls = new ConcurrentQueue<string>(), vCenterCalls = new ConcurrentQueue<string>();
+        using FakeHttpsHost esxi = FakeEsxi("HostAgent", hostCalls, (_, _) => Task.CompletedTask);
+        using FakeHttpsHost vCenter = FakeEsxi("VirtualCenter", vCenterCalls, (_, _) => Task.CompletedTask);
+
+        Assert.Multiple(() => {
+            Assert.That(Assert.ThrowsAsync<VmConsole.ConsoleException>(() => LoginToEsxi(esxi, "nope"))!.Message, Is.EqualTo("Invalid username or password"));
+            Assert.That(hostCalls, Has.No.Member("Logout"), "there is no session to end");
+            Assert.That(Assert.ThrowsAsync<VmConsole.ConsoleException>(() => LoginToEsxi(vCenter))!.Message, Does.Contain("vCenter"));
+            Assert.That(vCenterCalls, Has.No.Member("Login"));
+        });
+    }
+
     //XCP-ng: the gateway logs in to the pool master with a vault credential, finds the VM's RFB console, and opens it on the
     //host the VM runs on with an HTTP CONNECT. It trusts that host's certificate as the pool gives it, and logs out with the console.
     [Test]
@@ -1186,7 +1322,7 @@ public class AresDesktopTests {
                 Assert.That(untrusted.GetProperty("certificate").GetProperty("chainError").GetBoolean(), Is.True);
                 Assert.That(requestsBeforeApproval, Is.Zero, "nothing went to the host");
                 Assert.That(wrong.GetProperty("error").GetString(), Is.EqualTo("Invalid username or password"));
-                Assert.That(listed.GetProperty("machines").GetRawText(), Is.EqualTo("""[{"id":"qemu/100","name":"100 web01","state":"running"}]"""));
+                Assert.That(listed.GetProperty("machines").GetRawText(), Is.EqualTo("""[{"id":"qemu/100","name":"web01 (100)","state":"running"}]"""));
             });
         }
         finally {

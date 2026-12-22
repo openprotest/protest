@@ -89,7 +89,7 @@ class Rdp extends Window {
 
 		//a Hyper-V console is the screen of a VM, through its host
 		this.SetTitle(this.args.hyperv ? "Hyper-V console" : "RDP");
-		this.SetIcon(this.args.hyperv ? "mono/hypervisor.svg" : "mono/rdp.svg");
+		this.SetIcon(this.args.hyperv ? "mono/hypervisorconsole.svg" : "mono/rdp.svg");
 
 		this.SetupToolbar();
 
@@ -1007,7 +1007,7 @@ class Rdp extends Window {
 		okButton.value = "Connect";
 
 		const dialogBox = innerBox.parentElement;
-		const CreateRow = this.DialogRows(dialog);
+		const {rowsBox, CreateRow} = this.DialogRows(dialog);
 
 		const hostInput = document.createElement("input");
 		hostInput.type = "text";
@@ -1041,7 +1041,7 @@ class Rdp extends Window {
 		passwordInput.type = "password";
 		CreateRow("Password:", passwordInput);
 
-		const rememberPasswordToggle = this.CreateRememberToggle(innerBox, passwordInput);
+		const rememberPasswordToggle = this.CreateRememberToggle(rowsBox, passwordInput);
 		rememberPasswordToggle.label.style.gridColumn = "2";
 
 		const SelectedVm = ()=> vmSelect.value === BY_ID ? idInput.value.trim() : vmSelect.value;

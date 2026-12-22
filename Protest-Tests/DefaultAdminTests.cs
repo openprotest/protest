@@ -38,7 +38,7 @@ public class DefaultAdminTests {
     [Test]
     public void PasswordIsRandom() {
         string password = Auth.EnsureDefaultAdmin();
-        Assert.That(password, Does.Match("^[0-9A-F]{8}(-[0-9A-F]{8}){3}$"));
+        Assert.That(password, Does.Match("^[0-9A-F]{32}$")); //128 bits
     }
 
     [Test]

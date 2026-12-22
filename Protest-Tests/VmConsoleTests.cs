@@ -7,6 +7,7 @@ using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using System.Text.Json;
+using System.Xml.Linq;
 using Protest.Protocols;
 
 namespace Protest.Tests;
@@ -20,7 +21,9 @@ internal sealed class FakeHttpsHost : IDisposable {
         internal string Header(string name) => Headers.TryGetValue(name, out string? value) ? value : String.Empty;
     }
 
-    internal sealed record Response(int Status, string Body, string Reason = "OK", string ContentType = "application/json");
+    internal sealed record Response(int Status, string Body, string Reason = "OK", string ContentType = "application/json") {
+        internal string? Cookie { get; init; }
+    }
 
     private readonly TcpListener listener = new TcpListener(IPAddress.Loopback, 0);
     private readonly Func<Request, Task<Response?>> handler;
@@ -63,7 +66,7 @@ internal sealed class FakeHttpsHost : IDisposable {
                     if (response is null) return; //the handler had the connection
 
                     byte[] body = Encoding.UTF8.GetBytes(response.Body);
-                    await ssl.WriteAsync(Encoding.ASCII.GetBytes($"HTTP/1.1 {response.Status} {response.Reason}\r\nContent-Type: {response.ContentType}\r\nContent-Length: {body.Length}\r\n\r\n"));
+                    await ssl.WriteAsync(Encoding.ASCII.GetBytes($"HTTP/1.1 {response.Status} {response.Reason}\r\nContent-Type: {response.ContentType}\r\nContent-Length: {body.Length}\r\n{(response.Cookie is null ? "" : $"Set-Cookie: {response.Cookie}\r\n")}\r\n"));
                     await ssl.WriteAsync(body);
                     await ssl.FlushAsync();
                 }
@@ -107,7 +110,7 @@ internal sealed class FakeHttpsHost : IDisposable {
     }
 }
 
-//The VM consoles of Proxmox VE and XCP-ng: what their APIs list, and what the gateway trusts.
+//The VM consoles of Proxmox VE, ESXi and XCP-ng: what their APIs list, and what the gateway trusts.
 public class VmConsoleTests {
 
     //Proxmox lists the cluster's nodes and storage among its resources, and a VM's template: the VMs and containers stay,
@@ -138,6 +141,34 @@ public class VmConsoleTests {
     [TestCase("qemu/100/../../access", false)]
     public void Proxmox_GuestIds_AreTypeAndNumber(string id, bool valid) {
         Assert.That(VmConsole.Proxmox.GuestId().IsMatch(id), Is.EqualTo(valid));
+    }
+
+    //vSphere escapes the slashes and the percent signs of a name, and gives none for a VM it can't read.
+    [Test]
+    public void Esxi_ListsTheHostsVms_ByName() {
+        XElement records = XElement.Parse("""
+            <returnval xmlns="urn:vim25">
+                <objects><obj type="VirtualMachine">12</obj><propSet><name>config.template</name><val>false</val></propSet><propSet><name>name</name><val>web01</val></propSet><propSet><name>runtime.powerState</name><val>poweredOn</val></propSet></objects>
+                <objects><obj type="VirtualMachine">3</obj><propSet><name>config.template</name><val>true</val></propSet><propSet><name>name</name><val>debian</val></propSet><propSet><name>runtime.powerState</name><val>poweredOff</val></propSet></objects>
+                <objects><obj type="VirtualMachine">7</obj><propSet><name>config.template</name><val>false</val></propSet><propSet><name>name</name><val>Backup %2f 100%25</val></propSet><propSet><name>runtime.powerState</name><val>poweredOff</val></propSet></objects>
+                <objects><obj type="VirtualMachine">9</obj><propSet><name>runtime.powerState</name><val>suspended</val></propSet></objects>
+            </returnval>
+            """);
+
+        Assert.That(VmConsole.Esxi.ParseMachines(records.Elements()), Is.EqualTo(new[] {
+            new VmConsole.Machine("9", "9", "suspended"),
+            new VmConsole.Machine("7", "Backup / 100%", "off"),
+            new VmConsole.Machine("12", "web01", "running")
+        }));
+    }
+
+    [TestCase("<faultstring>Cannot complete login due to an incorrect user name or password.</faultstring><detail><InvalidLoginFault xmlns='urn:vim25'/></detail>", "Invalid username or password")]
+    [TestCase("<faultstring>The attempted operation cannot be performed in the current state (Powered off).</faultstring><detail><InvalidPowerStateFault xmlns='urn:vim25'/></detail>", "The VM has no console: it has one while it runs")]
+    [TestCase("<faultstring>Permission to perform this operation was denied.</faultstring><detail><NoPermissionFault xmlns='urn:vim25'/></detail>", "Permission to perform this operation was denied.")]
+    [TestCase("<faultstring/><detail><HostConfigFaultFault xmlns='urn:vim25'/></detail>", "HostConfigFaultFault")]
+    [TestCase("<faultcode>ServerFaultCode</faultcode>", "The host refused the request")]
+    public void Esxi_Faults_AreTheHostsOwnWords(string fault, string message) {
+        Assert.That(VmConsole.Esxi.FaultMessage(XElement.Parse($"<Fault>{fault}</Fault>")), Is.EqualTo(message));
     }
 
     //Templates, snapshots and each host's own domain are VM records too.

@@ -20,7 +20,7 @@ public class AresToolTests {
     private const string ANSWER     = "{\"message\":{\"role\":\"assistant\",\"content\":\"Done.\"},\"done\":true}";
     private const string SNMP_GET   = "{\"message\":{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"function\":{\"name\":\"snmp_get\",\"arguments\":{\"target\":\"127.0.0.1\",\"oid\":\"1.3.6.1.2.1.1.5.0\",\"profile\":\"Core switches\"}}}]},\"done\":true}";
 
-    private static readonly string[] NETWORK_TOOLS = ["dns_lookup", "ping", "arp_ping", "mdns_lookup", "traceroute", "port_scan", "mac_lookup", "ntp"];
+    private static readonly string[] NETWORK_TOOLS = ["dns_lookup", "ping", "arp_ping", "mdns_lookup", "traceroute", "port_scan", "ip_discovery", "mac_lookup", "ntp"];
 
     //The ones that load with the shells, and the loader of the others.
     private static readonly string[] SHELL_CHECKS = ["dns_lookup", "ping", "traceroute", "port_scan", "load_network"];
@@ -208,7 +208,7 @@ public class AresToolTests {
 
         Assert.Multiple(() => {
             Assert.That(OfferedTools(payloads[0]), Is.EqualTo((string[])[.. SHELL_CHECKS, "ssh_command", "ssh_session"]));
-            Assert.That(ToolDescription(payloads[0], "load_network"), Does.Contain("callable: arp_ping, mdns_lookup, mac_lookup, ntp."));
+            Assert.That(ToolDescription(payloads[0], "load_network"), Does.Contain("callable: arp_ping, mdns_lookup, ip_discovery, mac_lookup, ntp."));
             Assert.That(OfferedTools(payloads[1]), Is.EqualTo((string[])[.. NETWORK_TOOLS, "ssh_command", "ssh_session"]));
         });
     }
