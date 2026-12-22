@@ -101,19 +101,23 @@ internal static partial class VmConsole {
             return document.RootElement.GetProperty("data").Clone();
         }
 
-        //The VMs and containers of the cluster, without templates, by id as Proxmox lists them, with the name after it.
+        //The VMs and containers of the cluster, without templates, by name, with the id after it. The unnamed come first, by id.
         internal static List<Machine> ParseMachines(JsonElement resources) {
-            List<(long vmid, Machine machine)> machines = new List<(long, Machine)>();
+            List<(string name, long vmid, Machine machine)> machines = new List<(string, long, Machine)>();
             foreach (JsonElement resource in resources.EnumerateArray()) {
                 string id = Text(resource, "id");
                 if (id is null || !GuestId().IsMatch(id) || IsTrue(resource, "template")) continue;
 
                 long vmid = long.Parse(id[(id.IndexOf('/') + 1)..]);
-                string name = Text(resource, "name");
-                machines.Add((vmid, new Machine(id, String.IsNullOrEmpty(name) ? $"{vmid}" : $"{vmid} {name}", Text(resource, "status"))));
+                string name = Text(resource, "name") ?? String.Empty;
+                machines.Add((name, vmid, new Machine(id, name.Length == 0 ? $"{vmid}" : $"{name} ({vmid})", Text(resource, "status"))));
             }
 
-            return machines.OrderBy(entry => entry.vmid).Select(entry => entry.machine).ToList();
+            return machines
+                .OrderBy(entry => entry.name, StringComparer.OrdinalIgnoreCase)
+                .ThenBy(entry => entry.vmid)
+                .Select(entry => entry.machine)
+                .ToList();
         }
     }
 }

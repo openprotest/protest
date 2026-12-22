@@ -111,9 +111,9 @@ internal sealed class FakeHttpsHost : IDisposable {
 public class VmConsoleTests {
 
     //Proxmox lists the cluster's nodes and storage among its resources, and a VM's template: the VMs and containers stay,
-    //by their id, which is a number.
+    //by name, and the unnamed first.
     [Test]
-    public void Proxmox_ListsVmsAndContainers_ByTheirId() {
+    public void Proxmox_ListsVmsAndContainers_ByName() {
         using JsonDocument resources = JsonDocument.Parse("""
             [
                 {"id":"qemu/100","vmid":100,"name":"web01","node":"pve1","type":"qemu","status":"running","template":0},
@@ -125,9 +125,9 @@ public class VmConsoleTests {
             """);
 
         Assert.That(VmConsole.Proxmox.ParseMachines(resources.RootElement), Is.EqualTo(new[] {
-            new VmConsole.Machine("lxc/99", "99 dns", "stopped"),
-            new VmConsole.Machine("qemu/100", "100 web01", "running"),
-            new VmConsole.Machine("qemu/101", "101", "running")
+            new VmConsole.Machine("qemu/101", "101", "running"),
+            new VmConsole.Machine("lxc/99", "dns (99)", "stopped"),
+            new VmConsole.Machine("qemu/100", "web01 (100)", "running")
         }));
     }
 
