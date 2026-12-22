@@ -48,6 +48,7 @@ class Ares extends Window {
 		"@keyframes fade{from{opacity:0}}" +
 		"@media (prefers-reduced-motion:reduce){*{animation:none!important}}";
 	static CHART_PAUSED = "*{animation-play-state:paused!important}";
+	static CHART_DELAY  = 500; //milliseconds a chart is in view before it plays
 
 	static chartContext = null; //measures a chart's text
 	static chartPlays   = 0;    //makes each animated chart's image its own, so it plays from its start
@@ -99,9 +100,12 @@ class Ares extends Window {
 		this.historyNeedsReload = false;
 		this.historyController = null;
 		this.historyListController = null;
+		this.refreshController = null;
 		this.historyQuery = "";
 		this.historyLoadedQuery = "";
 		this.conversations = [];
+		this.conversationShared = false; //whether others see the conversation and write in it
+		this.authors = {};               //who wrote in it, by username: {alias, color}
 		this.requests = new Map();
 		this.conversationViews = new Map();
 		this.pendingResponse = null;
@@ -144,6 +148,7 @@ class Ares extends Window {
 		this.settingsController?.abort();
 		this.historyController?.abort();
 		this.historyListController?.abort();
+		this.refreshController?.abort();
 		this.StopHistoryPolling();
 		this.layoutObserver?.disconnect();
 		clearInterval(this.attachmentsTimer);
@@ -163,8 +168,8 @@ class Ares extends Window {
 		this.ObserveCharts(); //popping back in resizes
 	}
 
-	//An animated chart plays the first time a quarter of it, or 160 pixels of it, shows. The observer is of the document the window
-	//is in, as it moves when the window pops out or back in, and root is where charts were added.
+	//An animated chart plays CHART_DELAY after a quarter of it, or 160 pixels of it, first shows. The observer is of the document the
+	//window is in, as it moves when the window pops out or back in, and root is where charts were added.
 	ObserveCharts(root = this.content) {
 		const view = this.content?.ownerDocument.defaultView;
 		if (!view) return;
@@ -175,10 +180,15 @@ class Ares extends Window {
 				for (const entry of entries) {
 					if (entry.intersectionRatio < .25 && entry.intersectionRect.height < 160) continue;
 
-					observer.unobserve(entry.target);
-					entry.target.classList.remove("ares-chart-pending");
-					entry.target.src = entry.target._play;
-					delete entry.target._play;
+					const image = entry.target;
+					if (!image.classList.contains("ares-chart-pending")) continue; //one chart can have two entries
+
+					observer.unobserve(image);
+					image.classList.remove("ares-chart-pending");
+					setTimeout(()=> {
+						image.src = image._play;
+						delete image._play;
+					}, Ares.CHART_DELAY);
 				}
 			}, {threshold:[0, .05, .1, .15, .2, .25]});
 
@@ -206,6 +216,7 @@ class Ares extends Window {
 			this.modelCatalog = null;
 			this.historyController?.abort();
 			this.historyListController?.abort();
+			this.refreshController?.abort();
 			this.StopHistoryPolling();
 			this.conversations = [];
 
@@ -801,6 +812,23 @@ class Ares extends Window {
 		const autonomous = this.args.autonomous === true;
 		this.modeButton.textContent = autonomous ? "Autonomous" : "Supervised";
 		this.modeButton.classList.toggle("ares-mode-autonomous", autonomous);
+		this.modeButton.disabled = this.conversationShared;
+		this.modeButton.title = this.conversationShared ? "A shared conversation is always supervised." : "";
+	}
+
+	//a shared conversation has no autonomous mode: what one user writes could steer the calls that run as another
+	SetConversationShared(shared) {
+		this.conversationShared = shared;
+		if (shared) this.args.autonomous = false;
+		this.UpdateModeButton();
+	}
+
+	IsOwnMessage(author) {
+		return !author || author === KEEP.username;
+	}
+
+	AuthorName(author) {
+		return this.authors[author]?.alias || author;
 	}
 
 	//each conversation has its own mode
@@ -1852,7 +1880,7 @@ class Ares extends Window {
 
 		this.historyList.list.classList.add("ares-history-list");
 		this.historyList.list.classList.remove("no-results");
-		this.historyList.list.setAttribute("aria-label", "Your saved conversations");
+		this.historyList.list.setAttribute("aria-label", "Saved conversations");
 		this.historyList.list.addEventListener("keydown", event=> {
 			if (event.target === this.historyList.list && this.canUse && !this.historyDeleting) {
 				this.historyList.Keydown(event);
@@ -1866,6 +1894,14 @@ class Ares extends Window {
 			label.className = "ares-conversation-title";
 			Ares.Highlight(label, entry.title, words);
 
+			element.appendChild(label);
+
+			const share = element.ownerDocument.createElement("span");
+			share.className = "ares-conversation-share";
+			share.setAttribute("role", "button");
+			share.setAttribute("aria-label", `${entry.shared ? "Stop sharing" : "Share"} conversation: ${entry.title}`);
+			share.setAttribute("aria-pressed", String(entry.shared === true));
+
 			const rename = element.ownerDocument.createElement("span");
 			rename.className = "ares-conversation-rename";
 			rename.setAttribute("role", "button");
@@ -1876,7 +1912,7 @@ class Ares extends Window {
 			remove.setAttribute("role", "button");
 			remove.setAttribute("aria-label", `Remove conversation: ${entry.title}`);
 
-			element.append(label, rename, remove);
+			if (Ares.CanManage(entry)) element.append(share, rename, remove);
 
 			if (entry.snippet) {
 				const snippet = element.ownerDocument.createElement("div");
@@ -1884,6 +1920,13 @@ class Ares extends Window {
 				Ares.Highlight(snippet, entry.snippet, words);
 				element.appendChild(snippet);
 			}
+
+			share.onclick = event=> {
+				event.stopPropagation();
+				this.ShareConversation(entry.id);
+			};
+
+			share.ondblclick = event=> event.stopPropagation();
 
 			rename.onclick = event=> {
 				event.stopPropagation();
@@ -2019,14 +2062,84 @@ class Ares extends Window {
 
 		this.historyList.SetItems(this.conversations);
 
-		for (const element of this.historyList.list.children) {
+		for (const element of this.HistoryElements()) {
 			element.classList.toggle("ares-conversation-match", !!element._data.snippet);
+			element.classList.toggle("ares-conversation-managed", Ares.CanManage(element._data));
 		}
+		this.AddHistoryGroups();
 
 		this.historyList.list.scrollTop = scroll;
 		this.historyList.UpdateViewport();
 		this.UpdateHistoryEmpty();
 		this.UpdateHistoryControls();
+	}
+
+	//the conversations of the list, without the titles of its groups
+	HistoryElements() {
+		return Array.from(this.historyList.list.querySelectorAll(":scope > .list-element"));
+	}
+
+	//the shared conversations come first, each group under its title, once there are any
+	AddHistoryGroups() {
+		const elements = this.HistoryElements();
+		if (!elements[0]?._data.shared) return;
+
+		const AddGroup = (title, first)=> {
+			if (!first) return;
+			const group = first.ownerDocument.createElement("div");
+			group.className = "list-group ares-history-group";
+			group.dataset.title = title;
+			first.before(group);
+
+			if (this.historyLoadedQuery) return; //a search shows all it found
+
+			group.tabIndex = 0;
+			group.setAttribute("role", "button");
+			group.setAttribute("aria-label", title);
+			this.FoldHistoryGroup(group, this.args.foldedGroups?.includes(title) === true);
+
+			group.onclick = ()=> this.ToggleHistoryGroup(group);
+			group.onkeydown = event=> {
+				if (event.code === "Enter" || event.code === "NumpadEnter" || event.code === "Space") {
+					event.preventDefault();
+					this.ToggleHistoryGroup(group);
+				}
+			};
+		};
+
+		AddGroup("Shared", elements[0]);
+		AddGroup("Private", elements.find(element=> !element._data.shared));
+	}
+
+	static GroupElements(group) {
+		const elements = [];
+		for (let element = group.nextElementSibling; element?.classList.contains("list-element"); element = element.nextElementSibling) {
+			elements.push(element);
+		}
+		return elements;
+	}
+
+	FoldHistoryGroup(group, folded) {
+		group.setAttribute("aria-expanded", String(!folded));
+		for (const element of Ares.GroupElements(group)) {
+			element.hidden = folded;
+		}
+	}
+
+	ToggleHistoryGroup(group) {
+		const title = group.dataset.title;
+		const folded = group.getAttribute("aria-expanded") === "true";
+		const others = (this.args.foldedGroups ?? []).filter(entry=> entry !== title);
+
+		this.args.foldedGroups = folded ? [...others, title] : others;
+		this.FoldHistoryGroup(group, folded);
+		this.historyList.UpdateViewport();
+		this.UpdateHistoryControls();
+	}
+
+	//only its owner manages a shared conversation, or anyone once the owner's account is deleted
+	static CanManage(entry) {
+		return entry.shared !== true || entry.manage === true;
 	}
 
 	UpdateHistoryEmpty() {
@@ -2079,9 +2192,11 @@ class Ares extends Window {
 
 			if (controller.signal.aborted || this.isClosed || !this.canUse) return;
 
+			saved.sort((a, b)=> (b.shared === true) - (a.shared === true));
+
 			const changed = query !== this.historyLoadedQuery || saved.length !== this.conversations.length || saved.some((entry, index)=> {
 				const old = this.conversations[index];
-				return entry.id !== old.id || entry.title !== old.title || entry.updatedAt !== old.updatedAt || entry.revision !== old.revision || entry.pending !== old.pending || entry.waiting !== old.waiting || entry.snippet !== old.snippet;
+				return entry.id !== old.id || entry.title !== old.title || entry.updatedAt !== old.updatedAt || entry.revision !== old.revision || entry.pending !== old.pending || entry.waiting !== old.waiting || entry.snippet !== old.snippet || entry.shared !== old.shared || entry.manage !== old.manage;
 			});
 
 			this.conversations = saved;
@@ -2123,7 +2238,7 @@ class Ares extends Window {
 			button.disabled = !this.canUse || this.historyLoading;
 		}
 
-		for (const element of this.historyList.list.children) {
+		for (const element of this.HistoryElements()) {
 			const current = element._data.id === this.args.conversationId;
 			element.classList.toggle("ares-current-conversation", current);
 
@@ -2153,6 +2268,13 @@ class Ares extends Window {
 				element.removeAttribute("aria-description");
 			}
 		}
+
+		//a folded group says so in place of its conversations
+		for (const group of this.historyList.list.querySelectorAll(":scope > .ares-history-group")) {
+			const waiting = group.getAttribute("aria-expanded") === "false" && Ares.GroupElements(group).some(element=> element.classList.contains("ares-conversation-waiting"));
+			group.classList.toggle("ares-history-group-waiting", waiting);
+			group.title = waiting ? "Waiting for your approval" : "";
+		}
 	}
 
 	NewConversation() {
@@ -2181,7 +2303,8 @@ class Ares extends Window {
 		delete this.args.conversationId;
 		delete this.args.conversationRevision;
 		this.args.autonomous = false;
-		this.UpdateModeButton();
+		this.authors = {};
+		this.SetConversationShared(false);
 
 		this.SetTitle("A.R.E.S.");
 		this.RestoreConversationView(null);
@@ -2197,6 +2320,7 @@ class Ares extends Window {
 		{icon:"mono/reportfile.svg", title:"Daily report",     detail:"Watchdog and Issues",        prompt:"Give me today's report from Watchdog and Issues: the monitors that are down or had outages in the last day, and the issues found, by severity."},
 		{icon:"mono/log.svg",        title:"Recent errors",    detail:"Syslog and Windows events",  prompt:"Summarize the latest errors and warnings from syslog and Windows events, grouped by device. Point out anything that keeps repeating."},
 		{icon:"mono/lock.svg",       title:"Locked-out users", detail:"Locked or expired accounts", prompt:"Which domain users are locked out, or have an expired account or password?"},
+		{icon:"mono/lastseen.svg",   title:"Inactive devices", detail:"Not seen for 30 days",       prompt:"Which devices have not been seen in the last 30 days, and which were never seen?"},
 		{icon:"mono/lifeline.svg",   title:"Check a device",   detail:"Health and recent history",  prompt:"Check the health of ", fill:true}
 	];
 
@@ -2280,7 +2404,7 @@ class Ares extends Window {
 		const Unanswered = approvals=> (approvals ?? []).some(approval=> (approval.allowed ?? null) === null && !this.approvalAnswers.has(approval.id));
 		const request = this.requests.get(id);
 		if (request) return Unanswered(request.approvals);
-		if (id === this.args.conversationId && this.pendingResponse) return Unanswered(this.pendingResponse.approvals);
+		if (id === this.args.conversationId && this.pendingResponse) return this.IsOwnMessage(this.pendingResponse.author) && Unanswered(this.pendingResponse.approvals);
 		return !!this.conversations.find(entry=> entry.id === id)?.waiting;
 	}
 
@@ -2359,12 +2483,19 @@ class Ares extends Window {
 			const saved = await response.json();
 			if (controller.signal.aborted || this.isClosed || !this.canUse || this.args.conversationId !== id || this.pendingResponse !== pending) return;
 
+			if (saved.error === "not found" && this.conversationShared) {
+				this.ConversationGone();
+				return;
+			}
+
 			if (saved.error === "not found") {
 				this.PendingResponseFailed("This conversation is no longer available. Start a new chat to continue.");
 				return;
 			}
 
 			if (saved.error) throw new Error(saved.error);
+
+			this.SetConversationShared(saved.shared === true);
 
 			pending.bubble.querySelector(".ares-pending-error")?.remove();
 			if (!saved.pending && saved.revision <= this.args.conversationRevision) {
@@ -2527,7 +2658,16 @@ class Ares extends Window {
 		box.setAttribute("role", "group");
 		box.setAttribute("aria-label", Ares.TOOL_VIEWS[approval.name]?.answers ? label : `Run ${label}?`);
 
-		for (const allow of [true, false]) {
+		//only who sent the message answers, as the call runs with their permissions
+		const own = this.IsOwnMessage(this.pendingResponse?.author);
+		if (!own) {
+			const waiting = doc.createElement("span");
+			waiting.className = "ares-approval-waiting";
+			waiting.dataset.author = this.AuthorName(this.pendingResponse.author);
+			box.appendChild(waiting);
+		}
+
+		for (const allow of own ? [true, false] : []) {
 			const button = doc.createElement("button");
 			button.type = "button";
 			button.className = allow ? "ares-approval-allow" : "ares-approval-deny";
@@ -2543,7 +2683,7 @@ class Ares extends Window {
 		}
 
 		//between allow and deny: allows this call and the rest of the response, in either mode
-		if (Ares.AllowsRest(approval)) {
+		if (own && Ares.AllowsRest(approval)) {
 			const button = doc.createElement("button");
 			button.type = "button";
 			button.className = "ares-approval-rest";
@@ -2595,6 +2735,11 @@ class Ares extends Window {
 			button.hidden = allowed !== null && allow !== allowed;
 			button.lastChild.textContent = caption;
 			button.title = allowed === null && !answers ? `${caption} ${label}` : "";
+		}
+
+		const waiting = entry.querySelector(".ares-approval-waiting");
+		if (waiting) {
+			waiting.textContent = allowed === null ? `Waiting for ${waiting.dataset.author}` : allowed ? answers?.allowed ?? "Allowed" : answers?.denied ?? "Denied";
 		}
 
 		entry.querySelector(".ares-approval").dataset.answer = allowed === null ? "" : allowed ? "allowed" : "denied";
@@ -2706,22 +2851,28 @@ class Ares extends Window {
 	RestoreConversation(saved, follow = true, expandedRequestId = null) {
 		const scroll = this.chatBox.scrollTop;
 
+		const Cards = ()=> Array.from(this.chatBox.querySelectorAll(".ares-tools > .ares-tool"));
+		const opened = this.args.conversationId === saved.id ? Cards().map(card=> card.open === true) : [];
+
 		this.StopSpeech();
 		this.chatBox.replaceChildren();
 		this.lastBubble = null;
 		this.messages = [];
+		this.authors = saved.authors ?? {};
 		this.restoringHistory = true;
 
 		try {
+			let author = null; //of the message that the next response answers
 			for (const message of saved.messages) {
 				const time = Ares.FormatTimestamp(message.time);
 				const incoming = message.role === "assistant";
-				//a message of images alone has no text, only its note
-				const bubble = !incoming && !message.content && message.screenshots > 0
-					? this.CreateBubble("out", KEEP.username, "", KEEP.color, time)
-					: this.CreateTextBubble(message.content, incoming ? "in" : "out", incoming ? `ares:${message.agent}` : KEEP.username,
-						incoming ? `${message.agentName} - ${message.model}` : "", incoming ? "var(--clr-accent)" : KEEP.color, time,
-						incoming && message.status === "completed" ? message.requestId : null);
+				if (!incoming) author = message.author ?? saved.owner;
+
+				const bubble = incoming
+					? this.CreateTextBubble(message.content, "in", `ares:${message.agent}`, `${message.agentName} - ${message.model}`, "var(--clr-accent)", time, message.status === "completed" ? message.requestId : null)
+					: this.CreateUserBubble(message.content, author, time);
+
+				if (incoming && bubble) this.MarkResponse(bubble, author);
 
 				if (!incoming && bubble && message.screenshots > 0) {
 					bubble.appendChild(Ares.CreateImageNote(bubble.ownerDocument, message.screenshots));
@@ -2755,49 +2906,9 @@ class Ares extends Window {
 				}
 			}
 
-			this.pendingResponse = saved.pending ?? null;
 			this.savedUsage = Ares.SumUsage(saved.messages.map(message=> message.usage));
-			this.pendingUsage = null;
 			this.savedContext = saved.messages.findLast(message=> Number.isFinite(message.context))?.context ?? null;
-			this.pendingContext = null;
-
-			if (this.pendingResponse) {
-				const pending = this.pendingResponse;
-				const time = Ares.FormatTimestamp(pending.time);
-				const request = this.requests.get(saved.id);
-				const sent = pending.text ? this.CreateTextBubble(pending.text, "out", KEEP.username, "", KEEP.color, time) : this.CreateBubble("out", KEEP.username, "", KEEP.color, time);
-				if (sent && request?.requestId === pending.requestId && request.images.length) {
-					for (const image of request.images) {
-						sent.appendChild(this.CreateImageThumbnail(image));
-					}
-				}
-				else if (sent && pending.screenshots > 0) {
-					sent.appendChild(Ares.CreateImageNote(sent.ownerDocument, pending.screenshots));
-				}
-
-				if (sent) {
-					for (const connection of pending.connections ?? []) {
-						sent.appendChild(Ares.CreateConnectionCard(sent.ownerDocument, connection, "attached"));
-					}
-				}
-
-				const reply = this.CreateThinkingBubble(pending.agent, pending.agentName, pending.model, time);
-				this.pendingResponse = {...pending, bubble:reply};
-				this.chatBox.setAttribute("aria-busy", "true");
-
-				const text = request?.requestId === pending.requestId && request.responseText.length > (pending.response?.length ?? 0) ? request.responseText : pending.response;
-				const reasoningText = request?.requestId === pending.requestId && request.reasoningText.length > (pending.reasoningText?.length ?? 0) ? request.reasoningText : pending.reasoningText;
-				const tools = request?.requestId === pending.requestId && request.tools.length > (pending.tools?.length ?? 0) ? request.tools : pending.tools;
-				const approvals = request?.requestId === pending.requestId ? request.approvals : pending.approvals;
-				this.pendingUsage = (request?.requestId === pending.requestId ? request.usage : null) ?? pending.usage ?? null;
-				this.pendingContext = (request?.requestId === pending.requestId ? request.context : null) ?? pending.context ?? null;
-				this.RenderPendingReasoning(reasoningText ?? "");
-				this.RenderPendingTools(tools ?? [], approvals ?? []);
-				this.RenderPendingResponse(text ?? "");
-			}
-			else {
-				this.chatBox.removeAttribute("aria-busy");
-			}
+			this.RestorePending(saved);
 		}
 		finally {
 			this.restoringHistory = false;
@@ -2808,10 +2919,60 @@ class Ares extends Window {
 		this.args.conversationRevision = saved.revision;
 		this.historyNeedsReload = false;
 
+		Cards().forEach((card, i)=> {
+			if (opened[i]) card.open = true;
+		});
+
 		this.SetTitle(`A.R.E.S. - ${saved.title}`);
 		this.chatBox.scrollTop = follow ? this.chatBox.scrollHeight : scroll;
 		this.UpdateHistoryControls();
 		this.CheckSessions();
+	}
+
+	//the message that is being answered, and its response so far, below the saved ones
+	RestorePending(saved) {
+		this.pendingResponse = saved.pending ?? null;
+		this.pendingUsage = null;
+		this.pendingContext = null;
+
+		if (!this.pendingResponse) {
+			this.chatBox.removeAttribute("aria-busy");
+			return;
+		}
+
+		const pending = this.pendingResponse;
+		const time = Ares.FormatTimestamp(pending.time);
+		const request = this.requests.get(saved.id);
+		const sent = this.CreateUserBubble(pending.text, pending.author, time);
+		if (sent && request?.requestId === pending.requestId && request.images.length) {
+			for (const image of request.images) {
+				sent.appendChild(this.CreateImageThumbnail(image));
+			}
+		}
+		else if (sent && pending.screenshots > 0) {
+			sent.appendChild(Ares.CreateImageNote(sent.ownerDocument, pending.screenshots));
+		}
+
+		if (sent) {
+			for (const connection of pending.connections ?? []) {
+				sent.appendChild(Ares.CreateConnectionCard(sent.ownerDocument, connection, "attached"));
+			}
+		}
+
+		const reply = this.CreateThinkingBubble(pending.agent, pending.agentName, pending.model, time);
+		this.pendingResponse = {...pending, bubble:reply};
+		this.MarkResponse(reply, pending.author);
+		this.chatBox.setAttribute("aria-busy", "true");
+
+		const text = request?.requestId === pending.requestId && request.responseText.length > (pending.response?.length ?? 0) ? request.responseText : pending.response;
+		const reasoningText = request?.requestId === pending.requestId && request.reasoningText.length > (pending.reasoningText?.length ?? 0) ? request.reasoningText : pending.reasoningText;
+		const tools = request?.requestId === pending.requestId && request.tools.length > (pending.tools?.length ?? 0) ? request.tools : pending.tools;
+		const approvals = request?.requestId === pending.requestId ? request.approvals : pending.approvals;
+		this.pendingUsage = (request?.requestId === pending.requestId ? request.usage : null) ?? pending.usage ?? null;
+		this.pendingContext = (request?.requestId === pending.requestId ? request.context : null) ?? pending.context ?? null;
+		this.RenderPendingReasoning(reasoningText ?? "");
+		this.RenderPendingTools(tools ?? [], approvals ?? []);
+		this.RenderPendingResponse(text ?? "");
 	}
 
 	async OpenConversation(id) {
@@ -2836,7 +2997,7 @@ class Ares extends Window {
 
 			//before its waiting calls render, which autonomous answers
 			this.args.autonomous = saved.autonomous === true;
-			this.UpdateModeButton();
+			this.SetConversationShared(saved.shared === true);
 			this.RestoreConversation(saved);
 			this.RestoreConversationView(saved.id);
 
@@ -2867,6 +3028,134 @@ class Ares extends Window {
 				this.UpdateHistoryControls();
 			}
 		}
+	}
+
+	//a shared conversation changed, in any window: its message, response, title, or whether it is still shared
+	SharedConversationChanged(id) {
+		if (this.isClosed || !this.canUse || this.historyDeleting) return;
+
+		const request = this.requests.get(id);
+		if (request) request.sharedChanged = true; //it refreshes once its response ends
+
+		this.LoadHistoryList();
+		this.RefreshConversation(id);
+	}
+
+	//brings the conversation on screen up to date with what others did, keeping what the user is writing. Returns false once they can not open it
+	async RefreshConversation(id, redraw = false) {
+		if (this.isClosed || !this.canUse || this.args.conversationId !== id || this.historyController || this.requests.has(id)) return true;
+
+		if (this.pendingResponse) {
+			this.PollConversation();
+			return true;
+		}
+
+		this.refreshController?.abort();
+		const controller = new AbortController();
+		this.refreshController = controller;
+
+		try {
+			const response = await fetch(`ares/history/get?id=${encodeURIComponent(id)}`, {signal:controller.signal, cache:"no-store"});
+			if (response.status !== 200) return true;
+
+			const saved = await response.json();
+			if (controller.signal.aborted || this.isClosed || !this.canUse || this.args.conversationId !== id || this.historyController || this.pendingResponse || this.requests.has(id)) return true;
+
+			if (saved.error === "not found") {
+				this.ConversationGone();
+				return false;
+			}
+
+			if (saved.error || saved.revision < this.args.conversationRevision) return true;
+
+			this.SetConversationShared(saved.shared === true);
+
+			if (redraw || this.historyNeedsReload || saved.revision !== this.args.conversationRevision) {
+				this.RestoreConversation(saved, this.IsScrolledToBottom());
+			}
+			else {
+				this.authors = saved.authors ?? {};
+				this.SetTitle(`A.R.E.S. - ${saved.title}`);
+
+				if (saved.pending) {
+					this.RestorePending(saved);
+					this.UpdateTokenCounter();
+					this.UpdateHistoryControls();
+				}
+			}
+
+			this.ScheduleHistoryPoll();
+		}
+		catch {} //a newer refresh took its place, or the server is away: the next change or message catches up
+		finally {
+			if (this.refreshController === controller) {
+				this.refreshController = null;
+			}
+		}
+
+		return true;
+	}
+
+	//what the user was writing goes with them to a new conversation
+	ConversationGone() {
+		const id = this.args.conversationId;
+		this.NewConversation();
+
+		const view = this.conversationViews.get(id);
+		this.conversationViews.delete(id);
+		if (view) this.ReturnDraft(undefined, view);
+
+		this.ConfirmBox("This conversation was deleted, or is no longer shared.", true, "mono/ares.svg");
+	}
+
+	//puts a message that was not sent back in the message box of its conversation, before what the user wrote there since
+	ReturnDraft(id, {draft, connections, files}) {
+		const visible = this.args.conversationId === id;
+		if (visible) this.SaveConversationView();
+
+		const key = id ?? null;
+		const view = this.conversationViews.get(key) ?? {draft:"", connections:[], files:[], scroll:0, follow:true};
+		const attached = new Set(connections.map(Ares.AttachmentKey));
+
+		this.conversationViews.set(key, {
+			...view,
+			draft: [draft, view.draft].filter(Boolean).join("<br>"),
+			connections: [...connections, ...view.connections.filter(connection=> !attached.has(Ares.AttachmentKey(connection)))],
+			files: [...files, ...view.files]
+		});
+
+		if (visible) this.RestoreConversationView(key);
+	}
+
+	ShareConversation(id) {
+		if (this.isClosed || !this.canUse || this.historyDeleting || !id) return;
+
+		const saved = this.conversations.find(entry=> entry.id === id);
+		if (!saved) return;
+
+		const share = saved.shared !== true;
+		const question = share
+			? `Share "${saved.title}" with everyone?\n\nThey can write in it, and see all of it, also files and tool results that their own permissions do not cover.`
+			: `Stop sharing "${saved.title}"?\n\nOnly its owner will see it.`;
+
+		this.ConfirmBox(question, false, "mono/share.svg")?.addEventListener("click", async ()=> {
+			if (this.isClosed || !this.canUse) return;
+
+			try {
+				const response = await fetch(`ares/history/share?id=${encodeURIComponent(id)}&shared=${share}`, {method:"POST"});
+				if (response.status !== 200) LOADER.HttpErrorHandler(response.status);
+
+				const result = await response.json();
+				if (result.error) throw new Error(result.error);
+				if (this.isClosed) return;
+
+				if (share && this.args.conversationId === id) this.SetConversationShared(true);
+				this.SharedConversationChanged(id);
+			}
+			catch (ex) {
+				if (!this.isClosed) this.ConfirmBox(`Unable to ${share ? "share" : "stop sharing"} the conversation: ${ex.message ?? ex}`, true, "mono/error.svg");
+			}
+		});
 	}
 
 	async BranchConversation(requestId) {
@@ -3006,7 +3295,7 @@ class Ares extends Window {
 		if (this.isClosed || !this.canUse || this.historyLoading || !id) return;
 
 		const saved = this.conversations.find(entry=> entry.id === id);
-		const conversation = saved ? `conversation "${saved.title}"` : "this conversation";
+		const conversation = saved ? `${saved.shared ? "shared " : ""}conversation "${saved.title}"` : "this conversation";
 		const question = this.IsConversationPending(id) ? `Stop the response and delete ${conversation} permanently?` : `Delete ${conversation} permanently?`;
 
 		this.ConfirmBox(question, false, "mono/delete.svg")?.addEventListener("click", async ()=> {
@@ -3071,6 +3360,11 @@ class Ares extends Window {
 	}
 
 	async Send(confirmed = false) {
+		if (!this.isClosed && this.canUse && this.pendingResponse && !this.IsOwnMessage(this.pendingResponse.author) && this.input.innerHTML.length > 0) {
+			this.ConfirmBox(`A.R.E.S. is answering ${this.AuthorName(this.pendingResponse.author)}. Send your message once it is done.`, true, "mono/ares.svg");
+			return;
+		}
+
 		if (this.isClosed || !this.canUse || !this.connection || this.settingsBusy || this.historyLoading || this.IsThinking()) return;
 
 		if (this.historyNeedsReload) {
@@ -3132,6 +3426,8 @@ class Ares extends Window {
 
 		const conversationId = this.args.conversationId;
 		const conversationRevision = this.args.conversationRevision;
+		const shared = this.conversationShared;
+		const draft = {draft:this.input.innerHTML, connections:this.attachments.map(({connection})=> connection), files};
 		const reasoning = this.GetReasoningLevel();
 		const requestId = UI.GenerateUuid();
 		const controller = new AbortController();
@@ -3159,12 +3455,13 @@ class Ares extends Window {
 		bubble.style.boxShadow = "var(--clr-pane) 0 0 0 2px inset";
 
 		const reply = this.CreateThinkingBubble(connection.agent, connection.agentName, connection.modelName, nowString);
-		this.pendingResponse = {requestId, text:shown, time:now, agent:connection.agent, agentName:connection.agentName, model:connection.model, reasoning, response:"", reasoningText:"", tools:[], approvals:[], screenshots:images.length, connections:attached, bubble:reply};
+		this.pendingResponse = {requestId, text:shown, time:now, agent:connection.agent, agentName:connection.agentName, model:connection.model, reasoning, response:"", reasoningText:"", tools:[], approvals:[], screenshots:images.length, connections:attached, author:KEEP.username, bubble:reply};
 		this.ClearInput();
 		this.SetAttachments([]);
 
 		let terminal = false;
 		let recovering = false;
+		let refused = null; //why a shared conversation did not take the message, such as another that came first
 		let renderFrame = null;
 		const IsVisible = ()=> this.args.conversationId === conversationId && this.pendingResponse?.requestId === requestId;
 		const RenderReply = ()=> {
@@ -3278,6 +3575,11 @@ class Ares extends Window {
 				const error = controller.signal.aborted ? "A.R.E.S. access is required. Contact your administrator." : ex.message ?? String(ex);
 				this.CompletePendingResponse(error);
 			}
+
+			if (shared && !request.accepted && !controller.signal.aborted) {
+				refused = ex.message ?? String(ex);
+				this.ReturnDraft(conversationId, draft);
+			}
 		}
 		finally {
 			if (renderFrame !== null) {
@@ -3297,8 +3599,25 @@ class Ares extends Window {
 				if (recovering && IsVisible()) {
 					this.ScheduleHistoryPoll();
 				}
+				else if ((shared || this.conversationShared || request.sharedChanged) && await this.RefreshConversation(conversationId, refused !== null) && refused !== null && !this.isClosed) {
+					this.ConfirmBox(refused, true, "mono/ares.svg");
+				}
 			}
 		}
+	}
+
+	//a message as the team chat shows it: the user's own on the right, the others' on the left, under their name
+	CreateUserBubble(text, author, time) {
+		const message = this.IsOwnMessage(author)
+			? ["out", KEEP.username, "", KEEP.color, time]
+			: ["team", author, this.AuthorName(author), this.authors[author]?.color, time];
+
+		return text ? this.CreateTextBubble(text, ...message) : this.CreateBubble(...message);
+	}
+
+	//the sessions of a response to someone else are theirs, to take over or close
+	MarkResponse(reply, author) {
+		reply.closest(".ares-response").classList.toggle("ares-response-others", !this.IsOwnMessage(author));
 	}
 
 	CreateThinkingBubble(agent, agentName, model, time) {
@@ -3621,12 +3940,15 @@ class Ares extends Window {
 		const args = Ares.ParseToolJson(tool.arguments) ?? {};
 		const result = Ares.ParseToolJson(tool.result);
 		const view = Ares.TOOL_VIEWS[tool.name];
+		const body = Ares.CreateToolBody(doc, tool, view, args, result);
 
-		const card = doc.createElement("div");
+		const isList = !!body?.querySelector(":scope > .ares-tool-row ~ .ares-tool-row, :scope > .ares-tool-table");
+
+		const card = doc.createElement(isList ? "details" : "div");
 		card.className = view?.wide ? "ares-tool ares-tool-wide" : "ares-tool";
 		card.dataset.tool = tool.name;
 
-		const header = doc.createElement("div");
+		const header = doc.createElement(isList ? "summary" : "div");
 		header.className = "ares-tool-header";
 
 		const icon = doc.createElement("span");
@@ -3647,11 +3969,14 @@ class Ares extends Window {
 		const heading = result && !result.error ? view?.heading?.(doc, args, result) : null;
 		header.append(...(heading ? [heading] : [icon, title]), target);
 
-		//a call that waits for the user has no result yet
-		if (tool.result === null || tool.result === undefined) {
-			card.appendChild(header);
-			return card;
-		}
+		card.appendChild(header);
+		if (body) card.appendChild(body);
+		return card;
+	}
+
+	//null for a call that waits for the user, which has no result yet, and for one with nothing to show under its header
+	static CreateToolBody(doc, tool, view, args, result) {
+		if (tool.result === null || tool.result === undefined) return null;
 
 		const body = doc.createElement("div");
 		body.className = "ares-tool-body";
@@ -3672,9 +3997,7 @@ class Ares extends Window {
 			body.appendChild(raw);
 		}
 
-		card.appendChild(header);
-		if (body.childElementCount) card.appendChild(body);
-		return card;
+		return body.childElementCount ? body : null;
 	}
 
 	static CreateToolRow(doc, color, label, value, detail = null) {
@@ -4458,7 +4781,7 @@ class Ares extends Window {
 	//once, when a conversation is shown: its session cards learn whether their sessions are still open
 	//a closed session loses its buttons, one in a window can not be taken over again: one window at a time
 	async CheckSessions() {
-		const cards = Array.from(this.chatBox.querySelectorAll(".ares-tool-actions[data-session]"));
+		const cards = Array.from(this.chatBox.querySelectorAll(".ares-response:not(.ares-response-others) .ares-tool-actions[data-session]"));
 		const ids = [...new Set(cards.map(actions=> actions.dataset.session))];
 		if (!ids.length) return;
 
@@ -5054,8 +5377,9 @@ class Ares extends Window {
 		Ares.markdown.walkTokens(tokens, token=> {
 			if (token.type !== "code") return;
 
+			//a closing fence that is still arriving is not part of the diagram
 			const lang = /^(svg|chart)(?:\s|$)/i.exec(token.lang ?? "")?.[1].toLowerCase();
-			diagrams.push(lang ? {lang, text:token.text} : null);
+			diagrams.push(lang ? {lang, text:token.text.replace(/\n *`+$/, "")} : null);
 		});
 
 		const fragment = DOMPurify.sanitize(Ares.markdown.parser(tokens), {
@@ -5090,8 +5414,46 @@ class Ares extends Window {
 		Ares.AddDiagrams(fragment, diagrams, element, owner);
 		Ares.AddCodeCopyButtons(fragment);
 		Ares.AddTableButtons(fragment);
-		element.replaceChildren(fragment);
+		Ares.ReplaceContent(element, fragment);
 		owner?.ObserveCharts(element);
+	}
+
+	//Replaces element's nodes with source's, around the diagrams that stay and the lists or quotes they are in: a chart taken out of
+	//the document, even to be put back at once, plays again. An ares-diagram-place in source stands for the diagram in its _kept.
+	static ReplaceContent(element, source) {
+		let next = element.firstChild;
+		const RemoveUntil = end=> {
+			while (next !== end) {
+				const node = next;
+				next = node.nextSibling;
+				node.remove();
+			}
+		};
+
+		for (const node of Array.from(source.childNodes)) {
+			const place = node._kept ? node : node.querySelector?.(".ares-diagram-place");
+			let old = place?._kept;
+			while (old && old.parentNode !== element) {
+				old = old.parentNode;
+			}
+
+			if (old && old.tagName === node.tagName) {
+				RemoveUntil(old);
+				next = old.nextSibling;
+				if (node !== place) {
+					Ares.ReplaceContent(old, node);
+				}
+			}
+			else {
+				element.insertBefore(node, next);
+			}
+		}
+		RemoveUntil(null);
+
+		//a diagram that is now elsewhere, such as in a list, moves there
+		for (const place of element.querySelectorAll(".ares-diagram-place")) {
+			place.replaceWith(place._kept);
+		}
 	}
 
 	//Some models, mostly small local ones, write an SVG as bare markup and not in an svg code block. The text is given back with each
@@ -5175,39 +5537,43 @@ class Ares extends Window {
 	}
 
 	//An SVG code block shows as the image it draws, or as code until it parses, such as while it streams. A diagram already drawn
-	//in element is kept as the reply streams on, decoded, and zoomed when it is. The browser logs an error for each SVG it fails to
-	//parse, so one is parsed only once its <svg> element closes, and one that still fails is not parsed again.
+	//in element is kept as the reply streams on, decoded, and zoomed when it is, so the fragment only takes its place. The browser
+	//logs an error for each SVG it fails to parse, so one is parsed only once its <svg> element closes, and one that still fails is
+	//not parsed again.
 	//A chart code block shows as the chart its JSON describes, once it does. Diagrams has each code block's {lang, text}, in order,
 	//or null for one that draws nothing.
 	static AddDiagrams(fragment, diagrams, element, owner) {
 		const blocks = fragment.querySelectorAll("pre");
 		if (blocks.length !== diagrams.length) return;
 
-		const drawn = new Map(Array.from(element.querySelectorAll(".ares-diagram"), block=> [block._code, block]));
+		const drawn = Array.from(element.querySelectorAll(".ares-diagram"));
 		diagrams.forEach((code, i)=> {
 			if (code === null) return;
 
 			const key = `${code.lang}:${code.text}`;
-			let block = drawn.get(key);
-			drawn.delete(key);
-
-			if (!block) {
-				if (element._brokenDiagrams?.has(key)) return;
-
-				const chart = code.lang === "chart";
-				const start = chart ? -1 : code.text.search(/<svg\b/i);
-				const source = chart ? Ares.ChartSvg(code.text) : start >= 0 && Ares.SvgEnd(code.text, start) >= 0 ? code.text : null;
-				if (source === null) return; //a chart that is no chart yet, or an SVG still open
-
-				block = Ares.CreateDiagram(fragment.ownerDocument, source, owner, chart);
-				if (!block) {
-					(element._brokenDiagrams ??= new Set()).add(key);
-					return;
-				}
-
-				block._code = key;
+			const index = drawn.findIndex(block=> block._code === key);
+			if (index >= 0) {
+				const place = fragment.ownerDocument.createElement("div");
+				place.className = "ares-diagram-place";
+				place._kept = drawn.splice(0, index + 1).at(-1); //in order, so the same diagram twice keeps both
+				blocks[i].replaceWith(place);
+				return;
 			}
 
+			if (element._brokenDiagrams?.has(key)) return;
+
+			const chart = code.lang === "chart";
+			const start = chart ? -1 : code.text.search(/<svg\b/i);
+			const source = chart ? Ares.ChartSvg(code.text) : start >= 0 && Ares.SvgEnd(code.text, start) >= 0 ? code.text : null;
+			if (source === null) return; //a chart that is no chart yet, or an SVG still open
+
+			const block = Ares.CreateDiagram(fragment.ownerDocument, source, owner, chart);
+			if (!block) {
+				(element._brokenDiagrams ??= new Set()).add(key);
+				return;
+			}
+
+			block._code = key;
 			blocks[i].replaceWith(block);
 		});
 	}
@@ -6311,58 +6677,71 @@ class Ares extends Window {
 			: date.toLocaleString(UI.regionalFormat);
 	}
 
+	static CreateTimestamp(time) {
+		const label = document.createElement("div");
+		label.className = "ares-timestamp";
+		label.textContent = time;
+		return label;
+	}
+
+	//direction is out for the user's own message, team for someone else's, and in for a response
 	CreateBubble(direction, sender, alias, color, time) {
 		let group;
 
 		const wrapper = document.createElement("div");
 		wrapper.tabIndex = 0;
-		wrapper.className = direction;
+		wrapper.className = direction === "out" ? "out" : "in";
 
 		const bubble = document.createElement("div");
 		bubble.className = "ares-bubble";
 
 		if (this.lastBubble && this.lastBubble.sender === sender) {
 			if (direction === "out") {
-				const timeLabel = document.createElement("div");
-				timeLabel.className = "ares-timestamp";
-				timeLabel.textContent = time;
+				const timeLabel = Ares.CreateTimestamp(time);
 
 				this.lastBubble.bubble.style.borderBottomRightRadius = "2px";
 				bubble.style.borderTopRightRadius = "2px";
 
 				wrapper.append(timeLabel, bubble);
 			}
-			else if (direction === "in") {
+			else {
 				this.lastBubble.bubble.style.borderBottomLeftRadius = "2px";
 				bubble.style.borderTopLeftRadius = "2px";
 				wrapper.append(bubble);
+				if (direction === "team") wrapper.append(Ares.CreateTimestamp(time));
 			}
 
 			group = this.lastBubble.group;
 		}
 		else {
 			group = document.createElement("div");
-			group.className = direction === "in" ? "ares-group ares-response" : "ares-group";
+			group.className = direction === "in" ? "ares-group ares-response" : direction === "team" ? "ares-group ares-teammate" : "ares-group";
 
 			const avatar = document.createElement("div");
 			avatar.className = "ares-avatar";
 
-			if (direction === "out") {
+			if (direction !== "in") {
 				avatar.style.backgroundColor = color;
 			}
 
 			group.appendChild(avatar);
 
 			if (direction === "out") {
-				const timeLabel = document.createElement("div");
-				timeLabel.className = "ares-timestamp";
-				timeLabel.textContent = time;
+				const timeLabel = Ares.CreateTimestamp(time);
 
 				group.style.textAlign = "right";
 				group.style.paddingRight = "36px";
 				avatar.style.right = "4px";
 
 				wrapper.append(timeLabel, bubble);
+			}
+			else if (direction === "team") {
+				group.setAttribute("sender", alias);
+				group.style.textAlign = "left";
+				group.style.paddingLeft = "36px";
+				avatar.style.left = "4px";
+
+				wrapper.append(bubble, Ares.CreateTimestamp(time));
 			}
 			else {
 				wrapper.append(bubble);
@@ -6393,8 +6772,8 @@ class Ares extends Window {
 		if (text.length === 0) return;
 
 		const bubble = this.CreateBubble(direction, sender, alias, color, time);
-		if (direction === "out") Ares.RenderUserMessage(bubble, text, this);
-		else Ares.RenderMarkdown(bubble, text, this);
+		if (direction === "in") Ares.RenderMarkdown(bubble, text, this);
+		else Ares.RenderUserMessage(bubble, text, this);
 
 		if (direction === "in") {
 			const response = bubble.closest(".ares-response");

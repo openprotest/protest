@@ -760,6 +760,7 @@ internal static class Auth {
                 path.Add("/ares/history/stop");
                 path.Add("/ares/history/approve");
                 path.Add("/ares/history/mode");
+                path.Add("/ares/history/share");
                 path.Add("/ares/session/state");
                 path.Add("/ares/history/rename");
                 path.Add("/ares/history/delete");
@@ -928,7 +929,7 @@ internal static class Auth {
         bool hasEntries  = Directory.Exists(Data.DIR_RBAC) && Directory.EnumerateFileSystemEntries(Data.DIR_RBAC).Any(); //entries that failed to load are never overwritten
         if (hasEntries && !unusedAdmin) return null;
 
-        string password = String.Join('-', Enumerable.Range(0, 4).Select(_ => Cryptography.RandomStringGenerator(4))); //128-bits
+        string password = Cryptography.RandomStringGenerator(16); //128 bits
 
         AccessControl access = new AccessControl {
             username      = DEFAULT_ADMIN_USERNAME,

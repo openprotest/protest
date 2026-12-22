@@ -328,6 +328,13 @@ const KEEP = {
 			}
 			break;
 
+		case "ares-shared":
+			for (let i=0; i<WIN.array.length; i++) {
+				if (!(WIN.array[i] instanceof Ares)) continue;
+				WIN.array[i].SharedConversationChanged(message.id);
+			}
+			break;
+
 		case "chat-text":
 		case "chat-image":
 		case "chat-emoji":

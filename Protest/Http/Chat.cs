@@ -16,7 +16,7 @@ internal static partial class Chat {
     private const int MAX_HISTORY_ENTRIES = 1000;
     private const int MAX_HISTORY_SIZE = 32 * 1024 * 1024; //images make entries uneven, so the history is capped in bytes too
     private const int MAX_TEXT_LENGTH = 8192;
-    private const string DEFAULT_COLOR = "#606060";
+    internal const string DEFAULT_COLOR = "#606060";
 
     private static readonly List<Message> history = new List<Message>(32);
     private static int historySize = 0; //bytes of json in the history, guarded by mutex
@@ -30,7 +30,7 @@ internal static partial class Chat {
     [GeneratedRegex(@"^data:image/(?:png|jpeg|gif|webp);base64,[A-Za-z0-9+/]+={0,2}\z")]
     private static partial Regex ImageDataUrlRegex();
 
-    private static bool TryGetSender(string origin, out string username, out string alias, out string color) {
+    internal static bool TryGetSender(string origin, out string username, out string alias, out string color) {
         if (!Auth.rbac.TryGetValue(origin, out Auth.AccessControl access) && origin != "loopback") {
             username = alias = color = null;
             return false;

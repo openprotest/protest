@@ -4,7 +4,7 @@
     <Platform Name="Any CPU" />
   </Configurations>
 
-  <Project Path="Protest/Protest.csproj" />
+  <Project Path="Protest/Protest.csproj" DefaultStartup="true"/>
   <Project Path="Protest-CacheGenerator/Protest-CacheGenerator.csproj" />
   <Project Path="Protest-MacLookupGenerator/Protest-MacLookupGenerator.csproj" />
   <Project Path="Protest-Tests/Protest-Tests.csproj" />

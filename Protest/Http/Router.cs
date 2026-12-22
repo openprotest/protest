@@ -204,6 +204,7 @@ internal static class Router {
         ["/ares/history/stop"]                   = new Route((ctx, username) => new(Ares.Core.StopHistory(ctx)), "POST"),
         ["/ares/history/approve"]                = new Route((ctx, username) => new(Ares.Core.ApproveTool(ctx)), "POST"),
         ["/ares/history/mode"]                   = new Route((ctx, username) => new(Ares.Core.SetHistoryMode(ctx)), "POST"),
+        ["/ares/history/share"]                  = new Route((ctx, username) => new(Ares.Core.ShareHistory(ctx)), "POST"),
         ["/ares/session/close"]                  = new Route((ctx, username) => new(Tools.RemoteSession.CloseHandler(ctx)), "POST"),
         ["/ares/session/state"]                  = new Route((ctx, username) => new(Tools.RemoteSession.StateHandler(ctx))),
         ["/ares/history/rename"]                 = new Route((ctx, username) => new(Ares.Core.RenameHistory(ctx)), "POST"),

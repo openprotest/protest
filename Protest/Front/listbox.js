@@ -96,25 +96,37 @@ class ListBox {
 		this.onSelect?.(element.getAttribute("id"), element);
 	}
 
+	//an entry on the list, and not the title of a group, nor hidden in one
+	static IsEntry(element) {
+		return !element.hidden && !element.classList.contains("list-group");
+	}
+
+	static NearestEntry(element, direction) {
+		while (element && !ListBox.IsEntry(element)) {
+			element = element[direction];
+		}
+		return element;
+	}
+
 	Keydown(event) {
 		if (event.code === "ArrowUp" && this.selected) {
-			const previous = this.selected.previousElementSibling;
+			const previous = ListBox.NearestEntry(this.selected.previousElementSibling, "previousElementSibling");
 			if (!previous) return;
 
 			event.preventDefault();
 			this.Select(previous);
 		}
 		else if (event.code === "ArrowDown") {
-			const next = this.selected
+			const next = ListBox.NearestEntry(this.selected
 				? this.selected.nextElementSibling
-				: this.list.firstChild;
+				: this.list.firstChild, "nextElementSibling");
 			if (!next) return;
 
 			event.preventDefault();
 			this.Select(next);
 		}
 		else if ((event.code === "PageUp" || event.code === "PageDown") && this.selected) {
-			const elements = Array.from(this.list.childNodes);
+			const elements = Array.from(this.list.childNodes).filter(ListBox.IsEntry);
 			if (elements.length === 0) return;
 
 			const index = elements.indexOf(this.selected);
@@ -128,11 +140,11 @@ class ListBox {
 		}
 		else if (event.code === "Home" && this.selected) {
 			event.preventDefault();
-			this.Select(this.list.firstChild);
+			this.Select(ListBox.NearestEntry(this.list.firstChild, "nextElementSibling"));
 		}
 		else if (event.code === "End" && this.selected) {
 			event.preventDefault();
-			this.Select(this.list.lastChild);
+			this.Select(ListBox.NearestEntry(this.list.lastChild, "previousElementSibling"));
 		}
 		else if (event.code === "Enter" || event.code === "NumpadEnter") {
 			if (this.selected && this.selected.ondblclick) {
@@ -341,7 +353,7 @@ class ListBox {
 			if (force) node.textContent = "";
 
 			const nodeOffsetTop = node.offsetTop - this.list.scrollTop;
-			if (nodeOffsetTop < -32 || nodeOffsetTop > this.list.clientHeight) {
+			if (node.hidden || nodeOffsetTop < -32 || nodeOffsetTop > this.list.clientHeight) {
 				node.textContent = "";
 			}
 			else if (node.childNodes.length === 0) {

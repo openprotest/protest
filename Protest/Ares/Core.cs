@@ -349,8 +349,8 @@ internal static partial class Core {
         //the files go in the message, which keeps them for the rest of the conversation
         text = WithFiles(text, files);
 
-        string owner = Auth.GetPrincipal(ctx);
-        if (owner is null) return Data.CODE_NOT_FOUND.Array;
+        string user = Auth.GetPrincipal(ctx);
+        if (user is null) return Data.CODE_NOT_FOUND.Array;
 
         string conversationId = GetString(root, "conversationId");
         string requestId = GetString(root, "requestId") ?? Guid.NewGuid().ToString();
@@ -390,7 +390,7 @@ internal static partial class Core {
         HistoryTurn turn;
         Message[] messages;
         try {
-            turn = history.Begin(owner, conversationId, conversationRevision, requestId, text, agent.Id, agent.Name, model, reasoning, frames.Length, autonomous, connections);
+            turn = history.Begin(user, conversationId, conversationRevision, requestId, text, agent.Id, agent.Name, model, reasoning, frames.Length, autonomous, connections);
         }
         catch (Exception ex) when (ex is InvalidOperationException or ArgumentException) {
             return Error(ex.Message);
@@ -400,14 +400,18 @@ internal static partial class Core {
             return Error("Unable to open conversation history");
         }
 
+        //the model reads who sent each message, once someone else than the user did
+        bool several = turn.Shared || turn.Conversation.Messages.Any(message => message.Role == "user" && (message.Author ?? turn.Conversation.Owner) != user);
+        string Written(string content, string author) => several ? WithAuthor(content, author ?? turn.Conversation.Owner) : content;
+
         List<Message> context = new List<Message>();
         for (int i = 0; i + 1 < turn.Conversation.Messages.Length; i++) {
             if (turn.Conversation.Messages[i].Role != "user" || turn.Conversation.Messages[i].Status != "completed" || turn.Conversation.Messages[i + 1].Role != "assistant" || turn.Conversation.Messages[i + 1].Status != "completed") continue;
-            context.Add(new Message("user", ContextText(turn.Conversation.Messages[i])));
+            context.Add(new Message("user", Written(ContextText(turn.Conversation.Messages[i]), turn.Conversation.Messages[i].Author)));
             context.Add(new Message("assistant", turn.Conversation.Messages[++i].Content));
         }
 
-        context.Add(new Message("user", WithConnections(text, connections)));
+        context.Add(new Message("user", Written(WithConnections(text, connections), user)));
         messages = context.ToArray();
 
         if (JsonSerializer.SerializeToUtf8Bytes(messages, jsonOptions).Length > MAX_CHAT_PAYLOAD) {
@@ -416,6 +420,8 @@ internal static partial class Core {
                 ? "The attached files are too long for this conversation. Attach shorter files, or start a new conversation."
                 : "This conversation is too long. Start a new conversation.");
         }
+
+        if (turn.Shared) AnnounceShared(turn.Conversation.Id);
 
         ctx.Response.ContentType = "application/x-ndjson; charset=utf-8";
         ctx.Response.SendChunked = true;
@@ -455,8 +461,9 @@ internal static partial class Core {
         Task titling = Task.CompletedTask;
         async Task TitleAsync() {
             try {
-                string title = await SummarizeTitleAsync(agent, owner, TitleText(text), turn.Deletion.Token);
+                string title = await SummarizeTitleAsync(agent, user, TitleText(text), turn.Deletion.Token);
                 if (title is not null && history.Summarize(turn, title)) {
+                    if (turn.Shared) AnnounceShared(turn.Conversation.Id);
                     await SendEvent(new { type = "title", conversationId = turn.Conversation.Id, title });
                 }
             }
@@ -560,7 +567,7 @@ internal static partial class Core {
             }, usedTools: turn.Conversation.Messages.Where(message => message.Tools is not null).SelectMany(message => message.Tools).Select(tool => tool.Name).ToArray(), approve: AskUserAsync,
             persona: frames.Length > 0 ? GUIDANCE_PERSONA : null, frames: frames, vision: blind is null, notify: value => SendEvent(value, generation), keepGoing: KeepGoingAsync,
             thousandths: PointsInThousandths(agent.Type, model), onUsage: async usage => {
-                RecordUsage(owner, agent.Name, agent.Type, model, usage);
+                RecordUsage(user, agent.Name, agent.Type, model, usage);
                 await SendEvent(new { type = "usage", usage = history.AddUsage(turn, usage), context = usage.Total }); //a stopped response's too, it runs as its call ends
             }, cacheKey: turn.Conversation.Id, contextSize: agent.Context);
 
@@ -626,6 +633,8 @@ internal static partial class Core {
         finally {
             history.Release(turn);
         }
+
+        if (turn.Shared) AnnounceShared(turn.Conversation.Id);
 
         if (complete) {
             await SendEvent(new { type = "done", conversationId = saved.Id, conversationRevision = saved.Revision });
