@@ -228,7 +228,7 @@ internal static class Dhcp {
         byte[] buffer = new byte[352];
 
         buffer[index++] = 0x01; //message type
-        buffer[index++] = 0x00; //hardware type 0:pseudo
+        buffer[index++] = 0x01; //hardware type 0:pseudo
         buffer[index++] = 0x06; //mac length
         buffer[index++] = 0x00; //hops
 
