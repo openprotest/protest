@@ -102,12 +102,10 @@ internal sealed class TaskWrapper : IDisposable {
             if (elapsed >= millisecond) return;
 
             int remain = (int)(millisecond - elapsed);
-            if (remain < interval) {
-                await Task.Delay(remain, cancellationToken);
+            try {
+                await Task.Delay(Math.Min(remain, interval), cancellationToken);
             }
-            else {
-                await Task.Delay(interval, cancellationToken);
-            }
+            catch (OperationCanceledException) { }
         }
     }
 

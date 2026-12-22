@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Net;
 using System.Net.Sockets;
 using Protest.Tasks;
@@ -154,12 +155,12 @@ public class PortScanTests {
 
             string[] expected = listeners.Select(listener => ((IPEndPoint)listener.LocalEndpoint).Port.ToString()).ToArray();
 
-            var fetches = await Task.WhenAll(Enumerable.Range(0, 8).Select(_ => Task.Run(() =>
+            ConcurrentDictionary<string, string[]>[] fetches = await Task.WhenAll(Enumerable.Range(0, 8).Select(_ => Task.Run(() =>
                 Fetch.SingleDevice("127.0.0.1", true, false, false, null, "basic", new Fetch.IntegrationSelectors(), asynchronous, CancellationToken.None))));
 
             Assert.Multiple(() => {
                 Assert.That(expected, Is.Not.Empty);
-                foreach (var data in fetches) {
+                foreach (ConcurrentDictionary<string, string[]> data in fetches) {
                     Assert.That(data.TryGetValue("ports", out string[]? ports) ? ports[0].Split("; ") : [], Is.SupersetOf(expected));
                 }
             });

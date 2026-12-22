@@ -1,13 +1,11 @@
 ﻿using System.Collections.Concurrent;
 using System.Collections.Generic;
-using System.Data;
 using System.DirectoryServices;
 using System.IO;
 using System.Net;
 using System.Net.NetworkInformation;
 using System.Text;
 using System.Text.Json;
-using System.Text.Json.Serialization;
 using System.Threading;
 using System.Threading.Tasks;
 using Protest.Http;
@@ -38,15 +36,8 @@ internal static class Fetch {
 
     public readonly record struct IntegrationSelectors(string Eset, string Entra, string Unifi);
 
-    private static readonly JsonSerializerOptions fetchSerializerOptions;
-
     public static TaskWrapper task;
     private static Result? result;
-
-    static Fetch() {
-        fetchSerializerOptions = new JsonSerializerOptions();
-        fetchSerializerOptions.Converters.Add(new FetchedDataJsonConverter());
-    }
 
     public static byte[] SingleDeviceSerialize(HttpListenerContext ctx, bool asynchronous = false) {
         Dictionary<string, string> parameters = Listener.ParseQuery(ctx);
@@ -76,8 +67,8 @@ internal static class Fetch {
         ConcurrentDictionary<string, string[]> data = SingleDevice(
             target,
             true,
-            wmi?.Equals("true") ?? false,
-            ldap?.Equals("true") ?? false,
+            wmi == "true",
+            ldap == "true",
             snmpProfiles,
             portScan,
             new IntegrationSelectors(
@@ -93,45 +84,55 @@ internal static class Fetch {
             return "{\"error\":\"Failed to fetch data.\"}"u8.ToArray();
         }
 
-        return JsonSerializer.SerializeToUtf8Bytes(data, fetchSerializerOptions);
+        return JsonSerializer.SerializeToUtf8Bytes(data);
     }
 
     public static async Task<ConcurrentDictionary<string, string[]>> SingleDeviceAsync(string target, bool useDns, bool useWmi, bool useLdap, SnmpProfiles.Profile[] snmpProfiles, string argPortScan, IntegrationSelectors integrations, bool asynchronous, CancellationToken token) {
-        PingReply reply = null;
         try {
+            string address = target.Split(';')[0].Trim();
+
             using Ping ping = new Ping();
-            reply = await ping.SendPingAsync(target, 1500);
+            PingReply reply = await ping.SendPingAsync(address, 1500);
             if (reply.Status != IPStatus.Success) {
-                reply = await ping.SendPingAsync(target, 1500);
+                reply = await ping.SendPingAsync(address, 1500);
             }
+
+            if (reply.Status != IPStatus.Success) return null;
+
+            //it blocks: on a thread of its own, the thread pool is left to the port scans
+            return await Task.Factory.StartNew(
+                () => SingleDevice(target, useDns, useWmi, useLdap, snmpProfiles, argPortScan, integrations, asynchronous, token),
+                token,
+                TaskCreationOptions.LongRunning,
+                TaskScheduler.Default
+            );
         }
-        catch (Exception ex) {
+        catch (OperationCanceledException) { } //aborted
+        catch (PingException ex) {
             Logger.Debug(ex);
         }
-
-        if (reply?.Status == IPStatus.Success) {
-            ConcurrentDictionary<string, string[]> data = SingleDevice(target, useDns, useWmi, useLdap, snmpProfiles, argPortScan, integrations, asynchronous, token);
-            return data;
+        catch (Exception ex) {
+            Logger.Error(ex);
         }
 
         return null;
     }
+
     public static ConcurrentDictionary<string, string[]> SingleDevice(string target, bool useDns, bool useWmi, bool useLdap, SnmpProfiles.Profile[] snmpProfiles, string argPortScan, IntegrationSelectors integrations, bool asynchronous, CancellationToken token) {
         string esetSelector = integrations.Eset;
         string entraSelector = integrations.Entra;
         string unifiSelector = integrations.Unifi;
 
-        if (target.Contains(';')) {
-            target = target.Split(';')[0].Trim();
-        }
+        string[] addresses = target.Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        if (addresses.Length == 0) return null;
 
-        bool isIp = IPAddress.TryParse(target, out IPAddress ipAddress);
+        target = addresses[0];
 
         string hostname = null;
         IPAddress[] ipList = Array.Empty<IPAddress>();
 
-        if (isIp) {
-            ipList = new IPAddress[] { ipAddress };
+        if (IPAddress.TryParse(target, out _)) {
+            ipList = addresses.Where(o => IPAddress.TryParse(o, out _)).Select(IPAddress.Parse).ToArray();
             try {
                 hostname = Dns.GetHostEntry(target).HostName;
             }
@@ -143,7 +144,10 @@ internal static class Fetch {
         else {
             hostname = target;
             try {
-                ipList = Dns.GetHostAddresses(target).Where(o => !IPAddress.IsLoopback(o)).ToArray();
+                ipList = Dns.GetHostAddresses(target)
+                    .Where(o => !IPAddress.IsLoopback(o))
+                    .OrderBy(o => o.AddressFamily != AddressFamily.InterNetwork) //the first is asked for its NetBIOS name and SNMP: IPv4, if there is one
+                    .ToArray();
             }
             catch (Exception ex) {
                 Logger.Debug(ex);
@@ -156,9 +160,9 @@ internal static class Fetch {
 
         Dictionary<string, string> wmi = new Dictionary<string, string>();
         Dictionary<string, string> ad = new Dictionary<string, string>();
-        string netBios = Protocols.NetBios.GetBiosName(ipList.First()?.ToString());
+        string netBios = Protocols.NetBios.GetBiosName(ipList[0].ToString());
 
-        Task tWmi = null, tAd = null, tPortScan = null;
+        Task tWmi = null, tAd = null;
 
         if (useWmi) {
             tWmi = new Task(() => {
@@ -183,7 +187,7 @@ internal static class Fetch {
                         wmi.Add("owner name", fullname);
                     }
                 }
-            });
+            }, TaskCreationOptions.LongRunning);
         }
 
         if (useLdap) {
@@ -225,58 +229,18 @@ internal static class Fetch {
                 }*/
 
                 ad.Add("object guid", new Guid((byte[])result.Properties["objectGuid"][0]).ToString());
-            });
+            }, TaskCreationOptions.LongRunning);
         }
 
-        StringBuilder portsBuilder = new StringBuilder();
-        if (argPortScan is not null) {
-            tPortScan = new Task(() => { //not async, its caller would not wait for the ports
-
-                switch (argPortScan) {
-
-                case "wellknown": {
-                    bool[] ports = PortScan.PortsScanAsync(target, 1, 1023, 500, token).GetAwaiter().GetResult();
-                    for (int i = 0; i < ports.Length; i++) {
-                        if (!ports[i]) continue;
-                        portsBuilder.Append(portsBuilder.Length == 0 ? i + 1 : $"; {i + 1}");
-                    }
-                    break;
-                }
-
-                case "extended": {
-                    bool[] ports = PortScan.PortsScanAsync(target, 1, 8191, 500, token).GetAwaiter().GetResult();
-                    for (int i = 0; i < ports.Length; i++) {
-                        if (!ports[i]) continue;
-                        portsBuilder.Append(portsBuilder.Length == 0 ? i + 1 : $"; {i + 1}");
-                    }
-                    break;
-                }
-
-                default: {
-                    short[] portsPool = PortScan.BASIC_PORTS;
-                    bool[] ports = PortScan.PortsScanAsync(target, portsPool, 1000, token).GetAwaiter().GetResult();
-                    for (int i = 0; i < ports.Length; i++) {
-                        if (!ports[i]) continue;
-                        portsBuilder.Append(portsBuilder.Length == 0 ? portsPool[i] : $"; {portsPool[i]}");
-                    }
-                    break;
-                }
-                }
-            });
-        }
+        int[] ports;
 
         if (asynchronous) {
-            List<Task> tasks = new List<Task>();
-            if (tWmi is not null) tasks.Add(tWmi);
-            if (tAd is not null) tasks.Add(tAd);
-            if (tPortScan is not null) tasks.Add(tPortScan);
+            tWmi?.Start();
+            tAd?.Start();
+            Task<int[]> tPortScan = ScanPortsAsync(target, argPortScan, token);
 
-
-            for (int i = 0; i < tasks.Count; i++) {
-                tasks[i].Start();
-            }
-
-            Task.WhenAll(tasks).GetAwaiter().GetResult();
+            Task.WhenAll(tWmi ?? Task.CompletedTask, tAd ?? Task.CompletedTask, tPortScan).GetAwaiter().GetResult();
+            ports = tPortScan.Result;
         }
         else {
             tWmi?.Start();
@@ -287,12 +251,11 @@ internal static class Fetch {
             tAd?.Wait(token);
             if (token.IsCancellationRequested) return null;
 
-
-            tPortScan?.Start();
-            tPortScan?.Wait(token);
+            ports = ScanPortsAsync(target, argPortScan, token).GetAwaiter().GetResult();
             if (token.IsCancellationRequested) return null;
         }
 
+        //in order of preference: an attribute that is already set is kept
         ConcurrentDictionary<string, string[]> data = new ConcurrentDictionary<string, string[]>();
 
         foreach (KeyValuePair<string, string> o in wmi) {
@@ -300,89 +263,64 @@ internal static class Fetch {
         }
 
         foreach (KeyValuePair<string, string> o in ad) {
-            string key = o.Key;
-            if (key == "operating system") { //os not found in ad, use wmi
-                if (!wmi.ContainsKey("operating system")) {
-                    data.TryAdd(key, new string[] { o.Value, "LDAP", String.Empty });
-                }
-            }
-            else {
-                data.TryAdd(key, new string[] { o.Value, "LDAP", String.Empty });
-            }
+            data.TryAdd(o.Key, new string[] { o.Value, "LDAP", String.Empty });
         }
 
-        string portsString = portsBuilder.ToString();
-        if (!String.IsNullOrEmpty(portsString)) {
-            data.TryAdd("ports", new string[] { portsString, "Port-scan", String.Empty });
-        }
+        AddAttribute(data, "ports", String.Join("; ", ports), "Port-scan");
 
         if (wmi.TryGetValue("mac address", out string mac)) {
             mac = mac.Split(';')[0].Trim();
         }
         else {
             mac = Protocols.Arp.ArpRequest(target);
-            if (mac is not null && mac.Length > 0) {
-                data.TryAdd("mac address", new string[] { mac, "ARP", String.Empty });
-            }
+            AddAttribute(data, "mac address", mac, "ARP");
         }
 
         if (!wmi.ContainsKey("manufacturer") && !String.IsNullOrEmpty(mac)) {
             byte[] manufacturerArray = MacLookup.Lookup(mac);
             if (manufacturerArray is not null) {
                 string manufacturer = Encoding.UTF8.GetString(manufacturerArray);
-                if (manufacturer.Length > 0 && manufacturer != "not found") {
-                    data.TryAdd("manufacturer", new string[] { manufacturer, "MAC lookup", String.Empty });
+                if (manufacturer != "not found") {
+                    AddAttribute(data, "manufacturer", manufacturer, "MAC lookup");
                 }
             }
         }
 
-        if (!wmi.ContainsKey("hostname")) {
-            if (netBios is not null && netBios.Length > 0) { //use netbios
-                data.TryAdd("hostname", new string[] { netBios, "NetBIOS", String.Empty });
-            }
-            else if (useDns && hostname is not null && hostname.Length > 0) { //use dns
-                if (hostname.Contains('.')) {
-                    hostname = hostname.Split('.')[0];
-                }
-                data.TryAdd("hostname", new string[] { hostname, "DNS", String.Empty });
-            }
+        AddAttribute(data, "hostname", netBios, "NetBIOS");
+        if (useDns) {
+            AddAttribute(data, "hostname", hostname?.Split('.')[0], "DNS");
         }
 
-        if (!data.ContainsKey("ip") && ipList is not null) {
-            data.TryAdd("ip", new string[] { String.Join("; ", ipList.Select(o => o.ToString())), "IP", String.Empty });
-        }
+        AddAttribute(data, "ip", String.Join("; ", ipList.Select(o => o.ToString())), "IP");
 
-        if (!data.ContainsKey("type") && data.TryGetValue("operating system", out string[] value)) {
-            string os = value[0];
-            if (os.Contains("server", StringComparison.CurrentCultureIgnoreCase)) { //if os is windows server, set type as server
-                data.TryAdd("type", new string[] { "Server", "LDAP", String.Empty });
-            }
+        if (data.TryGetValue("operating system", out string[] os) && os[0].Contains("server", StringComparison.OrdinalIgnoreCase)) { //if os is windows server, set type as server
+            AddAttribute(data, "type", "Server", "LDAP");
         }
 
         if (token.IsCancellationRequested) return null;
 
-        if (!data.ContainsKey("type") && !String.IsNullOrEmpty(portsString)) {
-            int[] ports = portsString.Split(';').Select(o => int.Parse(o.Trim())).ToArray();
-
-            if (ports.Contains(445) && ports.Contains(3389) && (ports.Contains(53) || ports.Contains(67) || ports.Contains(389) || ports.Contains(636) || ports.Contains(853))) { //SMB, RDP, DNS, DHCP, LDAP
-                data.TryAdd("type", new string[] { "Server", "Port-scan", String.Empty });
-            }
-            else if (ports.Contains(445) && ports.Contains(3389)) { //SMB, RDP
-                data.TryAdd("type", new string[] { "Workstation", "Port-scan", String.Empty });
-            }
-            else if (ports.Contains(515) || ports.Contains(631) || ports.Contains(9100)) { //LPD, IPP, Print-server
-                data.TryAdd("type", new string[] { "Printer", "Port-scan", String.Empty });
-            }
-            else if (ports.Contains(6789)) { //ap
-                data.TryAdd("type", new string[] { "Access point", "Port-scan", String.Empty });
-            }
-            else if (ports.Contains(7442) || ports.Contains(7550)) { //cam
-                data.TryAdd("type", new string[] { "Camera", "Port-scan", String.Empty });
-            }
+        if ((ports.Contains(902) || ports.Contains(2179) || ports.Contains(8006)) //ESXi, Hyper-V, Proxmox
+            && (!data.TryGetValue("type", out string[] knownType) || knownType[0] == "Server")) { //a workstation or a laptop can run VMs too
+            data["type"] = new string[] { "Hypervisor", "Port-scan", String.Empty };
+        }
+        else if (ports.Contains(445) && ports.Contains(3389) && (ports.Contains(53) || ports.Contains(67) || ports.Contains(389) || ports.Contains(636) || ports.Contains(853))) { //SMB, RDP, DNS, DHCP, LDAP
+            AddAttribute(data, "type", "Server", "Port-scan");
+        }
+        else if (ports.Contains(445) && ports.Contains(3389)) { //SMB, RDP
+            AddAttribute(data, "type", "Workstation", "Port-scan");
+        }
+        else if (ports.Contains(515) || ports.Contains(631) || ports.Contains(9100)) { //LPD, IPP, Print-server
+            AddAttribute(data, "type", "Printer", "Port-scan");
+        }
+        else if (ports.Contains(6789)) { //ap
+            AddAttribute(data, "type", "Access point", "Port-scan");
+        }
+        else if (ports.Contains(7442) || ports.Contains(7550)) { //cam
+            AddAttribute(data, "type", "Camera", "Port-scan");
         }
 
-        if (!data.ContainsKey("type") && wmi.Count > 0) {
-            data.TryAdd("type", new string[] { "Workstation", "WMI", String.Empty });
+        if (wmi.Count > 0) {
+            AddAttribute(data, "type", "Workstation", "WMI");
         }
 
         if (token.IsCancellationRequested) return null;
@@ -396,35 +334,29 @@ internal static class Fetch {
                 profile = null;
             }
             else if (snmpProfiles.Length == 1) {
-                snmpResult = Protocols.Snmp.Polling.SnmpQuery(ipAddress, snmpProfiles[0], Protocols.Snmp.Oid.GENERIC_OID, Protocols.Snmp.Polling.SnmpOperation.Get);
+                snmpResult = Protocols.Snmp.Polling.SnmpQuery(ipList[0], snmpProfiles[0], Protocols.Snmp.Oid.GENERIC_OID, Protocols.Snmp.Polling.SnmpOperation.Get);
                 profile = snmpProfiles[0];
             }
             else {
-                (snmpResult, profile) = Protocols.Snmp.Polling.SnmpQueryTrialAndError(ipAddress, snmpProfiles, Protocols.Snmp.Oid.GENERIC_OID, token);
+                (snmpResult, profile) = Protocols.Snmp.Polling.SnmpQueryTrialAndError(ipList[0], snmpProfiles, Protocols.Snmp.Oid.GENERIC_OID, token);
             }
 
             Dictionary<string, string> formatted = Protocols.Snmp.Polling.ParseResponse(snmpResult);
-            if (formatted is not null && formatted.TryGetValue(Protocols.Snmp.Oid.SYSTEM_DESCRIPTOR, out string snmpDescription)) {
-                data.TryAdd("descriptor", new string[] { snmpDescription, "SNMP", String.Empty });
-            }
-            if (formatted is not null && formatted.TryGetValue(Protocols.Snmp.Oid.SYSTEM_NAME, out string snmpHostname) && !String.IsNullOrEmpty(snmpHostname)) {
-                data.TryAdd("hostname", new string[] { snmpHostname.Split(".")[0], "SNMP", String.Empty });
-            }
-            if (formatted is not null && formatted.TryGetValue(Protocols.Snmp.Oid.SYSTEM_LOCATION, out string snmpLocation) && !String.IsNullOrEmpty(snmpLocation)) {
-                data.TryAdd("location", new string[] { snmpLocation, "SNMP", String.Empty });
-            }
-            if (formatted is not null && formatted.TryGetValue(Protocols.Snmp.Oid.SYSTEM_CONTACT, out string snmpContact) && !String.IsNullOrEmpty(snmpContact)) {
-                data.TryAdd("contact", new string[] { snmpContact, "SNMP", String.Empty });
+            if (formatted is not null) {
+                AddAttribute(data, "descriptor", formatted.GetValueOrDefault(Protocols.Snmp.Oid.SYSTEM_DESCRIPTOR), "SNMP");
+                AddAttribute(data, "hostname", formatted.GetValueOrDefault(Protocols.Snmp.Oid.SYSTEM_NAME)?.Split('.')[0], "SNMP");
+                AddAttribute(data, "location", formatted.GetValueOrDefault(Protocols.Snmp.Oid.SYSTEM_LOCATION), "SNMP");
+                AddAttribute(data, "contact", formatted.GetValueOrDefault(Protocols.Snmp.Oid.SYSTEM_CONTACT), "SNMP");
             }
 
             if (snmpResult is not null) {
-                data.TryAdd("snmp profile", new string[] { profile.guid.ToString(), "SNMP", String.Empty });
+                AddAttribute(data, "snmp profile", profile.guid.ToString(), "SNMP");
             }
 
             if (token.IsCancellationRequested) return null;
 
             if (!data.ContainsKey("mac address")) {
-                IList<Variable> macAddressResult = Protocols.Snmp.Polling.SnmpQuery(ipAddress, profile, [Protocols.Snmp.Oid.LLDP_LOCAL_SYS_DATA], Protocols.Snmp.Polling.SnmpOperation.Walk);
+                IList<Variable> macAddressResult = Protocols.Snmp.Polling.SnmpQuery(ipList[0], profile, [Protocols.Snmp.Oid.LLDP_LOCAL_SYS_DATA], Protocols.Snmp.Polling.SnmpOperation.Walk);
 
                 if (macAddressResult is not null) {
                     Dictionary<string, byte[]> parsed = Protocols.Snmp.Polling.ParseResponseBytes(macAddressResult);
@@ -435,16 +367,16 @@ internal static class Fetch {
                         && chassisId.Any(o => o != 0)) {
 
                         string macAddress = BitConverter.ToString(chassisId, 2).Replace('-', ':');
-                        data.TryAdd("mac address", new string[] { String.Join("; ", macAddress), "SNMP", String.Empty });
+                        AddAttribute(data, "mac address", macAddress, "SNMP");
                     }
                 }
             }
 
             if (!data.ContainsKey("type")) {
                 if (token.IsCancellationRequested) return null;
-                IList<Variable> dot1dBaseBridgeAddress = Protocols.Snmp.Polling.SnmpQuery(ipAddress, profile, ["1.3.6.1.2.1.17.1.1.0"], Protocols.Snmp.Polling.SnmpOperation.Get);
+                IList<Variable> dot1dBaseBridgeAddress = Protocols.Snmp.Polling.SnmpQuery(ipList[0], profile, ["1.3.6.1.2.1.17.1.1.0"], Protocols.Snmp.Polling.SnmpOperation.Get);
                 if (dot1dBaseBridgeAddress?.Count > 0) {
-                    data.TryAdd("type", new string[] { "Switch", "SNMP", String.Empty });
+                    AddAttribute(data, "type", "Switch", "SNMP");
                 }
             }
 
@@ -456,30 +388,24 @@ internal static class Fetch {
                 case "multiprinter":
                 case "ticket printer":
                 case "printer":
-                    IList<Variable> printerResult = Protocols.Snmp.Polling.SnmpQuery(ipAddress, profile, Protocols.Snmp.Oid.PRINTERS_OID, Protocols.Snmp.Polling.SnmpOperation.Get);
+                    IList<Variable> printerResult = Protocols.Snmp.Polling.SnmpQuery(ipList[0], profile, Protocols.Snmp.Oid.PRINTERS_OID, Protocols.Snmp.Polling.SnmpOperation.Get);
                     Dictionary<string, string> printerFormatted = Protocols.Snmp.Polling.ParseResponse(printerResult);
-                    if (printerFormatted is not null && printerFormatted.TryGetValue(Protocols.Snmp.Oid.PRINTER_MODEL, out string snmpModel)) {
-                        data.TryAdd("model", new string[] { snmpModel, "SNMP", String.Empty });
-                    }
-                    if (printerFormatted is not null && printerFormatted.TryGetValue(Protocols.Snmp.Oid.PRINTER_SERIAL_NO, out string snmpSerialNo)) {
-                        data.TryAdd("serial number", new string[] { snmpSerialNo, "SNMP", String.Empty });
+                    if (printerFormatted is not null) {
+                        AddAttribute(data, "model", printerFormatted.GetValueOrDefault(Protocols.Snmp.Oid.PRINTER_MODEL), "SNMP");
+                        AddAttribute(data, "serial number", printerFormatted.GetValueOrDefault(Protocols.Snmp.Oid.PRINTER_SERIAL_NO), "SNMP");
                     }
                     break;
 
                 case "firewall":
                 case "router":
                 case "switch":
-                    string interfaces = Protocols.Snmp.Polling.FetchInterfaces(ipList[0], profile);
-                    if (interfaces is null) break;
-                    data.TryAdd(".interfaces", new string[] { interfaces, "SNMP", String.Empty });
+                    AddAttribute(data, ".interfaces", Protocols.Snmp.Polling.FetchInterfaces(ipList[0], profile), "SNMP");
                     break;
                 }
             }
         }
 
-        if (token.IsCancellationRequested) {
-            return null;
-        }
+        if (token.IsCancellationRequested) return null;
 
         data.TryGetValue("fqdn", out string[] dataFqdn);
         data.TryGetValue("hostname", out string[] dataHostname);
@@ -494,46 +420,16 @@ internal static class Fetch {
                 (dataHostname?.Length > 0 && Eset.TryResolveDevice(dataHostname[0], out esetEntry, out esetSource, esetSelector));
 
             if (esetMatch) {
-                data.TryAdd("eset uuid", new[] { esetEntry.uuid, esetSource, string.Empty });
+                AddAttribute(data, "eset uuid", esetEntry.uuid, esetSource);
+                AddAttribute(data, "operating system", esetEntry.os, esetSource);
+                AddAttribute(data, "os version", esetEntry.osVer, esetSource);
+                AddAttribute(data, esetEntry.ip?.Contains(':') == true ? "ipv6" : "ip", esetEntry.ip, esetSource);
+                AddAttribute(data, "mac address", esetEntry.mac, esetSource);
+                AddAttribute(data, "manufacturer", esetEntry.manufacturer, esetSource);
+                AddAttribute(data, "serial number", esetEntry.serialNumber, esetSource);
 
-                if (!data.ContainsKey("operating system") && esetEntry.os is not null) {
-                    data.TryAdd("operating system", new[] { esetEntry.os, esetSource, string.Empty });
-                }
-
-                if (!data.ContainsKey("os version") && esetEntry.osVer is not null) {
-                    data.TryAdd("os version", new[] { esetEntry.osVer, esetSource, string.Empty });
-                }
-
-                if (esetEntry.ip is not null) {
-                    if (esetEntry.ip.Contains('.') && !data.ContainsKey("ip")) {
-                        data.TryAdd("ip", new[] { esetEntry.ip, esetSource, string.Empty });
-                    }
-                    else if (esetEntry.ip.Contains(':') && !data.ContainsKey("ipv6")) {
-                        data.TryAdd("ipv6", new[] { esetEntry.ip, esetSource, string.Empty });
-                    }
-                }
-
-                if (!data.ContainsKey("mac address") && esetEntry.mac is not null) {
-                    data.TryAdd("mac address", new[] { esetEntry.mac, esetSource, string.Empty });
-                }
-
-                if (!data.ContainsKey("manufacturer") && esetEntry.manufacturer is not null) {
-                    data.TryAdd("manufacturer", new[] { esetEntry.manufacturer, esetSource, string.Empty });
-                }
-
-                if (!data.ContainsKey("serial number") && esetEntry.serialNumber is not null) {
-                    data.TryAdd("serial number", new[] { esetEntry.serialNumber, esetSource, string.Empty });
-                }
-
-                if (!data.ContainsKey("processor") && esetEntry.processors is not null) {
-                    StringBuilder cpuString = new StringBuilder();
-                    for (int i = 0; i < esetEntry.processors.Length; i++) {
-                        if (String.IsNullOrEmpty(esetEntry.processors[i])) continue;
-                        if (cpuString.Length > 0) cpuString.Append("; ");
-                        string name = Data.ProcessorString(esetEntry.processors[i]);
-                        cpuString.Append(name);
-                    }
-                    data.TryAdd("processor", new[] { cpuString.ToString(), esetSource, string.Empty });
+                if (esetEntry.processors is not null) {
+                    AddAttribute(data, "processor", String.Join("; ", esetEntry.processors.Where(o => !String.IsNullOrEmpty(o)).Select(Data.ProcessorString)), esetSource);
                 }
             }
         }
@@ -547,25 +443,11 @@ internal static class Fetch {
                 (dataHostname?.Length > 0 && EntraId.TryResolveDevice(dataHostname[0], entraSelector, out entraEntry, out entraSource));
 
             if (entraMatch) {
-                if (!String.IsNullOrEmpty(entraEntry.deviceId)) {
-                    data.TryAdd("entra device id", new[] { entraEntry.deviceId, entraSource, string.Empty });
-                }
-
-                if (!data.ContainsKey("operating system") && entraEntry.os is not null) {
-                    data.TryAdd("operating system", new[] { entraEntry.os, entraSource, string.Empty });
-                }
-
-                if (!data.ContainsKey("os version") && entraEntry.osVer is not null) {
-                    data.TryAdd("os version", new[] { entraEntry.osVer, entraSource, string.Empty });
-                }
-
-                if (!data.ContainsKey("manufacturer") && entraEntry.manufacturer is not null) {
-                    data.TryAdd("manufacturer", new[] { entraEntry.manufacturer, entraSource, string.Empty });
-                }
-
-                if (!data.ContainsKey("model") && entraEntry.model is not null) {
-                    data.TryAdd("model", new[] { entraEntry.model, entraSource, string.Empty });
-                }
+                AddAttribute(data, "entra device id", entraEntry.deviceId, entraSource);
+                AddAttribute(data, "operating system", entraEntry.os, entraSource);
+                AddAttribute(data, "os version", entraEntry.osVer, entraSource);
+                AddAttribute(data, "manufacturer", entraEntry.manufacturer, entraSource);
+                AddAttribute(data, "model", entraEntry.model, entraSource);
             }
         }
 
@@ -583,25 +465,46 @@ internal static class Fetch {
         return data;
     }
 
+    //The open ports, in order. None without a mode: the port scan was not asked for.
+    private static async Task<int[]> ScanPortsAsync(string target, string mode, CancellationToken token) {
+        if (String.IsNullOrEmpty(mode)) return [];
+
+        (int from, int to) = mode switch {
+            "wellknown"  => (1, 1023),
+            "extended"   => (1, 8191),
+            "registered" => (1024, 49151),
+            "full"       => (1, 49151),
+            "dynamic"    => (49152, 65535),
+            _            => (0, 0)
+        };
+
+        if (to > 0) {
+            return (await PortScan.ScanRangeAsync(PortScan.FindNmap(), target, from, to, 500, null, token)).ToArray();
+        }
+
+        bool[] open = await PortScan.PortsScanAsync(target, PortScan.BASIC_PORTS, 1000, token);
+        return Enumerable.Range(0, open.Length).Where(i => open[i]).Select(i => (int)PortScan.BASIC_PORTS[i]).ToArray();
+    }
+
+    //Keeps the value an attribute already has.
+    private static void AddAttribute(ConcurrentDictionary<string, string[]> data, string key, string value, string source) {
+        if (String.IsNullOrWhiteSpace(value)) return;
+        data.TryAdd(key, new string[] { value, source, String.Empty });
+    }
+
     private static void ApplyUnifiDevice(ConcurrentDictionary<string, string[]> data, UniFi.DeviceEntry device, string source) {
         if (device.type is not null && (!data.TryGetValue("type", out string[] type) || type[1] == "Port-scan")) {
             data["type"] = new[] { device.type, source, String.Empty };
         }
 
-        void Add(string key, string value) {
-            if (!String.IsNullOrWhiteSpace(value)) {
-                data.TryAdd(key, new[] { value, source, String.Empty });
-            }
-        }
-
-        Add("name", device.name);
-        Add("ip", device.ip);
-        Add("mac address", device.mac);
-        Add("manufacturer", "Ubiquiti");
-        Add("model", device.model);
-        Add("firmware version", device.firmware);
-        Add("serial number", device.serial);
-        Add("unifi id", device.id);
+        AddAttribute(data, "name", device.name, source);
+        AddAttribute(data, "ip", device.ip, source);
+        AddAttribute(data, "mac address", device.mac, source);
+        AddAttribute(data, "manufacturer", "Ubiquiti", source);
+        AddAttribute(data, "model", device.model, source);
+        AddAttribute(data, "firmware version", device.firmware, source);
+        AddAttribute(data, "serial number", device.serial, source);
+        AddAttribute(data, "unifi id", device.id, source);
     }
 
     public static byte[] SingleUserSerialize(HttpListenerContext ctx) {
@@ -623,7 +526,7 @@ internal static class Fetch {
             return "{\"error\":\"Failed to fetch data.\"}"u8.ToArray();
         }
 
-        return JsonSerializer.SerializeToUtf8Bytes(data, fetchSerializerOptions);
+        return JsonSerializer.SerializeToUtf8Bytes(data);
     }
     public static ConcurrentDictionary<string, string[]> SingleUser(string target) {
         if (!OperatingSystem.IsWindows()) return null;
@@ -634,10 +537,24 @@ internal static class Fetch {
         ConcurrentDictionary<string, string[]> data = new ConcurrentDictionary<string, string[]>();
 
         foreach (KeyValuePair<string, string> o in fetch) {
-            data.TryAdd(o.Key, new string[] { o.Value.ToString(), "LDAP", String.Empty });
+            data.TryAdd(o.Key, new string[] { o.Value, "LDAP", String.Empty });
         }
 
         return data;
+    }
+
+    //A "name=value" on each line.
+    private static Dictionary<string, string> ReadOptions(HttpListenerContext ctx) {
+        using StreamReader reader = new StreamReader(ctx.Request.InputStream, ctx.Request.ContentEncoding);
+
+        Dictionary<string, string> options = new Dictionary<string, string>();
+        foreach (string line in reader.ReadToEnd().Split('\n')) {
+            int separator = line.IndexOf('=');
+            if (separator < 1) continue;
+            options[line[..separator]] = line[(separator + 1)..].Trim();
+        }
+
+        return options;
     }
 
     public static byte[] DevicesTask(HttpListenerContext ctx, string origin) {
@@ -648,97 +565,22 @@ internal static class Fetch {
         parameters.TryGetValue("range", out string range);
         parameters.TryGetValue("domain", out string domain);
 
-        using StreamReader reader = new StreamReader(ctx.Request.InputStream, ctx.Request.ContentEncoding);
-        string payload = reader.ReadToEnd();
-        string[] payloadLines = payload.Split("\n");
-
-        string dns = null;
-        string wmi = null;
-        string ldap = null;
-        string portScan = null;
-        string esetApi = null;
-        string entraApi = null;
-        string unifiApi = null;
-        string retriesStr = null;
-        string intervalStr = null;
-
-        string snmp2 = null;
-        string[] snmp2Profiles = null;
-
-        string snmp3 = null;
-        string[] snmp3Profiles = null;
-
-        for (int i = 0; i < payloadLines.Length; i++) {
-            if (payloadLines[i].StartsWith("dns=")) {
-                dns = payloadLines[i][4..].Trim();
-            }
-            else if (payloadLines[i].StartsWith("wmi=")) {
-                wmi = payloadLines[i][4..].Trim();
-            }
-            else if (payloadLines[i].StartsWith("ldap=")) {
-                ldap = payloadLines[i][5..].Trim();
-            }
-            else if (payloadLines[i].StartsWith("portscan=")) {
-                portScan = payloadLines[i][9..].Trim();
-            }
-            else if (payloadLines[i].StartsWith("eset=")) {
-                esetApi = payloadLines[i][5..].Trim();
-            }
-            else if (payloadLines[i].StartsWith("entra=")) {
-                entraApi = payloadLines[i][6..].Trim();
-            }
-            else if (payloadLines[i].StartsWith("unifi=")) {
-                unifiApi = payloadLines[i][6..].Trim();
-            }
-            else if (payloadLines[i].StartsWith("retries=")) {
-                retriesStr = payloadLines[i][8..].Trim();
-            }
-            else if (payloadLines[i].StartsWith("interval=")) {
-                intervalStr = payloadLines[i][9..].Trim();
-            }
-            else if (payloadLines[i].StartsWith("snmp2=")) {
-                snmp2 = payloadLines[i][6..].Trim();
-            }
-            else if (payloadLines[i].StartsWith("snmp3=")) {
-                snmp3 = payloadLines[i][6..].Trim();
-            }
-            else if (payloadLines[i].StartsWith("snmp2profiles=")) {
-                snmp2Profiles = payloadLines[i][14..].ToLower().Trim().Split(',');
-            }
-            else if (payloadLines[i].StartsWith("snmp3profiles=")) {
-                snmp3Profiles = payloadLines[i][14..].ToLower().Trim().Split(',');
-            }
-        }
-
-        dns         ??= "false";
-        wmi         ??= "false";
-        ldap        ??= "false";
-        snmp2       ??= "false";
-        snmp3       ??= "false";
-        portScan    ??= "false";
-        retriesStr  ??= "0";
-        intervalStr ??= "-1";
+        Dictionary<string, string> options = ReadOptions(ctx);
 
         SnmpProfiles.Profile[] snmpProfiles = SnmpProfiles.Load();
         List<SnmpProfiles.Profile> filteredSnmpProfiles = new List<SnmpProfiles.Profile>();
 
-        if (snmp2.Equals("true")) {
-            snmp2Profiles ??= snmpProfiles.Where(o=>o.version != 3).Select(o=>o.guid.ToString()).ToArray();
-
-            filteredSnmpProfiles.AddRange(
-                snmpProfiles.Where(o => o.version != 3 && snmp2Profiles.Contains(o.guid.ToString().ToLower()))
-            );
+        if (options.GetValueOrDefault("snmp2") == "true") {
+            string[] selected = options.GetValueOrDefault("snmp2profiles")?.ToLower().Split(','); //all, when none is named
+            filteredSnmpProfiles.AddRange(snmpProfiles.Where(o => o.version != 3 && (selected is null || selected.Contains(o.guid.ToString()))));
         }
 
-        if (snmp3.Equals("true")) {
-            snmp3Profiles ??= snmpProfiles.Where(o=>o.version == 3).Select(o=>o.guid.ToString()).ToArray();
-
-            filteredSnmpProfiles.AddRange(
-                snmpProfiles.Where(o => o.version == 3 && snmp3Profiles.Contains(o.guid.ToString().ToLower()))
-            );
+        if (options.GetValueOrDefault("snmp3") == "true") {
+            string[] selected = options.GetValueOrDefault("snmp3profiles")?.ToLower().Split(',');
+            filteredSnmpProfiles.AddRange(snmpProfiles.Where(o => o.version == 3 && (selected is null || selected.Contains(o.guid.ToString()))));
         }
 
-        float interval = intervalStr switch {
+        float interval = options.GetValueOrDefault("interval") switch {
             "0" => .5f,
             "1" => 1,
             "2" => 2,
@@ -756,7 +598,6 @@ internal static class Fetch {
         if (!String.IsNullOrEmpty(range)) {
             string[] split = range.Split('-');
             if (split.Length != 2) return Data.CODE_INVALID_ARGUMENT.Array;
-            if (split[0] is null || split[1] is null) return Data.CODE_INVALID_ARGUMENT.Array;
 
             byte[] arrFrom = IPAddress.Parse(split[0]).GetAddressBytes();
             byte[] arrTo = IPAddress.Parse(split[1]).GetAddressBytes();
@@ -781,17 +622,13 @@ internal static class Fetch {
         }
         else if (parameters.ContainsKey("update")) {
             IEnumerable<Database.Entry> values = DatabaseInstances.devices.dictionary.Values;
-            List<string> gist = new List<string>(values.Count());
+            List<string> gist = new List<string>();
             foreach (Database.Entry entry in values) {
-                entry.attributes.TryGetValue("ip", out Database.Attribute ip);
-                entry.attributes.TryGetValue("hostname", out Database.Attribute hostname);
-                if (ip is not null) {
+                if (entry.attributes.TryGetValue("ip", out Database.Attribute ip) && !String.IsNullOrWhiteSpace(ip.value)) {
                     gist.Add(ip.value);
-                    continue;
                 }
-                else if (hostname is not null) {
+                else if (entry.attributes.TryGetValue("hostname", out Database.Attribute hostname) && !String.IsNullOrWhiteSpace(hostname.value)) {
                     gist.Add(hostname.value);
-                    continue;
                 }
             }
             hosts = gist.ToArray();
@@ -800,21 +637,21 @@ internal static class Fetch {
             return Data.CODE_INVALID_ARGUMENT.Array;
         }
 
-        if (!int.TryParse(retriesStr, out int retries)) {
+        if (!int.TryParse(options.GetValueOrDefault("retries"), out int retries)) {
             retries = 0;
         }
 
         return DevicesTask(
             hosts,
-            dns?.Equals("true") ?? false,
-            wmi?.Equals("true") ?? false,
-            ldap?.Equals("true") ?? false,
+            options.GetValueOrDefault("dns") == "true",
+            options.GetValueOrDefault("wmi") == "true",
+            options.GetValueOrDefault("ldap") == "true",
             filteredSnmpProfiles.ToArray(),
-            portScan,
+            options.GetValueOrDefault("portscan"),
             new IntegrationSelectors(
-                Integration.Integration.NormalizeSelector(esetApi),
-                Integration.Integration.NormalizeSelector(entraApi),
-                Integration.Integration.NormalizeSelector(unifiApi)
+                Integration.Integration.NormalizeSelector(options.GetValueOrDefault("eset")),
+                Integration.Integration.NormalizeSelector(options.GetValueOrDefault("entra")),
+                Integration.Integration.NormalizeSelector(options.GetValueOrDefault("unifi"))
             ),
             retries,
             interval,
@@ -876,7 +713,6 @@ internal static class Fetch {
                         }
                         else if (!result[i].IsEmpty) {
                             task.CompletedSteps = ++totalFetched;
-                            if (dataset.ContainsKey(queue[i])) continue;
                             dataset.TryAdd(queue[i], result[i]);
                         }
                     }
@@ -923,7 +759,7 @@ internal static class Fetch {
                 }
 
                 foreach (ConcurrentDictionary<string, string[]> properties in dataset.Values) {
-                    if (properties is not null) Remember(properties);
+                    Remember(properties);
                 }
 
                 int added = 0;
@@ -990,26 +826,13 @@ internal static class Fetch {
     public static byte[] UsersTask(HttpListenerContext ctx, string origin) {
         Dictionary<string, string> parameters = Listener.ParseQuery(ctx);
 
-        using StreamReader reader = new StreamReader(ctx.Request.InputStream, ctx.Request.ContentEncoding);
-        string[] payloadLines = reader.ReadToEnd().Split('\n');
+        Dictionary<string, string> options = ReadOptions(ctx);
 
-        string ldap = null;
-        string entra = null;
-
-        for (int i = 0; i < payloadLines.Length; i++) {
-            if (payloadLines[i].StartsWith("ldap=")) {
-                ldap = payloadLines[i][5..].Trim();
-            }
-            else if (payloadLines[i].StartsWith("entra=")) {
-                entra = payloadLines[i][6..].Trim();
-            }
-        }
-
-        bool useLdap = !String.Equals(ldap, "false", StringComparison.OrdinalIgnoreCase);
-        string entraSelector = Integration.Integration.NormalizeSelector(entra);
+        bool useLdap = !String.Equals(options.GetValueOrDefault("ldap"), "false", StringComparison.OrdinalIgnoreCase);
+        string entraSelector = Integration.Integration.NormalizeSelector(options.GetValueOrDefault("entra"));
 
         if (!useLdap && entraSelector is null) {
-            return Data.CODE_INVALID_ARGUMENT.ToArray();
+            return Data.CODE_INVALID_ARGUMENT.Array;
         }
 
         if (entraSelector is not null && Integration.Integration.GetEnabledInstances("entra", entraSelector).Length == 0) {
@@ -1020,12 +843,12 @@ internal static class Fetch {
 
         if (useLdap) {
             if (parameters is null) {
-                return Data.CODE_INVALID_ARGUMENT.ToArray();
+                return Data.CODE_INVALID_ARGUMENT.Array;
             }
 
             if (parameters.ContainsKey("update")) {
                 IEnumerable<Database.Entry> values = DatabaseInstances.users.dictionary.Values;
-                List<string> list = new List<string>(values.Count());
+                List<string> list = new List<string>();
                 foreach (Database.Entry entry in values) {
                     if (!entry.attributes.TryGetValue("type", out Database.Attribute type)) continue;
                     if (!entry.attributes.TryGetValue("username", out Database.Attribute username)) continue;
@@ -1038,14 +861,14 @@ internal static class Fetch {
             }
             else if (parameters.TryGetValue("domain", out string domain)) {
                 if (domain is null) {
-                    return Data.CODE_INVALID_ARGUMENT.ToArray();
+                    return Data.CODE_INVALID_ARGUMENT.Array;
                 }
 
                 users = OperatingSystem.IsWindows() ? Protocols.Ldap.GetAllUsers(domain) : Array.Empty<string>();
                 if (users is null) return Data.CODE_FAILED.Array;
             }
             else {
-                return Data.CODE_INVALID_ARGUMENT.ToArray();
+                return Data.CODE_INVALID_ARGUMENT.Array;
             }
         }
 
@@ -1078,7 +901,7 @@ internal static class Fetch {
                 ConcurrentDictionary<string, string[]> hash = SingleUser(users[i]);
                 task.CompletedSteps++;
 
-                dataset.TryAdd(users[i], hash);
+                if (hash is not null) dataset.TryAdd(users[i], hash); //null, when it is not found
 
                 if (task.cancellationToken.IsCancellationRequested) {
                     break;
@@ -1104,7 +927,7 @@ internal static class Fetch {
                         keys.Add(datasetKey, datasetKey);
                     }
 
-                    if (!dataset.TryGetValue(datasetKey, out ConcurrentDictionary<string, string[]> properties) || properties is null) {
+                    if (!dataset.TryGetValue(datasetKey, out ConcurrentDictionary<string, string[]> properties)) {
                         properties = new ConcurrentDictionary<string, string[]>();
                         dataset[datasetKey] = properties;
                     }
@@ -1147,46 +970,26 @@ internal static class Fetch {
 
     public static byte[] Status() {
         if (result is not null) {
-            StringBuilder response = new StringBuilder();
-
-            response.Append('{');
-            response.Append($"\"name\":\"{Data.EscapeJsonText(result.Value.name)}\",");
-            response.Append($"\"type\":\"{result.Value.type}\",");
-            response.Append($"\"status\":\"pending\",");
-            response.Append($"\"started\":\"{result.Value.started}\",");
-            response.Append($"\"finished\":\"{result.Value.finished}\",");
-            response.Append($"\"successful\":\"{result.Value.successful}\",");
-            response.Append($"\"unsuccessful\":\"{result.Value.unsuccessful}\"");
-            response.Append('}');
-
-            return Encoding.UTF8.GetBytes(response.ToString());
+            return JsonSerializer.SerializeToUtf8Bytes(new {
+                name         = result.Value.name,
+                type         = result.Value.type.ToString(),
+                status       = "pending",
+                started      = result.Value.started.ToString(),
+                finished     = result.Value.finished.ToString(),
+                successful   = result.Value.successful.ToString(),
+                unsuccessful = result.Value.unsuccessful.ToString()
+            });
         }
 
         if (task is not null) {
-            StringBuilder response = new StringBuilder();
-
-            if (task.cancellationToken.IsCancellationRequested) {
-                response.Append('{');
-                response.Append($"\"name\":\"{Data.EscapeJsonText(task.name)}\",");
-                response.Append($"\"status\":\"canceling\",");
-                response.Append($"\"started\":\"{task.started}\",");
-                response.Append($"\"completed\":\"{task.CompletedSteps}\",");
-                response.Append($"\"total\":\"{task.TotalSteps}\",");
-                response.Append($"\"etc\":\"{task.CalculateEtc()}\"");
-                response.Append('}');
-                return Encoding.UTF8.GetBytes(response.ToString());
-            }
-            else {
-                response.Append('{');
-                response.Append($"\"name\":\"{Data.EscapeJsonText(task.name)}\",");
-                response.Append($"\"status\":\"{task.status}\",");
-                response.Append($"\"started\":\"{task.started}\",");
-                response.Append($"\"completed\":\"{task.CompletedSteps}\",");
-                response.Append($"\"total\":\"{task.TotalSteps}\",");
-                response.Append($"\"etc\":\"{task.CalculateEtc()}\"");
-                response.Append('}');
-                return Encoding.UTF8.GetBytes(response.ToString());
-            }
+            return JsonSerializer.SerializeToUtf8Bytes(new {
+                name      = task.name,
+                status    = task.cancellationToken.IsCancellationRequested ? "canceling" : task.status.ToString(),
+                started   = task.started.ToString(),
+                completed = task.CompletedSteps.ToString(),
+                total     = task.TotalSteps.ToString(),
+                etc       = task.CalculateEtc()
+            });
         }
 
         return "{\"status\":\"none\"}"u8.ToArray();
@@ -1211,7 +1014,10 @@ internal static class Fetch {
             return Data.CODE_INVALID_ARGUMENT.Array;
         }
 
-        parameters.TryGetValue("condition", out string targetAttribute);
+        if (!parameters.TryGetValue("condition", out string targetAttribute)) {
+            return Data.CODE_INVALID_ARGUMENT.Array;
+        }
+
         parameters.TryGetValue("action", out string action);
 
         Database.SaveMethod saveMethod = action switch {
@@ -1221,6 +1027,12 @@ internal static class Fetch {
             "4" => Database.SaveMethod.merge,
             _   => Database.SaveMethod.createnew
         };
+
+        return ApproveLastTask(targetAttribute, saveMethod, origin);
+    }
+
+    public static byte[] ApproveLastTask(string targetAttribute, Database.SaveMethod saveMethod, string origin) {
+        if (result is null) return Data.CODE_TASK_DONT_EXIST.Array;
 
         Database database;
 
@@ -1240,17 +1052,13 @@ internal static class Fetch {
             return Data.CODE_INVALID_ARGUMENT.Array;
         }
 
-        Dictionary<string, string> conflicted = new Dictionary<string, string>();
+        Dictionary<string, string> conflicted = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
 
         foreach (KeyValuePair<string, Database.Entry> entry in database.dictionary) {
             if (!entry.Value.attributes.TryGetValue(targetAttribute, out Database.Attribute attribute)) continue;
 
-            string[] key = attribute.value.Split(';').Select(o => o.Trim().ToLower()).ToArray();
-
-            for (int i = 0; i < key.Length; i++) {
-                if (key[i].Length == 0) continue;
-                if (conflicted.ContainsKey(key[i])) continue;
-                conflicted.Add(key[i], entry.Value.filename);
+            foreach (string key in attribute.value.Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)) {
+                conflicted.TryAdd(key, entry.Value.filename);
             }
         }
 
@@ -1267,8 +1075,10 @@ internal static class Fetch {
             }
 
             if (pair.Value.TryGetValue(targetAttribute, out string[] targetValue)
-                && conflicted.TryGetValue(targetValue[0], out string file)
+                && conflicted.TryGetValue(targetValue[0].Split(';')[0].Trim(), out string file)
                 && database.dictionary.TryGetValue(file, out Database.Entry oldEntry)) { //conflict triggered
+
+                if (saveMethod == Database.SaveMethod.ignore) continue;
 
                 //keep old name if exists
                 if (oldEntry.attributes.TryGetValue("name", out Database.Attribute oldName) && !String.IsNullOrEmpty(oldName.value)) {
@@ -1280,14 +1090,16 @@ internal static class Fetch {
                     attributes.AddOrUpdate("type", oldType, (_, _) => oldType);
                 }
 
+                if (saveMethod == Database.SaveMethod.createnew) {
+                    file = null; //a new file, or it would replace the old one
+                }
+
                 database.Save(file, attributes, saveMethod, origin);
             }
             else {
                 database.Save(null, attributes, saveMethod, origin);
             }
         }
-
-        conflicted.Clear();
 
         if (result.Value.type == FetchType.devices) {
             KeepAlive.Broadcast("{\"action\":\"approve-fetch\",\"type\":\"devices\"}"u8.ToArray(), "/fetch/status");
@@ -1304,28 +1116,13 @@ internal static class Fetch {
     }
 
     public static byte[] DiscardLastTask(string origin) {
+        if (result is null) return Data.CODE_TASK_DONT_EXIST.Array;
+
         KeepAlive.Broadcast("{\"action\":\"discard-fetch\",\"type\":\"devices\"}"u8.ToArray(), "/fetch/status");
         Logger.Action(origin, "Fetch", "Discard fetched data");
 
         result = null;
         task = null;
         return Data.CODE_OK.Array;
-    }
-}
-
-file sealed class FetchedDataJsonConverter : JsonConverter<Dictionary<string, string>> {
-    public override Dictionary<string, string> Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options) {
-        return null;
-    }
-
-    public override void Write(Utf8JsonWriter writer, Dictionary<string, string> value, JsonSerializerOptions options) {
-        writer.WriteStartObject();
-
-        foreach (KeyValuePair<string, string> pair in value) {
-            writer.WritePropertyName(pair.Key);
-            writer.WriteStringValue(pair.Value);
-        }
-
-        writer.WriteEndObject();
     }
 }
