@@ -560,7 +560,7 @@
 	-webkit-user-select: text; user-select: text;
 }
 
-.ares-box > .ares-teammate > .in .ares-bubble,
+.ares-box > div:where(.ares-teammate) > .in .ares-bubble,
 .ares-box > div > .out .ares-bubble {
 	display: inline-block;
 	text-align: start;

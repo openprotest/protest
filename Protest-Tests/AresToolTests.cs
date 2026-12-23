@@ -1885,7 +1885,7 @@ public class AresToolTests {
 
     [Test]
     public void TerminalActionsAreLoggedOnBehalfOfTheUser() {
-        Assert.That(RemoteSession.AresOrigin("alice"), Is.EqualTo("A.R.E.S. o/b/o alice"));
+        Assert.That(RemoteSession.AresOrigin("alice"), Is.EqualTo("ARES o/b/o alice"));
     }
 
     //Supervised, a call waits for the user and only an allowed one runs. Without an answer it does not run either.

@@ -97,7 +97,7 @@ internal static class Logger {
 
             DateTime now = DateTime.UtcNow;
             string date = now.ToString(Data.DATETIME_FORMAT_FILE);
-            string message = $"{date,-24}{category,-20}{origin,-24}{action}";
+            string message = $"{date,-24}{category,-20}{origin,-28}{action}";
             lock (actionMutex) {
                 try {
                     string fileDate = now.ToString(Data.DATE_FORMAT_FILE);
@@ -160,21 +160,8 @@ internal static class Logger {
                 return "end"u8.ToArray();
             }
 
-            long totalLength = 0;
-            for (int i = 0; i < selectedFiles.Length; i++) {
-                totalLength += selectedFiles[i].Length;
-            }
-
-            byte[] result = new byte[totalLength];
-            int offset = 0;
-
-            for (int i = 0; i < selectedFiles.Length; i++) {
-                byte[] chunk = File.ReadAllBytes(selectedFiles[i].FullName);
-                Buffer.BlockCopy(chunk, 0, result, offset, chunk.Length);
-                offset += chunk.Length;
-            }
-
-            return result;
+            string text = String.Concat(selectedFiles.Select(file => ReadLog(file.FullName)));
+            return System.Text.Encoding.UTF8.GetBytes(text);
         }
         catch (IOException ex) {
             Logger.Error(ex);
@@ -230,14 +217,22 @@ internal static class Logger {
         }
 
         try {
-            byte[] bytes;
+            string text;
             lock (actionMutex) {
-                bytes = File.ReadAllBytes(filename);
+                text = ReadLog(filename);
             }
-            return bytes;
+            return System.Text.Encoding.UTF8.GetBytes(text);
         }
-        catch {
+        catch (Exception ex) {
+            Logger.Error(ex);
             return null;
         }
+    }
+
+    //actionWriter keeps its file open, so the read has to share write access (File.ReadAllText does not)
+    private static string ReadLog(string path) {
+        using FileStream stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+        using StreamReader reader = new StreamReader(stream, System.Text.Encoding.UTF8);
+        return reader.ReadToEnd();
     }
 }
