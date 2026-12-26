@@ -376,9 +376,9 @@ internal static class Topology {
             lldp = new {
                 file = file,
 
-                localChassisIdSubtype  = int.TryParse(localChassisIdSubtype?.Data?.ToString(), out int localChassisIdSubtypeInt) ? localChassisIdSubtypeInt : -1,
-                localChassisId         = GetChassisId(localChassisIdSubtype?.Data?.ToString(), localChassisId?.Data),
-                localHostname          = localHostname?.Data.ToString(),
+                localChassisIdSubtype  = int.TryParse(localChassisIdSubtype.Data?.ToString(), out int localChassisIdSubtypeInt) ? localChassisIdSubtypeInt : -1,
+                localChassisId         = GetChassisId(localChassisIdSubtype.Data?.ToString(), localChassisId.Data),
+                localHostname          = localHostname.Data?.ToString(),
                 //localDescription       = localDescription.Data.ToString(),
 
                 localPortCount         = localPortIdSubtype?.Count ?? 0,
@@ -723,19 +723,25 @@ internal static class Topology {
         switch (chassisIdSubtype) {
         case 4: //mac
             foreach (KeyValuePair<string, Database.Entry> device in DatabaseInstances.devices.dictionary) {
-                if (MatchDatabaseAttribute(device.Value, "mac address", chassisId)) return device.Key;
+                if (MatchDatabaseAttribute(device.Value, "mac address", chassisId)) {
+                    return device.Key;
+                }
             }
             break;
 
         case 5: //ip address
             foreach (KeyValuePair<string, Database.Entry> device in DatabaseInstances.devices.dictionary) {
-                if (MatchDatabaseAttribute(device.Value, "ip", chassisId)) return device.Key;
+                if (MatchDatabaseAttribute(device.Value, "ip", chassisId)) {
+                    return device.Key;
+                }
             }
             break;
 
         case 7: //local
             foreach (KeyValuePair<string, Database.Entry> device in DatabaseInstances.devices.dictionary) {
-                if (MatchDatabaseAttribute(device.Value, "hostname", chassisId)) return device.Key;
+                if (MatchDatabaseAttribute(device.Value, "hostname", chassisId)) {
+                    return device.Key;
+                }
             }
             break;
         }
@@ -743,19 +749,25 @@ internal static class Topology {
         switch (portIdSubtype) {
         case 3: //mac
             foreach (KeyValuePair<string, Database.Entry> device in DatabaseInstances.devices.dictionary) {
-                if (MatchDatabaseAttribute(device.Value, "mac address", portId)) return device.Key;
+                if (MatchDatabaseAttribute(device.Value, "mac address", portId)) {
+                    return device.Key;
+                }
             }
             break;
 
         case 4: //ip address
             foreach (KeyValuePair<string, Database.Entry> device in DatabaseInstances.devices.dictionary) {
-                if (MatchDatabaseAttribute(device.Value, "ip", portId)) return device.Key;
+                if (MatchDatabaseAttribute(device.Value, "ip", portId)) {
+                    return device.Key;
+                }
             }
             break;
         }
 
         foreach (KeyValuePair<string, Database.Entry> device in DatabaseInstances.devices.dictionary) {
-            if (MatchDatabaseAttribute(device.Value, "hostname", systemName)) return device.Key;
+            if (MatchDatabaseAttribute(device.Value, "hostname", systemName)) {
+                return device.Key;
+            }
         }
 
         return null;
@@ -763,7 +775,9 @@ internal static class Topology {
 
     private static string GetDatabaseEntryByMac(string mac) {
         foreach (KeyValuePair<string, Database.Entry> device in DatabaseInstances.devices.dictionary) {
-            if (MatchDatabaseAttribute(device.Value, "mac address", mac)) return device.Key;
+            if (MatchDatabaseAttribute(device.Value, "mac address", mac)) {
+                return device.Key;
+            }
         }
 
         return null;

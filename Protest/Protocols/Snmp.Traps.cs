@@ -37,6 +37,8 @@ internal static partial class Traps {
     private const int    TIMESTAMP_LENGTH    = 23;
     private const sbyte  OFF                 = -1;
 
+    private const string OID_SYS_UPTIME            = "1.3.6.1.2.1.1.3.0";
+    private const string OID_SNMP_TRAP_OID         = "1.3.6.1.6.3.1.1.4.1.0";
     private const string OID_SNMP_TRAPS            = "1.3.6.1.6.3.1.1.5.";
     private const string OID_SNMP_TRAP_ADDRESS     = "1.3.6.1.6.3.18.1.3.0";
     private const string OID_USM_UNKNOWN_ENGINE_ID = "1.3.6.1.6.3.15.1.1.4.0";
@@ -688,8 +690,8 @@ internal static partial class Traps {
         file = null;
 
         //header, privacy and scope are not supported on v1 traps
-        if (message is TrapV1Message v1) {
-            if (!IsCommunityAccepted(credentials, v1.Community)) return Outcome.Rejected;
+        if (message is SnmpV1Message { Pdu: TrapPdu v1 }) {
+            if (!IsCommunityAccepted(credentials, message.Community())) return Outcome.Rejected;
 
             string oid = V1TrapOid(v1);
             trap = new Trap {
@@ -698,7 +700,7 @@ internal static partial class Traps {
                 oid       = oid,
                 uptime    = v1.TimeStamp,
                 origin    = v1.AgentAddress?.ToString() ?? String.Empty,
-                variables = v1.Variables(),
+                variables = message.Variables(),
                 severity  = TrapSeverity(oid)
             };
 
@@ -732,15 +734,19 @@ internal static partial class Traps {
             if (!IsCommunityAccepted(credentials, message.Community())) return Outcome.Rejected;
         }
 
-        (ObjectIdentifier enterprise, uint timestamp) = message switch {
-            TrapV2Message o         => (o.Enterprise, o.TimeStamp),
-            InformRequestMessage o  => (o.Enterprise, o.TimeStamp),
+        (string trapOid, uint timestamp) = message switch {
+            TrapV2Message o         => (o.Enterprise.ToString(), o.TimeStamp),
+            InformRequestMessage o  => (o.Enterprise.ToString(), o.TimeStamp),
             _                       => (null, 0u)
         };
-        if (enterprise is null) return Outcome.Rejected;
+        if (trapOid is null) return Outcome.Rejected;
 
         IList<Variable> variables = message.Variables();
-        string trapOid = enterprise.ToString();
+
+        //v2c notifications also list the time stamp and the trap oid, these are kept on their own
+        if (variables.Count > 1 && variables[0].Id.ToString() == OID_SYS_UPTIME && variables[1].Id.ToString() == OID_SNMP_TRAP_OID) {
+            variables = variables.Skip(2).ToList();
+        }
 
         trap = new Trap {
             version   = message.Version == VersionCode.V3 ? "3" : "2c",
@@ -759,7 +765,7 @@ internal static partial class Traps {
         //unmatched informs are not stored, acknowledging would tell the sender they were delivered
         if (type == SnmpType.InformRequestPdu && file.Length > 0) {
             if (message.Version == VersionCode.V3) {
-                SendV3Response(runner, message, endpoint);
+                SendV3Response(runner, credentials, message, endpoint);
             }
             else {
                 ResponseMessage response = new ResponseMessage(message.RequestId(), message.Version, message.Community(), ErrorCode.NoError, 0, message.Pdu().Variables);
@@ -771,19 +777,19 @@ internal static partial class Traps {
     }
 
     private static bool IsCommunityAccepted(Credentials credentials, OctetString community) {
-        return credentials.communities is null || credentials.communities.Contains(community?.ToString() ?? String.Empty);
+        return credentials.communities is null || credentials.communities.Contains(community.ToString());
     }
 
     private static bool IsLocalEngine(OctetString id) {
-        return id is not null && id.GetRaw().AsSpan().SequenceEqual(engineId);
+        return id.GetRaw().AsSpan().SequenceEqual(engineId);
     }
 
     //RFC 3584 3.1
-    private static string V1TrapOid(TrapV1Message trap) {
-        if (trap.Generic != GenericCode.EnterpriseSpecific) {
-            return $"{OID_SNMP_TRAPS}{(int)trap.Generic + 1}";
+    private static string V1TrapOid(TrapPdu trap) {
+        if (trap.GenericTrap != (int)GenericCode.EnterpriseSpecific) {
+            return $"{OID_SNMP_TRAPS}{trap.GenericTrap + 1}";
         }
-        return $"{trap.Enterprise}.0.{trap.Specific}";
+        return $"{trap.Enterprise}.0.{trap.SpecificTrap}";
     }
 
     //the original sender, when a trap is forwarded (RFC 3584 3.1)
@@ -828,7 +834,9 @@ internal static partial class Traps {
         SendTo(runner, report.ToBytes(), endpoint);
     }
 
-    private static void SendV3Response(Runner runner, ISnmpMessage request, IPEndPoint endpoint) {
+    private static void SendV3Response(Runner runner, Credentials credentials, ISnmpMessage request, IPEndPoint endpoint) {
+        //the privacy provider is not set on a parsed message
+        IPrivacyProvider privacy = credentials.registry.Find(request.Parameters.UserName);
         Levels level = request.Header.SecurityLevel & ~Levels.Reportable;
         OctetString id = new OctetString(engineId);
 
@@ -840,10 +848,10 @@ internal static partial class Traps {
                 new Integer32(engineBoots),
                 new Integer32(EngineTime),
                 request.Parameters.UserName,
-                request.Privacy.AuthenticationProvider.CleanDigest,
-                request.Privacy.Salt),
+                privacy.AuthenticationProvider.CleanDigest,
+                privacy.Salt),
             new Scope(id, request.Scope.ContextName, new ResponsePdu(request.RequestId(), ErrorCode.NoError, 0, request.Pdu().Variables)),
-            request.Privacy,
+            privacy,
             (level & Levels.Authentication) != 0,
             null);
 

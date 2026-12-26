@@ -83,7 +83,7 @@ internal static partial class Polling {
         if (oidArray.Length == 0) return Data.CODE_INVALID_ARGUMENT.Array;
 
         try {
-            OctetString data = null;
+            OctetString? data = null;
             if (operation == SnmpOperation.Set) {
                 parameters.TryGetValue("value", out string valueString);
                 if (valueString is null) { return Data.CODE_INVALID_ARGUMENT.Array; }
@@ -112,16 +112,16 @@ internal static partial class Polling {
     internal static IList<Variable> SnmpRequestV1V2(IPAddress ipAddress, VersionCode version, int timeout, string communityString, string[] oidArray, SnmpOperation operation, string dataString = null) {
         IPEndPoint endpoint = new IPEndPoint(ipAddress, 161);
         OctetString community = new OctetString(communityString);
-        OctetString data = dataString is null ? null : new OctetString(dataString);
+        OctetString? data = dataString is null ? null : new OctetString(dataString);
         return SnmpRequestV1V2(endpoint, version, timeout, community, oidArray, operation, data);
     }
 
-    internal static IList<Variable> SnmpRequestV1V2(IPAddress ipAddress, VersionCode version, int timeout, OctetString community, string[] oidArray, SnmpOperation operation, OctetString data = null) {
+    internal static IList<Variable> SnmpRequestV1V2(IPAddress ipAddress, VersionCode version, int timeout, OctetString community, string[] oidArray, SnmpOperation operation, OctetString? data = null) {
         IPEndPoint endpoint = new IPEndPoint(ipAddress, 161);
         return SnmpRequestV1V2(endpoint, version, timeout, community, oidArray, operation, data);
     }
 
-    internal static IList<Variable> SnmpRequestV1V2(IPEndPoint endpoint, VersionCode version, int timeout, OctetString community, string[] oidArray, SnmpOperation operation, OctetString data = null) {
+    internal static IList<Variable> SnmpRequestV1V2(IPEndPoint endpoint, VersionCode version, int timeout, OctetString community, string[] oidArray, SnmpOperation operation, OctetString? data = null) {
         if (operation == SnmpOperation.Get) {
             IList<Variable> oidList = oidArray
                 .Select(o=> new Variable(new ObjectIdentifier(o.Trim())))
@@ -150,12 +150,12 @@ internal static partial class Polling {
         }
     }
 
-    internal static IList<Variable> SnmpRequestV3(IPAddress ipAddress, int timeout, Tools.SnmpProfiles.Profile profile, string[] oidArray, SnmpOperation operation, OctetString data = null) {
+    internal static IList<Variable> SnmpRequestV3(IPAddress ipAddress, int timeout, Tools.SnmpProfiles.Profile profile, string[] oidArray, SnmpOperation operation, OctetString? data = null) {
         IPEndPoint endpoint = new IPEndPoint(ipAddress, 161);
         return SnmpRequestV3(endpoint, timeout, profile, oidArray, operation, data);
     }
 
-    internal static IList<Variable> SnmpRequestV3(IPEndPoint endpoint, int timeout, Tools.SnmpProfiles.Profile profile, string[] oidArray, SnmpOperation operation, OctetString data = null) {
+    internal static IList<Variable> SnmpRequestV3(IPEndPoint endpoint, int timeout, Tools.SnmpProfiles.Profile profile, string[] oidArray, SnmpOperation operation, OctetString? data = null) {
         OctetString username            = new OctetString(profile.username);
         OctetString context             = new OctetString(profile.context);
         string authenticationPassphrase = profile.authPassword;
@@ -236,14 +236,16 @@ internal static partial class Polling {
                             report);
 
                         ISnmpMessage response = request.GetResponse(timeout, endpoint);
-                        Variable nextVar = response.Variables().FirstOrDefault();
+                        IList<Variable> variables = response.Variables();
+                        if (variables.Count == 0) break;
 
-                        if (nextVar is null || !nextVar.Id.ToString().StartsWith(baseOid)) break;
+                        Variable nextVar = variables[0];
+                        if (!nextVar.Id.ToString().StartsWith(baseOid)) break;
 
                         result.Add(nextVar);
                         currentOid = nextVar.Id;
                     }
-                    catch (SnmpException) {
+                    catch (Exception ex) when (ex is SnmpException || IsTimeout(ex)) {
                         return result;
                     }
                 }
@@ -458,6 +460,9 @@ internal static partial class Polling {
         static char GetHexChar(int value) => (char)(value < 10 ? '0' + value : 'A' + (value - 10));
     }
 
+    private static bool IsTimeout(Exception ex)
+        => ex is System.TimeoutException or Lextm.SharpSnmpLib.Messaging.TimeoutException or SnmpTimeoutException;
+
     internal static (IList<Variable>, SnmpProfiles.Profile) SnmpQueryTrialAndError(IPAddress target, SnmpProfiles.Profile[] snmpProfiles, string[] oids, CancellationToken token) {
         for (int i = 0; i < snmpProfiles.Length; i++) {
             if (token.IsCancellationRequested) return (null, null);
@@ -511,7 +516,7 @@ internal static partial class Polling {
                         result.Add(single[j]);
                     }
                 }
-                catch (OperationException ex) when (ex.Message.Contains("timed out", StringComparison.OrdinalIgnoreCase)) {
+                catch (Exception ex) when (IsTimeout(ex)) {
                     //do nothing
                 }
                 catch (Exception ex) {
