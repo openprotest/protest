@@ -850,7 +850,7 @@ internal static partial class Traps {
                 request.Parameters.UserName,
                 privacy.AuthenticationProvider.CleanDigest,
                 privacy.Salt),
-            new Scope(id, request.Scope.ContextName, new ResponsePdu(request.RequestId(), ErrorCode.NoError, 0, request.Pdu().Variables)),
+            new Scope(request.Scope.ContextEngineId, request.Scope.ContextName, new ResponsePdu(request.RequestId(), ErrorCode.NoError, 0, request.Pdu().Variables)),
             privacy,
             (level & Levels.Authentication) != 0,
             null);

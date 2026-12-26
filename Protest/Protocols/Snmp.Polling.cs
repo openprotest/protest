@@ -197,8 +197,7 @@ internal static partial class Polling {
                 Messenger.MaxMessageSize,
                 report);
 
-            ISnmpMessage response = request.GetResponse(timeout, endpoint);
-            return response.Variables();
+            return VariablesV3(request.GetResponse(timeout, endpoint));
         }
         else if (operation == SnmpOperation.Set) {
             SetRequestMessage request = new SetRequestMessage(
@@ -213,14 +212,20 @@ internal static partial class Polling {
                 report);
 
             ISnmpMessage response = request.GetResponse(timeout, endpoint);
-            return response.Variables();
+            IList<Variable> variables = VariablesV3(response);
+
+            //a refused set carries the requested values back, only the status tells
+            ErrorCode error = response.Pdu().ErrorStatus.ToErrorCode();
+            if (error != ErrorCode.NoError) throw new SnmpException($"SNMPv3 set refused: {error}");
+
+            return variables;
         }
         else if (operation == SnmpOperation.Walk) {
             List<Variable> result = new List<Variable>();
 
             foreach (string baseOid in oidArray) {
-                ObjectIdentifier rootOid = new ObjectIdentifier(baseOid);
-                ObjectIdentifier currentOid = rootOid;
+                ObjectIdentifier currentOid = new ObjectIdentifier(baseOid);
+                string prefix = $"{currentOid}.";
 
                 while (true) {
                     try {
@@ -235,17 +240,17 @@ internal static partial class Polling {
                             Messenger.MaxMessageSize,
                             report);
 
-                        ISnmpMessage response = request.GetResponse(timeout, endpoint);
-                        IList<Variable> variables = response.Variables();
+                        IList<Variable> variables = VariablesV3(request.GetResponse(timeout, endpoint));
                         if (variables.Count == 0) break;
 
                         Variable nextVar = variables[0];
-                        if (!nextVar.Id.ToString().StartsWith(baseOid)) break;
+                        if (nextVar.Id == currentOid) break; //the end of the MIB, or an error: the requested oid comes back
+                        if (!nextVar.Id.ToString().StartsWith(prefix, StringComparison.Ordinal)) break;
 
                         result.Add(nextVar);
                         currentOid = nextVar.Id;
                     }
-                    catch (Exception ex) when (ex is SnmpException || IsTimeout(ex)) {
+                    catch (Exception ex) when (result.Count > 0 && (ex is SnmpException || IsTimeout(ex))) {
                         return result;
                     }
                 }
@@ -256,6 +261,23 @@ internal static partial class Polling {
         else {
             throw new Exception("Invalid operation");
         }
+    }
+
+    //An agent refuses a request, for a wrong password for example, with a report that carries one of its error counters.
+    private static IList<Variable> VariablesV3(ISnmpMessage response) {
+        IList<Variable> variables = response.Variables();
+        if (response.TypeCode() != SnmpType.ReportPdu) return variables;
+
+        string oid = variables.Count > 0 ? variables[0].Id.ToString() : null;
+        throw new SnmpException(oid switch {
+            "1.3.6.1.6.3.12.1.5.0"   => "Unknown SNMPv3 context",
+            "1.3.6.1.6.3.15.1.1.1.0" => "Unsupported SNMPv3 security level",
+            "1.3.6.1.6.3.15.1.1.2.0" => "SNMPv3 request outside the time window",
+            "1.3.6.1.6.3.15.1.1.3.0" => "Unknown SNMPv3 username",
+            "1.3.6.1.6.3.15.1.1.5.0" => "Wrong SNMPv3 authentication password or algorithm",
+            "1.3.6.1.6.3.15.1.1.6.0" => "Wrong SNMPv3 privacy password or algorithm",
+            _                        => $"SNMPv3 request refused: {oid ?? "no reason given"}"
+        });
     }
 
     internal static Dictionary<string, string>ParseResponse(IList<Variable> result, bool preserveOctet = false) {

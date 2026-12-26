@@ -375,7 +375,7 @@ internal static class Fetch {
             if (!data.ContainsKey("type")) {
                 if (token.IsCancellationRequested) return null;
                 IList<Variable> dot1dBaseBridgeAddress = Protocols.Snmp.Polling.SnmpQuery(ipList[0], profile, ["1.3.6.1.2.1.17.1.1.0"], Protocols.Snmp.Polling.SnmpOperation.Get);
-                if (dot1dBaseBridgeAddress?.Count > 0) {
+                if (Protocols.Snmp.Polling.ParseResponse(dot1dBaseBridgeAddress)?.Count > 0) { //"no such object" is not an address
                     AddAttribute(data, "type", "Switch", "SNMP");
                 }
             }
