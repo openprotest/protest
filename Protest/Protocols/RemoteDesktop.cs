@@ -279,8 +279,8 @@ internal static class RemoteDesktop {
                     ? throw new InvalidOperationException(error.GetString())
                     : reply;
             }
-            catch (TimeoutException) {
-                throw new TimeoutException("The window did not answer in time.");
+            catch (System.TimeoutException) {
+                throw new System.TimeoutException("The window did not answer in time.");
             }
             finally {
                 requests.TryRemove(id, out _);

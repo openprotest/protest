@@ -208,7 +208,7 @@ public class AresDesktopTests {
                 lock (desktop.Controlled) if (desktop.Controlled.Count >= count) return desktop.Controlled[^1];
                 await Task.Delay(50);
             }
-            throw new TimeoutException("The window was not told.");
+            throw new System.TimeoutException("The window was not told.");
         }
 
         desktop.Session.Control(true);

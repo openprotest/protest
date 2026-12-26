@@ -197,7 +197,7 @@ internal static partial class RemoteSession {
                 }
             }
         }
-        catch (Exception ex) when (ex is IOException or ObjectDisposedException or OperationCanceledException or InvalidOperationException or TimeoutException) { }
+        catch (Exception ex) when (ex is IOException or ObjectDisposedException or OperationCanceledException or InvalidOperationException or System.TimeoutException) { }
         catch (Exception ex) {
             Logger.Error(ex);
         }
@@ -509,7 +509,7 @@ internal static partial class RemoteSession {
                 await session.Channel.Write(buffer.AsMemory(0, result.Count));
             }
         }
-        catch (Exception ex) when (ex is WebSocketException or ObjectDisposedException or IOException or OperationCanceledException or InvalidOperationException or TimeoutException) { }
+        catch (Exception ex) when (ex is WebSocketException or ObjectDisposedException or IOException or OperationCanceledException or InvalidOperationException or System.TimeoutException) { }
 
         End(session, principal);
         await Terminal.CloseWebSocket(ws);

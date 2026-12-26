@@ -81,7 +81,7 @@ internal static partial class SerialCom {
         try {
             channel = await ConnectTcpAsync(host, port, mode, settings);
         }
-        catch (Exception ex) when (ex is SocketException or IOException or TimeoutException or ArgumentException) {
+        catch (Exception ex) when (ex is SocketException or IOException or System.TimeoutException or ArgumentException) {
             RemoteSession.LogFailure(origin, target, ex);
             await WebSocketHelper.WsWriteText(ws, $"{{\"error\":\"{Protest.Data.EscapeJsonText(ex.Message)}\"}}");
             return;
@@ -107,7 +107,7 @@ internal static partial class SerialCom {
         }
         catch (OperationCanceledException) {
             client.Dispose();
-            throw new TimeoutException($"{host}:{port} did not answer in {CONNECT_SECONDS} seconds");
+            throw new System.TimeoutException($"{host}:{port} did not answer in {CONNECT_SECONDS} seconds");
         }
         catch {
             client.Dispose();

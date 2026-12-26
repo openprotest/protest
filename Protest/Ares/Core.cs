@@ -488,7 +488,7 @@ internal static partial class Core {
                 try {
                     return (bool?)await answers[i].WaitAsync(APPROVAL_TIMEOUT, generation);
                 }
-                catch (TimeoutException) {
+                catch (System.TimeoutException) {
                     return history.Answer(turn, approval.Id, false) ? null : await answers[i]; //answered in the meantime
                 }
             }));
@@ -506,7 +506,7 @@ internal static partial class Core {
             try {
                 continued = await answer.WaitAsync(APPROVAL_TIMEOUT, generation);
             }
-            catch (TimeoutException) {
+            catch (System.TimeoutException) {
                 continued = !history.Answer(turn, question.Id, false) && await answer; //answered in the meantime
             }
 
@@ -616,7 +616,7 @@ internal static partial class Core {
             try {
                 await titling.WaitAsync(TITLE_WAIT);
             }
-            catch (TimeoutException) { }
+            catch (System.TimeoutException) { }
         }
 
         Conversation saved = null;

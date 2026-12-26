@@ -369,7 +369,7 @@ internal static class WinEvents {
                 error = await FetchAsync(file, host).WaitAsync(TimeSpan.FromSeconds(REQUEST_WAIT));
                 status = "done";
             }
-            catch (TimeoutException) {
+            catch (System.TimeoutException) {
                 status = "pending";
             }
         }

@@ -734,7 +734,9 @@ internal static partial class Core {
 
                             if (value is null || value.UpdatedAt >= cutoff || active.ContainsKey(Key(value.Owner, value.Id))) continue;
                             File.Delete(file);
-                            if (Shared.GetValueOrDefault(value.Id) == value.Owner) Shared.Remove(value.Id);
+                            if (Shared.GetValueOrDefault(value.Id) == value.Owner) {
+                                Shared.Remove(value.Id);
+                            }
                             deleted++;
                         }
                         catch (Exception ex) when (ex is IOException or JsonException) {
@@ -918,7 +920,7 @@ internal static partial class Core {
         try {
             await ended.WaitAsync(DELETE_WAIT);
         }
-        catch (TimeoutException) { }
+        catch (System.TimeoutException) { }
 
         return Data.CODE_OK.Array;
     }

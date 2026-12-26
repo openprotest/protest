@@ -183,7 +183,7 @@ internal static partial class Polling {
 #pragma warning restore CS0618
 
         Discovery discovery = Messenger.GetNextDiscovery(SnmpType.GetRequestPdu);
-        ReportMessage report = discovery.GetResponse(timeout, endpoint);
+        ISnmpMessage report = discovery.GetResponse(timeout, endpoint);
 
         if (operation == SnmpOperation.Get) {
             GetRequestMessage request = new GetRequestMessage(
@@ -222,6 +222,7 @@ internal static partial class Polling {
         }
         else if (operation == SnmpOperation.Walk) {
             List<Variable> result = new List<Variable>();
+            bool resent = false;
 
             foreach (string baseOid in oidArray) {
                 ObjectIdentifier currentOid = new ObjectIdentifier(baseOid);
@@ -240,7 +241,17 @@ internal static partial class Polling {
                             Messenger.MaxMessageSize,
                             report);
 
-                        IList<Variable> variables = VariablesV3(request.GetResponse(timeout, endpoint));
+                        ISnmpMessage response = request.GetResponse(timeout, endpoint);
+
+                        //the walk takes over 150 seconds, or the agent restarted: its report has the current time
+                        if (!resent && IsOutsideTimeWindow(response)) {
+                            report = response;
+                            resent = true;
+                            continue;
+                        }
+                        resent = false;
+
+                        IList<Variable> variables = VariablesV3(response);
                         if (variables.Count == 0) break;
 
                         Variable nextVar = variables[0];
@@ -279,6 +290,9 @@ internal static partial class Polling {
             _                        => $"SNMPv3 request refused: {oid ?? "no reason given"}"
         });
     }
+
+    private static bool IsOutsideTimeWindow(ISnmpMessage response)
+        => response.TypeCode() == SnmpType.ReportPdu && response.Variables().Any(o=> o.Id == Messenger.NotInTimeWindow);
 
     internal static Dictionary<string, string>ParseResponse(IList<Variable> result, bool preserveOctet = false) {
         if (result is null || result.Count == 0) return null;

@@ -346,7 +346,7 @@ internal static partial class Core {
         try {
             return session.OutlineAsync(token).GetAwaiter().GetResult();
         }
-        catch (Exception ex) when (ex is InvalidOperationException or TimeoutException) {
+        catch (Exception ex) when (ex is InvalidOperationException or System.TimeoutException) {
             return null;
         }
     }
@@ -426,7 +426,7 @@ internal static partial class Core {
     }
 
     private static bool IsDesktopFailure(Exception ex) =>
-        ex is ArgumentException or InvalidOperationException or TimeoutException or OperationCanceledException or IOException or WebSocketException or ObjectDisposedException;
+        ex is ArgumentException or InvalidOperationException or System.TimeoutException or OperationCanceledException or IOException or WebSocketException or ObjectDisposedException;
 
     //Reads an action, and returns it ready to run, with what it does for the model in its own coordinates. One that can not run as given throws.
     private static DesktopStep DesktopInput(RemoteDesktop.Session session, string action, Dictionary<string, string> parameters, bool thousandths) {

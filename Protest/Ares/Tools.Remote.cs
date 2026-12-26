@@ -38,7 +38,7 @@ internal static partial class Core {
 
     //What a connection can fail with: the target, the login, the port, or the time it takes. The model reads the reason.
     private static bool IsConnectionFailure(Exception ex) =>
-        ex is SocketException or SshException or IOException or UnauthorizedAccessException or TimeoutException or OperationCanceledException
+        ex is SocketException or SshException or IOException or UnauthorizedAccessException or System.TimeoutException or OperationCanceledException
             or ArgumentException or InvalidOperationException or System.ComponentModel.Win32Exception;
 
     private static byte[] Connect(Func<byte[]> run) {
