@@ -490,6 +490,7 @@ const MENU = {
 		{ t:"Backup",         i:"mono/backup.svg?light",      g:"manage", h:false, f:()=> new Backup() },
 		{ t:"Log",            i:"mono/log.svg?light",         g:"manage", h:false, f:()=> new Log() },
 
+		{ t:"Manual",         i:"mono/manual.svg?light",      g:"manage", h:false, f:()=> { window.open("https://openprotest.github.io/docs/", "_blank").focus(); } },
 		{ t:"Update",         i:"mono/update.svg?light",      g:"manage", h:true,  f:()=> new About("update") },
 		{ t:"About",          i:"mono/logo.svg?light",        g:"manage", h:false, f:()=> new About("about") },
 		{ t:"Legal",          i:"mono/law.svg?light",         g:"manage", h:true,  f:()=> new About("legal") },

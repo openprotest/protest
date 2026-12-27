@@ -1228,7 +1228,7 @@
 }
 
 @keyframes ares-thinking {
-	to {background-position: 400% center; }
+	from {background-position: 400% center; }
 }
 
 .ares-box .ares-error,

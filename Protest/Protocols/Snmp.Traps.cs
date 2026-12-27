@@ -1356,7 +1356,9 @@ internal static partial class Traps {
         if (parameters.TryGetValue("levels", out string levelsString)) {
             levelMask = 0;
             for (int i = 0; i < levelsString.Length; i++) {
-                if (levelsString[i] >= '0' && levelsString[i] <= '0' + MAX_SEVERITY) levelMask |= 1 << (levelsString[i] - '0');
+                if (levelsString[i] >= '0' && levelsString[i] <= '0' + MAX_SEVERITY) {
+                    levelMask |= 1 << (levelsString[i] - '0');
+                }
             }
         }
 
