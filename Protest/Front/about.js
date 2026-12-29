@@ -153,10 +153,10 @@ class About extends Tabs {
 		};
 
 		CreateCredit("SSH.NET",                    "2026.0.1",     "Renci",           "https://github.com/sshnet/SSH.NET");
-		CreateCredit("SharpSnmpLib",               "12.5.9",       "Lextm",           "https://github.com/lextudio/sharpsnmplib");
+		CreateCredit("SharpSnmpLib",               "13.0.0",       "Lextm",           "https://github.com/lextudio/sharpsnmplib");
 		CreateCredit("Otp.NET",                    "1.4.1",        "kspearrin",       "https://github.com/kspearrin/Otp.NET");
-		CreateCredit("MailKit",                    "5.0.0",        "jstedfast",       "https://github.com/jstedfast/mailkit");
-		CreateCredit("Porta.Pty",                  "2.2.4",        "Laird McConnell", "https://github.com/tomlm/Porta.Pty");
+		CreateCredit("MailKit",                    "5.2.1",        "jstedfast",       "https://github.com/jstedfast/mailkit");
+		CreateCredit("Porta.Pty",                  "2.2.7",        "Laird McConnell", "https://github.com/tomlm/Porta.Pty");
 		CreateCredit("noVNC",                      "1.7.0",        "Joel Martin",     "https://github.com/novnc/noVNC");
 		CreateCredit("IronRDP",                    "0.12.0/0.8.0", "Devolutions",     "https://github.com/Devolutions/IronRDP");
 		CreateCredit("fzstd",                      "0.1.1",        "Arjun Barrett",   "https://github.com/101arrowz/fzstd");
